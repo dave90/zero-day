@@ -1,7 +1,7 @@
 """Opt-in Codex adapter smoke using the baked package in the Kali image.
 
 Run: uv run pytest -m live_codex tests/feasibility/test_codex_agent_session_kali_live.py -q
-This is a text-only event check, not an action, scope, or credential isolation gate.
+This text-only event check does not exercise native action or scope enforcement.
 """
 from __future__ import annotations
 

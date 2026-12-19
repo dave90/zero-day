@@ -21,6 +21,9 @@ commit a verdict.
 
 The no-token Docker test uses a fake Codex app-server to exercise the real
 review hook, MCP stdio protocol, root coordinator socket, host-acknowledged
-event stream, and pending host projection. The real Codex model has not yet
-submitted a finding through this tool. Production CLI/Studio modes do not yet
-start the candidate supervisor or automatically run the finding projector.
+event stream, and pending host projection. An opt-in Codex-only live test also
+called the MCP tool through the supervised app-server with a scripted Command
+Validator and stored a harmless synthetic record as pending. It did not test a
+real Command Validator approving target work or a Finding Validator verdict.
+Production CLI/Studio modes do not yet start the candidate supervisor or
+automatically run the finding projector.
