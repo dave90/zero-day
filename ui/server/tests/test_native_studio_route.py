@@ -7,6 +7,7 @@ import json
 
 import httpx
 
+from zero.findings.schema import Finding, FindingRecord
 from zero.runtime import HostEvent, RuntimeEvent, RuntimeJournal
 from zero.runtime.native_cli import NativeRunReport
 from zero.runtime.native_single_flow import NativeSingleFlowResult
@@ -173,8 +174,13 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
                 origin="supervisor", actor_id="lead", kind="session_started", payload={},
             ))
             await asyncio.sleep(0.1)
+        record = FindingRecord(
+            id="a" * 10, dedup_hash="test", submitted_by="lead",
+            finding=Finding(title="Pending observation", summary="Needs validation",
+                            endpoint="GET /fixture", evidence="Observed response"),
+        )
         return NativeRunReport(settings.run_id, path, "a" * 64,
-                               NativeSingleFlowResult("no_candidates", "completed"))
+                               NativeSingleFlowResult("candidates", "completed", (record,)))
 
     monkeypatch.setattr(native_worker, "run_native_codex", run)
     assert await native_worker.main() == 0
@@ -182,6 +188,21 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
     assert [row["type"] for row in lines[:3]] == ["native_binding", "event", "ack"]
     assert lines[1]["payload"]["execution_location"] == "container"
     assert lines[2]["command_id"] == "init-1"
+    finding, = [row["payload"] for row in lines if row.get("payload", {}).get("kind")
+                == "finding"]
+    assert finding["finding_id"] == "a" * 10
+    assert finding["verdict"] == "pending"
+    assert finding["actor_id"] == "lead"
+    assert finding["file_path"] == ".pentest/findings/pending/aaaaaaaaaa.md"
+    finding_row = next(row for row in lines if row.get("payload") == finding)
+    assert finding_row["run_id"] == "run-1"
+    assert lines.index(finding_row) < len(lines) - 1
+    store = Store(tmp_path / "snapshot-store")
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {"backend": "codex"})
+    store.append(session["id"], finding, run_id="run-1")
+    assert store.session(session["id"])["snapshot"]["findings"]["a" * 10]["verdict"] == "pending"
+    assert store.events(session["id"])[0]["actor_id"] == "lead"
     assert lines[-1]["payload"]["lifecycle"] == "closed"
 
 

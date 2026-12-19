@@ -109,6 +109,23 @@ async def main() -> int:
                     raise RuntimeError("Native run stopped before its container started")
                 await asyncio.sleep(0.05)
         report = await run_task
+        for record in report.result.records:
+            validation = record.validation
+            verdict = validation.verdict if validation is not None else "pending"
+            send({"type": "event", "run_id": run_id, "payload": {
+                "kind": "finding", "finding_id": record.id, "verdict": verdict,
+                "actor_id": record.submitted_by,
+                "title": record.finding.title, "endpoint": record.finding.endpoint,
+                "method": record.finding.method, "cwe": (
+                    validation.cwe if validation and validation.cwe else record.finding.cwe
+                ),
+                "cvss_score": validation.cvss40_score if validation else 0.0,
+                "cvss_vector": validation.cvss40_vector if validation else "",
+                "rationale": validation.rationale if validation else "Awaiting independent validation",
+                "reproducer": validation.reproducer if validation else "",
+                "file_path": f".pentest/findings/{verdict}/{record.id}.md",
+                "duplicate_of": record.duplicate_of,
+            }})
         if report.result.outcome == "failed":
             send({"type": "event", "run_id": run_id, "payload": {
                 "kind": "runtime_error", "error": report.result.error or
