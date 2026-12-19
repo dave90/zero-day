@@ -26,6 +26,11 @@ const GROUPS: Record<string, string[]> = {
     "llm_timeout",
     "validator_claude_max_turns",
   ],
+  "Native Codex turn budgets": [
+    "native_lead_max_turns",
+    "native_pentester_max_turns",
+    "native_validator_max_turns",
+  ],
   "Model & sessions": ["model", "session_resume", "context_window"],
   "Sandbox & network": [
     "container",
@@ -309,6 +314,8 @@ export function ConfigSheet({
                     <input
                       id={"config-" + k}
                       type={f.type === "number" ? "number" : "text"}
+                      min={k.startsWith("native_") ? 1 : undefined}
+                      max={k.startsWith("native_") ? 100 : undefined}
                       step={k === "container_cpus" ? "any" : 1}
                       value={
                         Array.isArray(value)

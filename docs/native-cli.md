@@ -35,17 +35,26 @@ For an orchestrated pass, add `--execution-mode c --max-pentesters 3
 `pentester_goals`, an array of delegated goals. An empty array is a valid
 no-dispatch result. Findings are submitted through the MCP control tool, not
 in that final JSON. Each actor uses a separate Kali container and frozen scope.
+Native actors use one Codex model turn by default. `--lead-max-turns`,
+`--pentester-max-turns`, and `--validator-max-turns` set separate upper limits
+from 1 to 100. An actor requests another turn in its same container and Codex
+session by returning exactly “I need another turn to continue this
+investigation.” as its final message; any
+other final message ends its investigation. The lead in mode c must return its
+exact JSON dispatch plan on the final turn. Exhausting a budget after another
+continuation request fails that actor and leaves submitted findings pending.
 
 The run root must be new, private, and outside the engagement. The target route
 pins every allowed origin to a host-reachable IP and port; routes are checked
 before Codex starts. The Kali actors have no direct network and the host gateway
-enforces the frozen scope. HTTPS path prefixes fail at preflight because an
-opaque CONNECT tunnel cannot reveal the request path. An HTTP alias or relay
+enforces the frozen scope. All HTTPS target routes fail at preflight because an
+opaque CONNECT tunnel cannot verify the encrypted Host, SNI, or path. An HTTP alias or relay
 can change origin semantics, so it requires separate scope review before use.
 
 `native-run` reports the run ID, scope digest, journal path, mode, pentester
 statuses, outcome, and any host findings. It does not replace the existing
-interactive `zero run`, Studio, Swarm, or Ralph entry points. Raw-socket target
+interactive `zero run`, Swarm, or Ralph entry points. Studio has an explicit
+native route. Raw-socket target
 tools, provider conversation resume, and full mode parity remain outstanding.
 Codex hook crash and timeout
 behavior remains the accepted fail-open case; a working hook denies missing or

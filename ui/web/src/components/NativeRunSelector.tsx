@@ -65,8 +65,11 @@ export function NativeRunSelector({
               : "."}
           </p>
           <p className="field-help">
-            Native actors use one Codex turn each. The turn budget controls in
-            Configure apply to the current Zero runtime.
+            Native turn limits: lead {String(config.native_lead_max_turns ?? 1)},
+            pentester {String(config.native_pentester_max_turns ?? 1)}, Finding
+            Validator {String(config.native_validator_max_turns ?? 1)}. Actors
+            request another turn explicitly. Set these limits in Configure or
+            the new attack form; the current runtime has separate limits.
           </p>
           <label htmlFor={`${id}-routes`}>
             Pinned target routes · one ORIGIN=IP:PORT per line

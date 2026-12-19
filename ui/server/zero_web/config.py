@@ -13,6 +13,9 @@ from zero.orchestrator.orchestrator import OrchestratorConfig
 from zero.orchestrator.rate_limit import parse_rate
 
 SCHEMA = json.loads(Path(__file__).with_name("config-schema.json").read_text())
+NATIVE_KEYS = {
+    "native_lead_max_turns", "native_pentester_max_turns", "native_validator_max_turns",
+}
 TYPES = {
     "text": StrictStr,
     "select": StrictStr,
@@ -52,8 +55,9 @@ def validate_config(raw: dict) -> dict:
                 raise ValueError(f"Invalid {field['label']}")
         if field["type"] == "number" and value is not None:
             minimum = 0 if field["key"] == "max_total_subagents" else 1
-            if value < minimum or value > 10_000_000:
-                raise ValueError(f"{field['label']} must be between {minimum} and 10000000")
+            maximum = 100 if field["key"] in NATIVE_KEYS else 10_000_000
+            if value < minimum or value > maximum:
+                raise ValueError(f"{field['label']} must be between {minimum} and {maximum}")
     if cfg["swarm_size"] > 1 and (cfg["execution_mode"] != "c" or cfg["ralph"]):
         raise ValueError("Swarm requires orchestrated mode and cannot be combined with Ralph")
     if cfg["ralph"] and cfg["execution_mode"] != "c":
@@ -82,7 +86,7 @@ RENAMES = {
 
 def core_config(cwd: Path, raw: dict) -> OrchestratorConfig:
     cfg = validate_config(raw)
-    values = {RENAMES.get(k, k): v for k, v in cfg.items()}
+    values = {RENAMES.get(k, k): v for k, v in cfg.items() if k not in NATIVE_KEYS}
     values["auto_approve"] = set(values["auto_approve"])
     values["scope_hosts"] = set(values["scope_hosts"])
     values["files_root"] = Path(values["files_root"])
@@ -94,6 +98,8 @@ def core_config(cwd: Path, raw: dict) -> OrchestratorConfig:
 def command_for(cfg: dict) -> str:
     args = ["uv", "run", "zero", "run"]
     for field in SCHEMA:
+        if field["key"] in NATIVE_KEYS:
+            continue
         value = cfg[field["key"]]
         flag = field["flag"].split("/")[0]
         if field["type"] == "boolean":

@@ -17,8 +17,8 @@ from zero.runtime.native_validation_flow import (
     NativeValidationAttempt,
     NativeValidationOutputError,
     parse_native_validation,
+    run_bounded_actor_turns,
     validate_candidate,
-    wait_or_cancel_turn,
 )
 
 
@@ -39,7 +39,7 @@ class NativeSingleFlowResult:
 
 
 class NativeSingleAgentFlow:
-    """Run one lead turn, then bounded independent validator turns.
+    """Run one bounded lead investigation, then independent validators.
 
     A completed lead turn with no committed candidate event has no candidates;
     it does not establish a clean assessment. Text alone never becomes a finding.
@@ -113,16 +113,12 @@ class NativeSingleAgentFlow:
                                               timeout=self.actor_timeout)
         if self._cancel.is_set():
             return NativeSingleFlowResult("cancelled", "not_started")
-        lead_turn_id = "lead-1"
-        await asyncio.wait_for(
-            self.manager.start_turn(lead.actor_id, self._lead_prompt(prompt),
-                                    turn_id=lead_turn_id),
-            self.turn_timeout,
+        lead_status, _last_turn_id = await run_bounded_actor_turns(
+            self.manager, self._cancel, actor_id=lead.actor_id,
+            session_id=lead.session_id, first_turn_id="lead-1",
+            first_prompt=self._lead_prompt(prompt), turn_timeout=self.turn_timeout,
+            max_turns=self.manager.turn_budgets["lead"],
         )
-        terminal = await wait_or_cancel_turn(
-            self.manager, self._cancel, lead.actor_id, lead_turn_id, self.turn_timeout,
-        )
-        lead_status = terminal["payload"]["status"]
         await self.manager.close_actor(lead.actor_id)
         # A candidate already acknowledged in the journal remains pending even
         # if the lead later fails or its turn is cancelled.

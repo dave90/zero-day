@@ -14,6 +14,7 @@ from zero.runtime.native_orchestrated_flow import (
     NativeOrchestratedFlow,
     parse_native_dispatch_plan,
 )
+from zero.runtime.native_validation_flow import CONTINUE_MARKER
 
 from tests.unit.test_native_single_flow import VALIDATION, _manager, _Plan, _Supervisor
 
@@ -35,6 +36,46 @@ async def test_final_empty_dispatch_after_earlier_message_has_no_candidates(tmp_
         assert manager.scope.digest in _Supervisor.instances[0].prompts[0]
         assert FindingsStore(engagement / ".pentest" / "findings").all_records() == []
         assert manager.active_count == 0
+    finally:
+        journal.close()
+
+
+async def test_orchestrated_lead_defers_plan_and_pentester_continues_in_same_actor(
+    tmp_path: Path,
+):
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(turn_texts=((CONTINUE_MARKER,), (_plan("Check orders"),))),
+        "pentester-1": _Plan(
+            turn_texts=((CONTINUE_MARKER,), ("Finished order investigation",)),
+            turn_candidates=(0, 1),
+        ),
+        "finding-validator-1": _Plan(texts=(VALIDATION,)),
+    }, turn_budgets={"lead": 2, "pentester": 2, "finding_validator": 1})
+    try:
+        result = await NativeOrchestratedFlow(manager, max_pentesters=1).run("Investigate")
+        assert result.outcome == "candidates"
+        assert result.lead_status == "completed"
+        assert result.pentesters[0].status == "completed"
+        assert result.records[0].submitted_by == "pentester-1"
+        assert result.records[0].source_turn_id == "pentest-1-2"
+        assert result.records[0].validation is not None
+        assert [len(actor.prompts) for actor in _Supervisor.instances] == [2, 2, 1]
+        assert all(actor.closed for actor in _Supervisor.instances)
+    finally:
+        journal.close()
+
+
+async def test_exhausted_lead_budget_does_not_parse_marker_as_dispatch_plan(tmp_path: Path):
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(turn_texts=((CONTINUE_MARKER,), (CONTINUE_MARKER,)),
+                      turn_candidates=(1, 0)),
+    }, turn_budgets={"lead": 2, "pentester": 1, "finding_validator": 1})
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "failed"
+        assert result.lead_status == "budget_exhausted"
+        assert len(result.records) == 1 and result.records[0].validation is None
+        assert len(_Supervisor.instances[0].prompts) == 2
     finally:
         journal.close()
 

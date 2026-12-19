@@ -10,6 +10,9 @@ class NativeStudioPlan:
     max_pentesters: int
     max_validations: int
     max_concurrent: int
+    lead_max_turns: int
+    pentester_max_turns: int
+    validator_max_turns: int
 
     @property
     def actor_ids(self) -> tuple[str, ...]:
@@ -24,8 +27,13 @@ def native_studio_plan(config: dict) -> NativeStudioPlan:
         raise ValueError("Native Studio needs single-agent or orchestrated mode")
     configured_total = config.get("max_total_subagents", 0)
     configured_concurrent = config.get("max_subagents", 3)
+    turns = tuple(config.get(key, 1) for key in (
+        "native_lead_max_turns", "native_pentester_max_turns",
+        "native_validator_max_turns",
+    ))
     if (type(configured_total) is not int or configured_total < 0
-            or type(configured_concurrent) is not int or configured_concurrent < 1):
+            or type(configured_concurrent) is not int or configured_concurrent < 1
+            or any(type(value) is not int or not 1 <= value <= 100 for value in turns)):
         raise ValueError("Native Studio actor budgets are invalid")
     if mode == "a":
         pentesters = 0
@@ -35,4 +43,4 @@ def native_studio_plan(config: dict) -> NativeStudioPlan:
         pentesters = min(3, total // 2)
         validators = min(3, total - pentesters)
     return NativeStudioPlan(mode, pentesters, validators,
-                            min(3, configured_concurrent))
+                            min(3, configured_concurrent), *turns)

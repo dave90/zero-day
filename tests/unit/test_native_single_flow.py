@@ -22,6 +22,7 @@ from zero.runtime.native_single_flow import (
     NativeValidationOutputError,
     parse_native_validation,
 )
+from zero.runtime.native_validation_flow import CONTINUE_MARKER
 from zero.runtime.protocol import HostCommand, RuntimeEvent
 
 
@@ -42,6 +43,9 @@ class _Plan:
     candidates: int = 0
     candidate_offset: int = 0
     texts: tuple[str, ...] = ()
+    turn_texts: tuple[tuple[str, ...], ...] = ()
+    turn_candidates: tuple[int, ...] = ()
+    turn_statuses: tuple[str, ...] = ()
     status: str = "completed"
     wait_gate: asyncio.Event | None = None
 
@@ -77,6 +81,7 @@ class _Supervisor:
         self.prompts: list[str] = []
         self.wait_entered = asyncio.Event()
         self.command: HostCommand | None = None
+        self.wait_count = 0
         self.cancelled = False
         self.closed = False
         self.instances.append(self)
@@ -105,11 +110,19 @@ class _Supervisor:
 
     async def wait_turn(self, turn_id, *, timeout=30):
         assert self.command is not None and self.command.turn_id == turn_id
+        turn_index = self.wait_count
+        self.wait_count += 1
         self.wait_entered.set()
         if self.plan.wait_gate is not None:
             await asyncio.wait_for(self.plan.wait_gate.wait(), timeout)
         if not self.cancelled:
-            for index in range(self.plan.candidates):
+            candidates = (self.plan.turn_candidates[turn_index]
+                          if turn_index < len(self.plan.turn_candidates)
+                          else self.plan.candidates)
+            texts = (self.plan.turn_texts[turn_index]
+                     if turn_index < len(self.plan.turn_texts)
+                     else self.plan.texts)
+            for index in range(candidates):
                 number = index + self.plan.candidate_offset
                 finding = Finding(
                     title=f"Cross-account order read {number}",
@@ -119,11 +132,13 @@ class _Supervisor:
                 )
                 self._emit("candidate_finding", turn_id,
                            {"finding": finding.model_dump(mode="json")}, index)
-            for index, text in enumerate(self.plan.texts):
+            for index, text in enumerate(texts):
                 self._emit("agent_text_end", turn_id, {"text": text}, index)
+        status = (self.plan.turn_statuses[turn_index]
+                  if turn_index < len(self.plan.turn_statuses) else self.plan.status)
         terminal = self._emit(
             "actor_finished", turn_id,
-            {"status": "cancelled" if self.cancelled else self.plan.status,
+            {"status": "cancelled" if self.cancelled else status,
              "command_id": self.command.command_id}, 0,
         )
         if self.cancelled:
@@ -146,7 +161,7 @@ class _Supervisor:
 
 
 def _manager(tmp_path: Path, plans: dict[str, _Plan], *, max_total_actors: int = 0,
-             max_concurrent: int = 1):
+             max_concurrent: int = 1, turn_budgets: dict[str, int] | None = None):
     _Supervisor.plans = plans
     _Supervisor.instances = []
     engagement = tmp_path / "engagement"
@@ -163,7 +178,9 @@ def _manager(tmp_path: Path, plans: dict[str, _Plan], *, max_total_actors: int =
         target_routes={Origin("http", "host.docker.internal", 8080):
                        GatewayEndpoint("127.0.0.1", 8080)},
         max_concurrent=max_concurrent, max_total_actors=max_total_actors,
-        turn_budgets={"lead": 1, "pentester": 1, "finding_validator": 1},
+        turn_budgets=turn_budgets or {
+            "lead": 1, "pentester": 1, "finding_validator": 1,
+        },
         supervisor_factory=_Supervisor,
     )
     return manager, journal, engagement
@@ -183,6 +200,74 @@ async def test_completed_lead_text_without_candidate_does_not_claim_clean_assess
         assert "zero_findings.submit_candidate_finding" in _Supervisor.instances[0].prompts[0]
         assert manager.scope.digest in _Supervisor.instances[0].prompts[0]
         assert FindingsStore(engagement / ".pentest" / "findings").all_records() == []
+        assert manager.active_count == 0
+    finally:
+        journal.close()
+
+
+async def test_same_lead_and_validator_sessions_continue_within_native_turn_budgets(
+    tmp_path: Path,
+):
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(turn_texts=((CONTINUE_MARKER,), ("Investigation complete",)),
+                      turn_candidates=(1, 0)),
+        "finding-validator-1": _Plan(
+            turn_texts=((CONTINUE_MARKER,), (VALIDATION,)),
+        ),
+    }, turn_budgets={"lead": 2, "pentester": 1, "finding_validator": 2})
+    try:
+        result = await NativeSingleAgentFlow(manager).run("Investigate")
+        assert result.outcome == "candidates"
+        assert result.records[0].validation is not None
+        assert result.records[0].validator_turn_id == "validate-1-2"
+        assert result.attempts[0].outcome == "confirmed"
+        assert [actor.actor_id for actor in _Supervisor.instances] == [
+            "lead", "finding-validator-1",
+        ]
+        assert [len(actor.prompts) for actor in _Supervisor.instances] == [2, 2]
+        assert all(actor.closed for actor in _Supervisor.instances)
+    finally:
+        journal.close()
+
+
+async def test_exhausted_lead_budget_keeps_acknowledged_candidate_pending(tmp_path: Path):
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(turn_texts=((CONTINUE_MARKER,), (CONTINUE_MARKER,)),
+                      turn_candidates=(1, 0)),
+    }, turn_budgets={"lead": 2, "pentester": 1, "finding_validator": 1})
+    try:
+        result = await NativeSingleAgentFlow(manager).run("Investigate")
+        assert result.outcome == "failed"
+        assert result.lead_status == "budget_exhausted"
+        assert len(result.records) == 1 and result.records[0].validation is None
+        assert result.attempts == ()
+        assert len(_Supervisor.instances[0].prompts) == 2
+        assert manager.active_count == 0
+    finally:
+        journal.close()
+
+
+async def test_cancel_between_native_turns_does_not_start_another_turn(
+    tmp_path: Path, monkeypatch,
+):
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(turn_texts=((CONTINUE_MARKER,),), turn_candidates=(1,)),
+    }, turn_budgets={"lead": 3, "pentester": 1, "finding_validator": 1})
+    flow = NativeSingleAgentFlow(manager)
+    original_wait = _Supervisor.wait_turn
+
+    async def cancel_after_first(self, turn_id, *, timeout=30):
+        terminal = await original_wait(self, turn_id, timeout=timeout)
+        if self.actor_id == "lead":
+            flow.request_cancel()
+        return terminal
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", cancel_after_first)
+    try:
+        result = await flow.run("Investigate")
+        assert result.outcome == "cancelled"
+        assert len(result.records) == 1 and result.records[0].validation is None
+        assert len(_Supervisor.instances[0].prompts) == 1
         assert manager.active_count == 0
     finally:
         journal.close()

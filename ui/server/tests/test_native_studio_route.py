@@ -221,7 +221,7 @@ def test_native_bridge_projects_actor_lifecycle_for_studio_agents(tmp_path):
             origin="supervisor", actor_id="pentester-1", kind="session_closed", payload={},
         ))
         bridge.poll()
-        assert store.session(sid)["snapshot"]["actors"]["pentester-1"]["state"] == "done"
+        assert store.session(sid)["snapshot"]["actors"]["pentester-1"]["state"] == "closed"
         assert len([event for event in store.events(sid)
                     if event["kind"] == "actor_snapshot"]) == 2
         assert bridge.poll() == []
@@ -536,7 +536,10 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
         "native_run_root": str(run_root), "target_routes": ["route"],
         "config": {"container_image": "unused", "goal": "Read fixture",
                    "llm_timeout": 10, "execution_mode": mode,
-                   "max_total_subagents": 4, "max_subagents": 2},
+                   "max_total_subagents": 4, "max_subagents": 2,
+                   "native_lead_max_turns": 2,
+                   "native_pentester_max_turns": 3,
+                   "native_validator_max_turns": 4},
     }
 
     class Reader:
@@ -560,6 +563,8 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
         assert settings.max_pentesters == plan.max_pentesters
         assert settings.max_validations == plan.max_validations
         assert settings.max_concurrent == plan.max_concurrent
+        assert (settings.lead_max_turns, settings.pentester_max_turns,
+                settings.validator_max_turns) == (2, 3, 4)
         home = settings.run_root.parent / f"{settings.run_root.name}-host"
         home.mkdir(mode=0o700)
         path = home / f"{settings.run_id}.sqlite3"

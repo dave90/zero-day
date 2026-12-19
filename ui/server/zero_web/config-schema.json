@@ -354,5 +354,32 @@
     "default": 6,
     "choices": [],
     "help": "Ralph: turn budget for the analyzer_validator (PRD review + completion check)."
+  },
+  {
+    "key": "native_lead_max_turns",
+    "flag": "--lead-max-turns",
+    "label": "Native lead max turns",
+    "type": "number",
+    "default": 1,
+    "choices": [],
+    "help": "Codex native runtime only: maximum model turns for the lead. An actor continues only after an exact continuation marker."
+  },
+  {
+    "key": "native_pentester_max_turns",
+    "flag": "--pentester-max-turns",
+    "label": "Native pentester max turns",
+    "type": "number",
+    "default": 1,
+    "choices": [],
+    "help": "Codex native runtime only: maximum model turns for each pentester."
+  },
+  {
+    "key": "native_validator_max_turns",
+    "flag": "--validator-max-turns",
+    "label": "Native Finding Validator max turns",
+    "type": "number",
+    "default": 1,
+    "choices": [],
+    "help": "Codex native runtime only: maximum model turns for each Finding Validator."
   }
 ]

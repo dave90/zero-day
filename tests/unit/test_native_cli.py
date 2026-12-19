@@ -78,7 +78,8 @@ def _settings(tmp_path: Path) -> NativeRunSettings:
 
 
 async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path, monkeypatch):
-    settings = _settings(tmp_path)
+    settings = replace(_settings(tmp_path), lead_max_turns=2,
+                       pentester_max_turns=3, validator_max_turns=4)
     closed: list[str] = []
     captured: dict = {}
     cancel_event = asyncio.Event()
@@ -92,6 +93,9 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
         engagement_dir=settings.engagement_dir, run_root=settings.run_root,
         auth_source=settings.auth_source, image=settings.image, goal=settings.goal,
         target_routes=settings.target_routes, run_id="studio-run-01",
+        lead_max_turns=settings.lead_max_turns,
+        pentester_max_turns=settings.pentester_max_turns,
+        validator_max_turns=settings.validator_max_turns,
         on_ready=on_ready, cancel_event=cancel_event,
     )
 
@@ -162,6 +166,9 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
     assert captured["manager"]["reviewer"].scope.digest == report.scope_digest
     assert captured["manager"]["max_concurrent"] == 1
     assert captured["manager"]["max_total_actors"] == 4
+    assert captured["manager"]["turn_budgets"] == {
+        "lead": 2, "pentester": 3, "finding_validator": 4,
+    }
     assert captured["manager"]["operator"] is operator
     assert captured["manager"]["target_routes"] == {
         Origin("http", "fixture.test", 8080): GatewayEndpoint("127.0.0.1", 8080),
@@ -343,6 +350,23 @@ async def test_native_preflight_rejects_unsafe_run_id_and_journal_symlink(tmp_pa
         await run_native_codex(settings)
 
 
+@pytest.mark.parametrize("field,value", [
+    ("lead_max_turns", 0), ("pentester_max_turns", 101),
+    ("validator_max_turns", True),
+])
+async def test_native_turn_budget_preflight_precedes_model_start(
+    tmp_path, monkeypatch, field, value,
+):
+    settings = _settings(tmp_path)
+
+    async def fail_start(_cwd):
+        raise AssertionError("model started before turn-budget preflight")
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport.start", fail_start)
+    with pytest.raises(NativeCLIError, match="turn budgets"):
+        await run_native_codex(replace(settings, **{field: value}))
+
+
 def test_native_cli_reports_a_failed_flow_without_claiming_findings(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
 
@@ -384,6 +408,8 @@ def test_native_cli_explicit_mode_c_reports_pentester_status(tmp_path, monkeypat
     monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
     result = CliRunner().invoke(main, [
         "native-run", "--execution-mode", "c", "--max-pentesters", "2",
+        "--lead-max-turns", "3", "--pentester-max-turns", "4",
+        "--validator-max-turns", "5",
         "--max-concurrent", "2", "--goal", settings.goal,
         "--engagement-dir", str(settings.engagement_dir),
         "--run-root", str(settings.run_root),
@@ -393,5 +419,8 @@ def test_native_cli_explicit_mode_c_reports_pentester_status(tmp_path, monkeypat
     assert captured["settings"].execution_mode == "c"
     assert captured["settings"].max_pentesters == 2
     assert captured["settings"].max_concurrent == 2
+    assert (captured["settings"].lead_max_turns,
+            captured["settings"].pentester_max_turns,
+            captured["settings"].validator_max_turns) == (3, 4, 5)
     assert "Execution mode: c" in result.output
     assert "Pentester: pentester-1 completed" in result.output

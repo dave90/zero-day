@@ -5,6 +5,9 @@ It starts one lead Codex actor in Kali. The lead investigates with reviewed
 native tools, submits candidates through the finding MCP, and ends with one
 strict JSON dispatch plan: `{"pentester_goals": ["..."]}`. The host bounds the
 number and size of goals. Lead prose cannot create a finding or verdict.
+The exact final message “I need another turn to continue this investigation.”
+can request another turn within the
+configured role budget before the lead produces that plan.
 
 The host starts pentester actors for the delegated goals, up to the manager's
 concurrent container limit. Each actor has its own container and working
@@ -31,8 +34,8 @@ dispatch and validation limits. A failed lead plan or pentester turn reports
 The offline tests use journaled fake supervisors. They cover parallel
 pentesters, no-finding completion, cross-actor deduplication, independent
 verdicts, malformed output, actor limits, timeout, cancellation, and cleanup.
-This API is not selected by the production CLI or Studio worker. It does not
-yet provide iterative lead dispatch, follow-up goals, Swarm or Ralph parity,
+The dedicated native CLI and explicit Studio native route select this API.
+It does not yet provide iterative lead dispatch, follow-up goals, Swarm or Ralph parity,
 conversation resume, or a live Codex finding result on Gruyere. The target
 action Command Validator and scoped networking gaps in
 `native-runtime-progress.md` still apply.

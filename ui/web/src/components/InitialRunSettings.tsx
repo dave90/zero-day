@@ -115,10 +115,45 @@ export function InitialRunSettings({
           ))}
         </div>
         <p className="field-help">
-          Turn limits apply independently to each agent. Max subagents limits
-          concurrent children per Swarm peer.
+          These turn limits apply to the current Zero runtime. Max subagents
+          limits concurrent children per Swarm peer.
         </p>
       </fieldset>
+      {config.backend === "codex" && (
+        <fieldset className="initial-settings-section">
+          <legend>Native Codex turn budgets</legend>
+          <div className="form-grid initial-budget-grid">
+            {[
+              "native_lead_max_turns",
+              "native_pentester_max_turns",
+              "native_validator_max_turns",
+            ].map((key) => (
+              <label key={key} htmlFor={"new-" + key}>
+                {field(key).label}
+                <input
+                  id={"new-" + key}
+                  type="number"
+                  min={1}
+                  max={100}
+                  step={1}
+                  required
+                  value={String(config[key] ?? "")}
+                  onChange={(e) =>
+                    update(
+                      key,
+                      e.target.value === "" ? "" : Number(e.target.value),
+                    )
+                  }
+                />
+              </label>
+            ))}
+          </div>
+          <p className="field-help">
+            Native actors use one Codex turn by default. They request another
+            turn explicitly, up to these limits.
+          </p>
+        </fieldset>
+      )}
       <fieldset className="initial-settings-section">
         <legend>Approvals</legend>
         <p className="field-help initial-approval-help">

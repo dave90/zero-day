@@ -452,12 +452,19 @@ def run(
 @click.option("--max-concurrent", type=click.IntRange(1, 100), default=3, show_default=True,
               help="Maximum concurrent native actors in mode c.")
 @click.option("--max-validations", type=click.IntRange(1, 100), default=3, show_default=True)
+@click.option("--lead-max-turns", type=click.IntRange(1, 100), default=1,
+              show_default=True, help="Maximum native Codex turns for the lead.")
+@click.option("--pentester-max-turns", type=click.IntRange(1, 100), default=1,
+              show_default=True, help="Maximum native Codex turns per pentester.")
+@click.option("--validator-max-turns", type=click.IntRange(1, 100), default=1,
+              show_default=True, help="Maximum native Codex turns per Finding Validator.")
 @click.option("--actor-timeout", type=click.FloatRange(min=1), default=60, show_default=True)
 @click.option("--turn-timeout", type=click.FloatRange(min=1), default=900, show_default=True)
 @click.option("--review-timeout", type=click.FloatRange(min=1), default=90, show_default=True)
 def native_run(goal: str, execution_mode: str, engagement_dir: Path, run_root: Path,
                target_route: tuple[str, ...], auth_source: Path, image: str,
                max_pentesters: int, max_concurrent: int, max_validations: int,
+               lead_max_turns: int, pentester_max_turns: int, validator_max_turns: int,
                actor_timeout: float, turn_timeout: float,
                review_timeout: float) -> None:
     """Run Codex lead, pentesters, and independent validators inside Kali.
@@ -480,7 +487,9 @@ def native_run(goal: str, execution_mode: str, engagement_dir: Path, run_root: P
         image=image, goal=goal, target_routes=target_route,
         execution_mode=execution_mode, max_pentesters=max_pentesters,
         max_concurrent=max_concurrent,
-        max_validations=max_validations, actor_timeout=actor_timeout,
+        max_validations=max_validations, lead_max_turns=lead_max_turns,
+        pentester_max_turns=pentester_max_turns,
+        validator_max_turns=validator_max_turns, actor_timeout=actor_timeout,
         turn_timeout=turn_timeout, review_timeout=review_timeout,
     )
     try:

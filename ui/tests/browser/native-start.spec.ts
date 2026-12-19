@@ -8,6 +8,8 @@ async function closedNativeFixture(page: Page, executionMode: "a" | "c" = "a") {
     config: {
       backend: "codex", execution_mode: executionMode, swarm_size: 1,
       ralph: false, container: true, goal: "Initial goal",
+      native_lead_max_turns: 2, native_pentester_max_turns: 3,
+      native_validator_max_turns: 4,
     },
     draft: "", view: "conversation",
   };
@@ -101,6 +103,7 @@ test("an orchestrated native session retains bounded mode for its next run", asy
   const startBody = await closedNativeFixture(page, "c");
   await expect(page.getByText("Pentester evidence is visible.")).toBeVisible();
   await expect(page.getByText("Validator rationale is visible.")).toBeVisible();
+  await expect(page.getByText(/Native turn limits: lead 2, pentester 3/)).toBeVisible();
   await expect(page.locator(".inspector-agent")).toHaveCount(3);
   await page.getByRole("button", { name: "Agents", exact: true }).click();
   await expect(page.getByText("pentester-1").first()).toBeVisible();
@@ -117,6 +120,10 @@ test("an orchestrated native session retains bounded mode for its next run", asy
   await expect.poll(startBody).toMatchObject({
     runtime: "native_codex",
     target_routes: ["http://fixture.example:8080=127.0.0.1:8080"],
-    config: { execution_mode: "c", goal: "Next orchestrated goal" },
+    config: {
+      execution_mode: "c", goal: "Next orchestrated goal",
+      native_lead_max_turns: 2, native_pentester_max_turns: 3,
+      native_validator_max_turns: 4,
+    },
   });
 });

@@ -18,8 +18,8 @@ from zero.runtime.native_validation_flow import (
     NativeValidationAttempt,
     NativeValidationOutputError,
     completed_actor_message,
+    run_bounded_actor_turns,
     validate_candidate,
-    wait_or_cancel_turn,
 )
 
 
@@ -88,7 +88,7 @@ class NativeOrchestratedResult:
 
 
 class NativeOrchestratedFlow:
-    """One lead recon turn, concurrent bounded pentesters, then validators."""
+    """One bounded lead recon, concurrent pentesters, then validators."""
 
     def __init__(self, manager: NativeActorManager, *, lead_actor_id: str = "lead",
                  max_pentesters: int = 3, max_validations: int = 6,
@@ -162,15 +162,12 @@ class NativeOrchestratedFlow:
                                               timeout=self.actor_timeout)
         if self._cancel.is_set():
             return NativeOrchestratedResult("cancelled", "not_started")
-        turn_id = "lead-1"
-        await asyncio.wait_for(
-            self.manager.start_turn(lead.actor_id, self._lead_prompt(goal), turn_id=turn_id),
-            self.turn_timeout,
+        lead_status, turn_id = await run_bounded_actor_turns(
+            self.manager, self._cancel, actor_id=lead.actor_id,
+            session_id=lead.session_id, first_turn_id="lead-1",
+            first_prompt=self._lead_prompt(goal), turn_timeout=self.turn_timeout,
+            max_turns=self.manager.turn_budgets["lead"],
         )
-        terminal = await wait_or_cancel_turn(
-            self.manager, self._cancel, lead.actor_id, turn_id, self.turn_timeout,
-        )
-        lead_status = terminal["payload"]["status"]
         await self.manager.close_actor(lead.actor_id)
         self.manager.project_candidate_findings(lead.actor_id)
         if self._cancel.is_set() or lead_status == "cancelled":
@@ -248,18 +245,14 @@ class NativeOrchestratedFlow:
                     try:
                         if self._cancel.is_set():
                             return NativePentesterTurn(actor_id, "not_started")
-                        await asyncio.wait_for(
-                            self.manager.start_turn(
-                                actor_id, self._pentester_prompt(original_goal, delegated_goal),
-                                turn_id=turn_id,
-                            ),
-                            self.turn_timeout,
+                        status, _last_turn_id = await run_bounded_actor_turns(
+                            self.manager, self._cancel, actor_id=actor_id,
+                            session_id=handle.session_id, first_turn_id=turn_id,
+                            first_prompt=self._pentester_prompt(original_goal, delegated_goal),
+                            turn_timeout=self.turn_timeout,
+                            max_turns=self.manager.turn_budgets["pentester"],
                         )
-                        terminal = await wait_or_cancel_turn(
-                            self.manager, self._cancel, handle.actor_id, turn_id,
-                            self.turn_timeout,
-                        )
-                        return NativePentesterTurn(actor_id, terminal["payload"]["status"])
+                        return NativePentesterTurn(actor_id, status)
                     finally:
                         await self.manager.close_actor(actor_id)
                 except Exception as exc:  # noqa: BLE001

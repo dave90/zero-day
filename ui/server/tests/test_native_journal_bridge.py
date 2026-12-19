@@ -24,11 +24,11 @@ def studio(tmp_path):
 
 
 def runtime(run_id, sequence, kind, *, session_id=NATIVE_SID, actor_id=ACTOR,
-            payload=None):
+            payload=None, turn_id="turn-1"):
     return RuntimeEvent(
         session_id=session_id, run_id=run_id, event_id=f"runtime-{sequence}",
         sequence=sequence, actor_id=actor_id, kind=kind,
-        turn_id="turn-1" if kind != "actor_started" else None,
+        turn_id=turn_id if kind != "actor_started" else None,
         payload=payload or {},
     )
 
@@ -107,12 +107,47 @@ def test_committed_native_rows_reach_studio_with_actor_and_review_authority(tmp_
         assert snapshot["messages"][0]["text"] == "Hello world"
         assert snapshot["messages"][0]["complete"]
         assert snapshot["messages"][0]["actor"] == ACTOR
-        assert snapshot["actors"][ACTOR]["state"] == "done"
+        assert snapshot["actors"][ACTOR]["state"] == "closed"
+        assert snapshot["actors"][ACTOR]["turn"] == 1
         assert snapshot["interactions"] == {} and snapshot["tools"] == {}
         assert [item["kind"] for item in snapshot["native_activity"]] == [
             "native_review", "native_review", "native_review",
             "native_provider_tool_observation",
         ]
+
+
+@pytest.mark.parametrize("last_status, expected_state", [
+    ("completed", "done"), ("failed", "failed"), ("cancelled", "cancelled"),
+])
+def test_native_actor_snapshot_counts_observed_turns_and_terminal_state(
+    tmp_path, last_status, expected_state,
+):
+    store, sid, run_id = studio(tmp_path)
+    with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
+        journal.append_host(host(run_id, "start", "session_started", "supervisor"))
+        journal.append_runtime(runtime(run_id, 1, "actor_started"))
+        journal.append_runtime(runtime(run_id, 2, "actor_finished",
+                                       payload={"status": "completed"}))
+        journal.append_runtime(runtime(run_id, 3, "actor_finished", turn_id="turn-2",
+                                       payload={"status": last_status}))
+        journal.append_host(host(run_id, "close", "session_closed", "supervisor"))
+        adapter = bridge(journal, store, sid, run_id)
+        adapter.poll()
+        assert adapter.poll() == []
+        assert store.session(sid)["snapshot"]["actors"][ACTOR] == {
+            "id": ACTOR, "subkind": "pentester", "state": expected_state, "turn": 2,
+        }
+
+
+def test_native_actor_closed_before_turn_does_not_claim_work(tmp_path):
+    store, sid, run_id = studio(tmp_path)
+    with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
+        journal.append_host(host(run_id, "start", "session_started", "supervisor"))
+        journal.append_runtime(runtime(run_id, 1, "actor_started"))
+        journal.append_host(host(run_id, "close", "session_closed", "supervisor"))
+        bridge(journal, store, sid, run_id).poll()
+        actor = store.session(sid)["snapshot"]["actors"][ACTOR]
+        assert (actor["turn"], actor["state"]) == (0, "closed")
 
 
 def test_restart_replays_text_context_without_duplicating_studio_events(tmp_path):

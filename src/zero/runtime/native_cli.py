@@ -33,6 +33,7 @@ _PROVIDER_ROUTES = {
     Origin("https", "api.openai.com", 443): GatewayEndpoint("api.openai.com", 443),
 }
 MAX_NATIVE_ACTOR_LIMIT = 100
+MAX_NATIVE_TURN_BUDGET = 100
 
 
 class NativeCLIError(ValueError):
@@ -55,6 +56,9 @@ class NativeRunSettings:
     max_pentesters: int = 3
     max_concurrent: int = 3
     max_validations: int = 3
+    lead_max_turns: int = 1
+    pentester_max_turns: int = 1
+    validator_max_turns: int = 1
     actor_timeout: float = 60
     turn_timeout: float = 900
     review_timeout: float = 90
@@ -130,9 +134,12 @@ async def run_native_codex(settings: NativeRunSettings, *,
             or not 1 <= settings.max_concurrent <= MAX_NATIVE_ACTOR_LIMIT
             or type(settings.max_validations) is not int
             or not 1 <= settings.max_validations <= MAX_NATIVE_ACTOR_LIMIT
+            or any(type(value) is not int or not 1 <= value <= MAX_NATIVE_TURN_BUDGET
+                   for value in (settings.lead_max_turns, settings.pentester_max_turns,
+                                 settings.validator_max_turns))
             or settings.actor_timeout <= 0
             or settings.turn_timeout <= 0 or settings.review_timeout <= 0):
-        raise NativeCLIError("native actor counts and timeouts must be positive")
+        raise NativeCLIError("native actor counts, turn budgets, and timeouts are invalid")
     engagement = settings.engagement_dir.resolve(strict=True)
     run_root = settings.run_root.resolve()
     if run_root.exists() or not run_root.parent.is_dir():
@@ -179,7 +186,11 @@ async def run_native_codex(settings: NativeRunSettings, *,
                     max_total_actors=(1 + settings.max_validations
                                       + (settings.max_pentesters
                                          if settings.execution_mode == "c" else 0)),
-                    turn_budgets={"lead": 1, "pentester": 1, "finding_validator": 1},
+                    turn_budgets={
+                        "lead": settings.lead_max_turns,
+                        "pentester": settings.pentester_max_turns,
+                        "finding_validator": settings.validator_max_turns,
+                    },
                     operator=operator,
                 )
                 if settings.execution_mode == "a":

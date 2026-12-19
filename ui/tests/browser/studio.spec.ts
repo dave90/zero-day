@@ -185,7 +185,7 @@ for (const backend of ["codex", "claude"]) {
     await expect(page.getByLabel("Model", { exact: true })).toHaveValue(
       expected.model,
     );
-    await page.getByRole("button", { name: /06 Approvals/ }).click();
+    await page.getByRole("button", { name: /Approvals/ }).click();
     for (const risk of ["safe", "active", "exploit"]) {
       await expect(page.getByLabel(risk, { exact: true })).toBeChecked();
     }
@@ -663,7 +663,7 @@ test("deleting an open attack requires confirmation and closes its runtime", asy
     .getByRole("dialog")
     .getByRole("button", { name: /Single agent/ })
     .click();
-  await page.getByRole("button", { name: "05 Sandbox & network" }).click();
+  await page.getByRole("button", { name: /Sandbox & network/ }).click();
   await page.getByLabel("Container", { exact: true }).uncheck();
   await page.getByRole("button", { name: "Save configuration" }).click();
   await page
@@ -727,7 +727,7 @@ test("isolated conversation, configuration, approval, validation, history", asyn
     .getByRole("dialog")
     .getByRole("button", { name: /Single agent/ })
     .click();
-  await page.getByRole("button", { name: "05 Sandbox & network" }).click();
+  await page.getByRole("button", { name: /Sandbox & network/ }).click();
   await page.getByLabel("Container", { exact: true }).uncheck();
   await page.screenshot({ path: "test-results/studio-configuration.png" });
   await page.getByRole("button", { name: "Save configuration" }).click();
@@ -900,7 +900,7 @@ test("Ralph has revision-specific checkpoints and structured historical plans", 
   await page.getByRole("button", { name: "Configure", exact: true }).click();
   const config = page.getByRole("dialog");
   await config.getByRole("button", { name: /^Ralph Plan/ }).click();
-  await config.getByRole("button", { name: "05 Sandbox & network" }).click();
+  await config.getByRole("button", { name: /Sandbox & network/ }).click();
   await config.getByLabel("Container", { exact: true }).uncheck();
   await config.getByRole("button", { name: "Save configuration" }).click();
   await page
@@ -945,7 +945,7 @@ test("Swarm exposes real peers, ownership work, and messages", async ({
   await page.getByRole("button", { name: "Configure", exact: true }).click();
   const config = page.getByRole("dialog");
   await config.getByRole("button", { name: /^Swarm Peers/ }).click();
-  await config.getByRole("button", { name: "05 Sandbox & network" }).click();
+  await config.getByRole("button", { name: /Sandbox & network/ }).click();
   await config.getByLabel("Container", { exact: true }).uncheck();
   await config.getByRole("button", { name: "Save configuration" }).click();
   await page
@@ -1071,7 +1071,7 @@ test("recorded audit import/replay/reset stays separate from live model executio
   await createAttack(page, "Recorded audit " + Date.now());
   await page.getByRole("button", { name: "Configure", exact: true }).click();
   const config = page.getByRole("dialog");
-  await config.getByRole("button", { name: "05 Sandbox & network" }).click();
+  await config.getByRole("button", { name: /Sandbox & network/ }).click();
   await config.getByLabel("Container", { exact: true }).uncheck();
   await config.getByRole("button", { name: "Save configuration" }).click();
   await page
@@ -1174,7 +1174,7 @@ test("discovers, searches, refreshes, and saves a model for only one Zero conver
   const selectedId = page.url().split("/attacks/")[1].split("/")[0];
   await page.getByRole("button", { name: "Configure", exact: true }).click();
   const config = page.getByRole("dialog");
-  await config.getByRole("button", { name: "04 Model & sessions" }).click();
+  await config.getByRole("button", { name: /Model & sessions/ }).click();
   await expect(
     config.getByRole("option", { name: /Security specialist/ }),
   ).toBeAttached();
@@ -1199,14 +1199,14 @@ test("discovers, searches, refreshes, and saves a model for only one Zero conver
   await config.getByRole("button", { name: "Save configuration" }).click();
   await createAttack(page, "Other model conversation " + Date.now());
   await page.getByRole("button", { name: "Configure", exact: true }).click();
-  await config.getByRole("button", { name: "04 Model & sessions" }).click();
+  await config.getByRole("button", { name: /Model & sessions/ }).click();
   await expect(
     config.getByRole("combobox", { name: "Model", exact: true }),
   ).toHaveValue("");
   await config.getByRole("button", { name: "Close dialog" }).click();
   await page.goto("/attacks/" + selectedId + "/conversation");
   await page.getByRole("button", { name: "Configure", exact: true }).click();
-  await config.getByRole("button", { name: "04 Model & sessions" }).click();
+  await config.getByRole("button", { name: /Model & sessions/ }).click();
   await expect(
     config.getByRole("combobox", { name: "Model", exact: true }),
   ).toHaveValue("fixture-security-model");
