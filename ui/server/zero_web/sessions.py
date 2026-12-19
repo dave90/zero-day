@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import shutil
 import stat
@@ -15,6 +16,23 @@ from pathlib import Path
 from zero.runtime.journal import RuntimeJournal
 from zero_web.native_bridge import NativeJournalStudioBridge
 from zero_web.storage import Store, TERMINAL, identity
+
+
+_NATIVE_CONTAINER = re.compile(r"zero-native-[0-9a-f]{12}\Z")
+
+
+async def _docker_output(*args: str) -> tuple[int, str]:
+    """Bound a host Docker cleanup operation; never use a shell."""
+    process = await asyncio.create_subprocess_exec(
+        "docker", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=20)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        return 1, ""
+    return process.returncode, stdout.decode(errors="replace")
 
 
 async def terminate_tree(process):
@@ -58,6 +76,7 @@ async def terminate_tree(process):
 class Worker:
     def __init__(self, store: Store, sid: str, scripted: bool):
         self.store, self.sid, self.scripted = store, sid, scripted
+        self.native = store.session(sid).get("runtime") == "native_codex"
         self.process = None
         self.pending = {}
         self.tasks = []
@@ -70,6 +89,9 @@ class Worker:
         self.native_bridges: list[NativeJournalStudioBridge] = []
         self.native_pump: asyncio.Task | None = None
         self.native_stop = asyncio.Event()
+        self.native_shutdown_task: asyncio.Task | None = None
+        self.native_terminal_payload: dict | None = None
+        self.close_timeout = 120 if self.native else 18
 
     def native_run_root(self) -> Path:
         return self.store.root / "native-runs" / self.sid
@@ -96,7 +118,7 @@ class Worker:
         env["PYTHONPATH"] = (
             package_root + os.pathsep + str(Path(__file__).resolve().parents[3] / "src")
         )
-        if session.get("runtime") == "native_codex":
+        if self.native:
             native_parent = self.native_run_root().parent
             native_parent.mkdir(mode=0o700, exist_ok=True)
             if (native_parent.is_symlink() or
@@ -106,7 +128,7 @@ class Worker:
         self.process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
-            "zero_web.native_worker" if session.get("runtime") == "native_codex"
+            "zero_web.native_worker" if self.native
             else "zero_web.worker",
             cwd=self.store.work(session["engagement_id"]),
             env=env,
@@ -172,6 +194,12 @@ class Worker:
                 if data.get("version") != 1:
                     raise ValueError("Unsupported worker protocol")
                 if data["type"] == "event":
+                    if (self.native and data["payload"].get("kind") == "runtime_state"
+                            and data["payload"].get("lifecycle") in TERMINAL):
+                        # The worker has finished its flow, but Studio cannot
+                        # report a stopped run until Docker cleanup is verified.
+                        self.native_terminal_payload = data["payload"]
+                        continue
                     if (
                         data["payload"].get("kind") == "runtime_state"
                         and data["payload"].get("lifecycle") == "idle"
@@ -208,7 +236,10 @@ class Worker:
         except Exception as exc:
             self.store.append(self.sid, {"kind": "runtime_error", "error": str(exc)})
             if self.process.returncode is None:
-                self.process.terminate()
+                if self.native:
+                    await terminate_tree(self.process)
+                else:
+                    self.process.terminate()
 
     def bind_native(self, data: dict) -> None:
         """Bind only this Studio session's host-owned native journal streams."""
@@ -247,6 +278,17 @@ class Worker:
             while not self.native_stop.is_set():
                 for bridge in self.native_bridges:
                     await asyncio.to_thread(bridge.poll)
+                    binding = self.store.native_binding(
+                        self.sid, bridge.native_session_id,
+                    )
+                    if binding and binding["failure"]:
+                        # A bridge can persist terminal projection failure
+                        # without raising. Stop the actor instead of leaving
+                        # Kali running behind a failed Studio session.
+                        self.native_stop.set()
+                        if self.native_shutdown_task is None:
+                            self.native_shutdown_task = asyncio.create_task(self.close())
+                        return
                 try:
                     await asyncio.wait_for(self.native_stop.wait(), timeout=0.2)
                 except TimeoutError:
@@ -256,7 +298,34 @@ class Worker:
                 "kind": "runtime_error", "error": f"Native journal projection failed: {exc}",
             })
             if self.process is not None and self.process.returncode is None:
-                self.process.terminate()
+                await terminate_tree(self.process)
+
+    async def cleanup_native_containers(self) -> bool:
+        """Remove this run's labeled actors, including pre-journal starts."""
+        if not self.native:
+            return True
+        run_id = self.store.session(self.sid)["run_id"]
+        label = f"label=zero.native.run_id={run_id}"
+        try:
+            for _ in range(2):
+                code, output = await _docker_output(
+                    "ps", "-aq", "--filter", label, "--format", "{{.Names}}",
+                )
+                if code:
+                    return False
+                names = [name for name in output.splitlines() if name]
+                if not names:
+                    return True
+                if any(not _NATIVE_CONTAINER.fullmatch(name) for name in names):
+                    return False
+                for name in names:
+                    await _docker_output("rm", "-f", name)
+            code, output = await _docker_output(
+                "ps", "-aq", "--filter", label, "--format", "{{.Names}}",
+            )
+            return code == 0 and not output.strip()
+        except OSError:
+            return False
 
     async def errors(self):
         while chunk := await self.process.stderr.read(4096):
@@ -277,6 +346,15 @@ class Worker:
             finally:
                 assert self.native_journal is not None
                 self.native_journal.close()
+        native_clean = await self.cleanup_native_containers()
+        if not native_clean:
+            self.store.append(self.sid, {"kind": "runtime_error",
+                                         "error": "Native Docker cleanup could not be verified"})
+            self.store.append(self.sid, {"kind": "runtime_state", "lifecycle": "failed",
+                                         "activity": "idle"})
+        elif (self.native_terminal_payload is not None
+              and self.store.session(self.sid)["snapshot"]["lifecycle"] not in TERMINAL):
+            self.store.append(self.sid, self.native_terminal_payload)
         for future in self.pending.values():
             if not future.done():
                 future.set_exception(ValueError(f"Worker exited ({code})"))
@@ -292,7 +370,7 @@ class Worker:
                     "kind": "runtime_state",
                     "activity": "idle",
                     "lifecycle": (
-                        "failed" if failed_at_startup else
+                        "failed" if failed_at_startup or not native_clean else
                         "closed" if self.closing or code == 0 else "interrupted"
                     ),
                 },
@@ -339,7 +417,8 @@ class Worker:
             try:
                 await self.command("close", timeout=2)
                 self.process.stdin.close()
-                await asyncio.wait_for(asyncio.shield(self.tasks[2]), timeout=18)
+                await asyncio.wait_for(asyncio.shield(self.tasks[2]),
+                                       timeout=self.close_timeout)
             except (TimeoutError, ValueError, BrokenPipeError):
                 await terminate_tree(self.process)
         if self.tasks:
@@ -351,13 +430,33 @@ class Manager:
         self.store, self.scripted = store, scripted
         self.workers: dict[str, Worker] = {}
         self.locks: dict[str, asyncio.Lock] = {}
+        self.recover_native: list[str] = []
         for engagement in store.engagements():
             for session in store.sessions(engagement["id"]):
                 if session["snapshot"]["lifecycle"] not in TERMINAL:
-                    store.append(
-                        session["id"],
-                        {"kind": "runtime_state", "lifecycle": "interrupted", "activity": "idle"},
-                    )
+                    if session.get("runtime") == "native_codex":
+                        self.recover_native.append(session["id"])
+                        store.append(session["id"], {
+                            "kind": "runtime_state", "lifecycle": "stopping", "activity": "idle",
+                        })
+                    else:
+                        store.append(session["id"], {
+                            "kind": "runtime_state", "lifecycle": "interrupted",
+                            "activity": "idle",
+                        })
+
+    async def reconcile_native(self) -> None:
+        """Fence stale native runs before the restarted service accepts requests."""
+        for sid in self.recover_native:
+            clean = await Worker(self.store, sid, self.scripted).cleanup_native_containers()
+            if not clean:
+                self.store.append(sid, {"kind": "runtime_error",
+                                        "error": "Native Docker cleanup could not be verified"})
+            self.store.append(sid, {
+                "kind": "runtime_state", "lifecycle": "interrupted" if clean else "failed",
+                "activity": "idle",
+            })
+        self.recover_native.clear()
 
     def lock(self, eid: str):
         return self.locks.setdefault(eid, asyncio.Lock())

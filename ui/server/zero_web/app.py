@@ -382,6 +382,8 @@ async def begin_session(request, data, *, replay_path=None):
                 return JSONResponse(
                     {"error": "End the current session before starting a new configuration"}, 409
                 )
+            if old.get("runtime") == "native_codex" and "runtime" not in data:
+                raise ValueError("Choose a runtime explicitly after a native session")
         cfg = validate_config(data["config"])
         if not cfg["goal"] or not cfg["goal"].strip():
             raise ValueError("Enter the first assessment goal")
@@ -735,6 +737,7 @@ def create_app(data_root: Path | None = None, *, scripted=False, dev_origin=None
 
     @asynccontextmanager
     async def lifespan(app):
+        await manager.reconcile_native()
         yield
         await manager.close()
         store.db.close()

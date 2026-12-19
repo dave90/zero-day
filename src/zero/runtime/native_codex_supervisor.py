@@ -178,6 +178,11 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         layout = self.layout
         return [
             "run", "-d", "--init", "--name", self.name,
+            # The host knows this ID before Docker starts. A service crash or
+            # forced worker kill can find an actor even before session_started
+            # reaches the journal.
+            "--label", f"zero.native.session_id={self.session_id}",
+            "--label", f"zero.native.run_id={self.run_id}",
             "--network", "none", "--read-only", "--cap-drop", "ALL",
             "--cap-add", "SETUID", "--cap-add", "SETGID",
             "--security-opt", "no-new-privileges", "--user", "0:0",

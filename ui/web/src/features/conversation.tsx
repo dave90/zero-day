@@ -356,6 +356,7 @@ export function Conversation({
     input = useRef<HTMLTextAreaElement>(null),
     programmatic = useRef(false);
   const state = session?.snapshot,
+    nativeSession = session?.runtime === "native_codex",
     pending = Object.values(state?.interactions || {}),
     messages = [...history, ...(state?.messages || [])].filter(
       (m) =>
@@ -394,6 +395,10 @@ export function Conversation({
   }, [state?.seq, pending.length]);
   async function send() {
     if (!draft.trim() || sending) return;
+    if (nativeSession) {
+      setNote("This native session accepts one goal. Start another session explicitly to continue.");
+      return;
+    }
     const shortcut = draft.trim().toLowerCase();
     const targets: Record<string, string> = {
       "/scope": "workspace?section=Scope%20context",
@@ -623,6 +628,7 @@ export function Conversation({
           <textarea
             ref={input}
             aria-label="Assessment goal or message"
+            disabled={nativeSession}
             value={draft}
             onChange={(e) => onDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -716,6 +722,7 @@ export function Conversation({
                 className="send-button"
                 aria-label={live ? "Send message" : "Start assessment"}
                 disabled={
+                  nativeSession ||
                   !draft.trim() ||
                   sending ||
                   pending.some((p) => p.kind === "plan_checkpoint")
@@ -735,7 +742,7 @@ export function Conversation({
           <span>
             {note ||
               (session?.runtime === "native_codex"
-                ? "Frozen scope and network routing apply to native actions. Review the recorded decisions and evidence."
+                ? "Frozen scope and network routing apply to native actions. This session accepts one goal."
                 : "Scope is advisory. Review decisions and independently validated evidence.")}
           </span>
           <span>

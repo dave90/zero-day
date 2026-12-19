@@ -23,7 +23,9 @@ header. The JSON example shows the required configuration fields; a real call
 must include the complete versioned `config` from `/api/v1/config-schema`.
 The frontend does not yet offer controls for choosing this runtime or entering
 the pinned routes. The selection applies to this session, not every later run
-in the attack workspace.
+in the attack workspace. The native session composer is disabled after launch.
+A later session request must explicitly choose its runtime; omitting the runtime
+after a native session is rejected rather than silently starting legacy mode.
 
 The service starts a separate host worker. That worker invokes the native
 Codex runner, which freezes `pentest.md`, starts one networkless Kali actor at a
@@ -32,9 +34,12 @@ host-private journal path and planned lead/validator session IDs over its
 worker IPC. It opens its own SQLite connection and projects only committed
 native rows to its existing snapshot and SSE stream. The startup API
 acknowledges only after a journaled Kali container start; worker exit drains
-the remaining rows before closing the Studio run. A service refresh reopens
-the saved snapshot and native cursors. Deleting the attack removes its owned
-native run and journal directories after worker teardown.
+the remaining rows before closing the Studio run. Each actor has a run-owned
+Docker label before startup reaches the journal. Studio verifies removal of
+labeled actors before publishing a terminal lifecycle; a restarted service
+reconciles incomplete native runs before serving requests. A service refresh
+reopens the saved snapshot and native cursors. Deleting the attack removes its
+owned native run and journal directories after worker teardown.
 
 This route is one-shot. Follow-up messages, orchestrated mode, Swarm, Ralph,
 Claude, and HTTPS path-scoped targets are not supported by this Studio selector.

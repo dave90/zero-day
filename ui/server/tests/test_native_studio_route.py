@@ -6,6 +6,7 @@ import io
 import json
 
 import httpx
+import pytest
 
 from zero.findings.schema import Finding, FindingRecord
 from zero.runtime import HostEvent, RuntimeEvent, RuntimeJournal
@@ -13,7 +14,8 @@ from zero.runtime.native_cli import NativeRunReport
 from zero.runtime.native_single_flow import NativeSingleFlowResult
 from zero_web import native_worker
 from zero_web.app import create_app
-from zero_web.sessions import Worker
+from zero_web.native_bridge import NativeJournalStudioBridge
+from zero_web.sessions import Manager, Worker
 from zero_web.storage import Store
 
 
@@ -61,6 +63,15 @@ async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch):
             )).json()
             assert session["runtime"] == "native_codex"
             assert session["target_routes"] == ["http://fixture.test:8080=127.0.0.1:8080"]
+            app.state.store.append(session["id"], {
+                "kind": "runtime_state", "lifecycle": "closed", "activity": "idle",
+            })
+            downgrade = await client.post(url, json={
+                "config": cfg, "idempotency_key": "implicit-followup",
+            })
+            assert downgrade.status_code == 422
+            assert "Choose a runtime explicitly" in downgrade.text
+            assert app.state.store.engagement(attack["id"])["session_id"] == session["id"]
             native_parent = app.state.store.root / "native-runs"
             native_paths = [native_parent / response.json()["session_id"],
                             native_parent / f"{response.json()['session_id']}-host"]
@@ -136,6 +147,189 @@ async def test_service_polls_lead_and_validator_after_lead_closes(tmp_path):
             ]
             assert app.state.store.native_binding(sid, "native-lead")["position"] == 2
             assert app.state.store.native_binding(sid, "native-validator")["position"] == 3
+
+
+async def test_native_projection_failure_requests_worker_shutdown(tmp_path, monkeypatch):
+    store = Store(tmp_path / "studio")
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {"files_root": "zero_files"})
+    sid, run_id = session["id"], session["run_id"]
+    store.annotate_session(sid, {"runtime": "native_codex"})
+    worker = Worker(store, sid, scripted=False)
+    journal_path = tmp_path / "native-journal.sqlite3"
+    shutdown = asyncio.Event()
+
+    async def close():
+        shutdown.set()
+
+    monkeypatch.setattr(worker, "close", close)
+    with RuntimeJournal(journal_path) as journal:
+        journal.append_runtime(RuntimeEvent(
+            session_id="native-lead", run_id=run_id, event_id="wrong-actor", sequence=1,
+            actor_id="other-actor", turn_id="turn-1", kind="agent_text_delta",
+            payload={"text": "untrusted"},
+        ))
+        worker.native_bridges = [NativeJournalStudioBridge(
+            journal=journal, store=store, studio_session_id=sid,
+            native_session_id="native-lead", run_id=run_id, actor_id="lead",
+        )]
+        await asyncio.wait_for(worker.poll_native(), 2)
+    await asyncio.wait_for(shutdown.wait(), 2)
+    assert worker.native_stop.is_set()
+    assert store.native_binding(sid, "native-lead")["failure"]
+    assert store.session(sid)["snapshot"]["lifecycle"] == "failed"
+
+
+@pytest.mark.parametrize("cleanup_ok", [True, False])
+async def test_native_terminal_waits_for_verified_docker_cleanup(
+    tmp_path, monkeypatch, cleanup_ok,
+):
+    store = Store(tmp_path / "studio")
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {"files_root": "zero_files"})
+    sid, run_id = session["id"], session["run_id"]
+    store.annotate_session(sid, {"runtime": "native_codex"})
+    worker = Worker(store, sid, scripted=False)
+    terminal = {"version": 1, "type": "event", "run_id": run_id, "payload": {
+        "kind": "runtime_state", "lifecycle": "closed", "activity": "idle",
+        "scope_digest": "a" * 64,
+    }}
+
+    class Output:
+        def __init__(self):
+            self.lines = [json.dumps(terminal).encode() + b"\n", b""]
+
+        async def readline(self):
+            return self.lines.pop(0)
+
+    class Process:
+        stdout = Output()
+        returncode = 0
+
+        async def wait(self):
+            return 0
+
+    worker.process = Process()
+    await worker.read()
+    assert store.session(sid)["snapshot"]["lifecycle"] == "starting"
+    calls = []
+
+    async def docker(*args):
+        calls.append(args)
+        return (0, "") if cleanup_ok else (1, "")
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    worker.tasks = [asyncio.get_running_loop().create_future()]
+    worker.tasks[0].set_result(None)
+    worker.ready = True
+    await worker.watch()
+    assert calls[0] == (
+        "ps", "-aq", "--filter", f"label=zero.native.run_id={run_id}",
+        "--format", "{{.Names}}",
+    )
+    snapshot = store.session(sid)["snapshot"]
+    assert snapshot["lifecycle"] == ("closed" if cleanup_ok else "failed")
+    if cleanup_ok:
+        assert snapshot["effective"]["scope_digest"] == "a" * 64
+    else:
+        assert "cleanup could not be verified" in snapshot["error"]
+
+
+async def test_native_cleanup_removes_prejournal_labeled_actor(tmp_path, monkeypatch):
+    store = Store(tmp_path / "studio")
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {"files_root": "zero_files"})
+    store.annotate_session(session["id"], {"runtime": "native_codex"})
+    worker = Worker(store, session["id"], scripted=False)
+    name = "zero-native-012345abcdef"
+    calls = []
+
+    async def docker(*args):
+        calls.append(args)
+        if args[0] == "ps":
+            return 0, f"{name}\n" if len(calls) == 1 else ""
+        assert args == ("rm", "-f", name)
+        return 0, name
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    assert await worker.cleanup_native_containers()
+    assert calls[0][3] == f"label=zero.native.run_id={session['run_id']}"
+    assert calls[1] == ("rm", "-f", name)
+    assert calls[2][0] == "ps"
+
+
+async def test_malformed_native_binding_still_cleans_run_labeled_actor(tmp_path, monkeypatch):
+    store = Store(tmp_path / "studio")
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {"files_root": "zero_files"})
+    sid, run_id = session["id"], session["run_id"]
+    store.annotate_session(sid, {"runtime": "native_codex"})
+    worker = Worker(store, sid, scripted=False)
+    binding = {"version": 1, "type": "native_binding", "run_id": run_id,
+               "journal_path": "/wrong/path", "actors": {"lead": "native-lead"}}
+
+    class Output:
+        def __init__(self):
+            self.lines = [json.dumps(binding).encode() + b"\n", b""]
+
+        async def readline(self):
+            return self.lines.pop(0)
+
+    class Process:
+        stdout = Output()
+        returncode = None
+
+        async def wait(self):
+            return self.returncode
+
+    worker.process = Process()
+    terminated = []
+
+    async def terminate(process):
+        terminated.append(True)
+        process.returncode = 1
+
+    monkeypatch.setattr("zero_web.sessions.terminate_tree", terminate)
+    await worker.read()
+    assert terminated == [True]
+    name = "zero-native-012345abcdef"
+    calls = []
+
+    async def docker(*args):
+        calls.append(args)
+        if args[0] == "rm":
+            return 0, name
+        return 0, name + "\n" if len(calls) == 1 else ""
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    worker.tasks = [asyncio.get_running_loop().create_future()]
+    worker.tasks[0].set_result(None)
+    await worker.watch()
+    assert calls[1] == ("rm", "-f", name)
+    assert store.session(sid)["snapshot"]["lifecycle"] == "failed"
+
+
+async def test_service_restart_reconciles_stale_native_actor_before_serving(tmp_path, monkeypatch):
+    store = Store(tmp_path / "studio")
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {"files_root": "zero_files"})
+    sid = session["id"]
+    store.annotate_session(sid, {"runtime": "native_codex"})
+    manager = Manager(store)
+    assert store.session(sid)["snapshot"]["lifecycle"] == "stopping"
+    name = "zero-native-012345abcdef"
+    calls = []
+
+    async def docker(*args):
+        calls.append(args)
+        if args[0] == "rm":
+            return 0, name
+        return 0, name + "\n" if len(calls) == 1 else ""
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    await manager.reconcile_native()
+    assert calls[1] == ("rm", "-f", name)
+    assert store.session(sid)["snapshot"]["lifecycle"] == "interrupted"
 
 
 async def test_native_worker_ack_follows_journaled_container_start(tmp_path, monkeypatch):

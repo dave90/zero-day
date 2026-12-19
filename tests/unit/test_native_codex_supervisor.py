@@ -78,6 +78,21 @@ def test_supervisor_registers_actor_scoped_proxied_playwright_mcp():
     ][-1] == "actor-😀"
 
 
+def test_docker_actor_is_labeled_before_startup_journal_event(tmp_path: Path):
+    layout, auth, routes = _setup(tmp_path)
+    with RuntimeJournal(tmp_path / "host" / "events.sqlite3") as journal:
+        supervisor = NativeCodexSessionSupervisor(
+            journal, layout, image="unused", session_id="native-lead", run_id="run-1",
+            actor_id="lead", reviewer=CommandValidatorAgent(_Agent(), layout.scope),
+            auth_source=auth, target_routes=routes,
+        )
+        args = supervisor._container_args()
+        assert [args[i + 1] for i, token in enumerate(args[:-1]) if token == "--label"] == [
+            "zero.native.session_id=native-lead", "zero.native.run_id=run-1",
+        ]
+        assert journal.events_after("native-lead") == []
+
+
 @pytest.mark.parametrize("location", ["engagement", "work", "symlinked-work"])
 def test_auth_source_cannot_be_inside_actor_or_engagement_mounts(tmp_path: Path, location):
     layout, _auth, routes = _setup(tmp_path)
