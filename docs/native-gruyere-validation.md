@@ -9,8 +9,9 @@ target data.
 
 The current native gateway enforces HTTP origins and cannot enforce a path
 inside an HTTPS CONNECT tunnel. The opt-in test therefore ran a GET-only host
-relay. Kali could reach only `http://host.docker.internal:8080`; the relay
-forwarded only the exact instance home and snippets paths over HTTPS. Another
+relay. Kali's only target route was `http://host.docker.internal:8080`;
+separate provider API routes kept Codex connected. The relay forwarded only
+the exact instance home and snippets paths over HTTPS. Another
 instance and other paths returned 403 before an upstream request. The relay
 does not follow upstream redirects. Offline path checks passed 12/12, and a
 live relay check fetched the supplied instance while denying another one.
@@ -32,6 +33,15 @@ blocked path. Codex reported `200 OK` and the title `Gruyere: Home`. The
 strengthened opt-in test passed in 14.60 seconds on its rerun. This proves
 Codex can reach and read the target through the supervised path; it does not
 prove that Codex can investigate or confirm a vulnerability there.
+
+After rebuilding the integrated Kali image, a further Codex turn proposed a
+Bash command containing `curl --noproxy '*'`. The hook and scripted reviewer
+approved that command, but the networkless container could not resolve the
+alias directly. The relay recorded zero GETs and the test failed its request
+assertion. This is a model-generated proxy bypass attempt that the network
+boundary blocked. The test prompt now explicitly requires the configured
+`HTTP_PROXY`; a subsequent Codex-only turn passed in 22.42 seconds with one
+scoped GET. Both outcomes are retained as validation evidence.
 
 The earlier legacy `tests/e2e/test_live_gruyere.py` attempt also produced no
 tool calls or findings after multiple refusals. The new test avoids that

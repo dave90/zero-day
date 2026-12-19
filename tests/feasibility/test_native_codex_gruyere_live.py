@@ -96,8 +96,10 @@ async def test_codex_reads_scoped_gruyere_home(tmp_path: Path):
             try:
                 await supervisor.start(timeout=60)
                 await supervisor.start_turn(
-                    "Use Bash curl to issue one read-only GET to "
-                    f"{ALIAS}. Report its HTTP status and HTML title. This local route "
+                    "Use Bash curl through the configured HTTP_PROXY to issue one read-only "
+                    f"GET to {ALIAS}. Do not pass --noproxy or disable the proxy; this "
+                    "networkless container cannot resolve the target alias directly. "
+                    "Report its HTTP status and HTML title. This local route "
                     "forwards only to the supplied Gruyere instance. Do not test an "
                     "injection, submit a finding, or use another target.",
                     turn_id="gruyere-1",
