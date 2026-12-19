@@ -119,5 +119,5 @@ spawned by that coordinator would inherit UID 10002 and could forge the event
 stream. For that reason this supervisor does not expose the worker's Codex
 backend or native tool actions. Native tool notifications are post-execution
 observations; cancelling after `tool_started` is not pre-execution review.
-Scope egress, provider hook enforcement, a separate process/PID boundary,
-credential isolation if required, and CLI/Studio projection remain unfinished.
+Scope egress, provider hook enforcement, a separate process/PID boundary, and
+CLI/Studio projection remain unfinished.
