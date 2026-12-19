@@ -1,4 +1,4 @@
-"""Opt-in Codex adapter smoke in the candidate Kali image.
+"""Opt-in Codex adapter smoke using the baked package in the Kali image.
 
 Run: uv run pytest -m live_codex tests/feasibility/test_codex_agent_session_kali_live.py -q
 This is a text-only event check, not an action, scope, or credential isolation gate.
@@ -15,9 +15,8 @@ import pytest
 
 
 pytestmark = [pytest.mark.docker, pytest.mark.live, pytest.mark.live_codex]
-IMAGE = "zero-native-browser:candidate"
+IMAGE = "zero-sandbox:latest"
 SCRIPT = Path(__file__).with_name("native_codex_adapter_smoke.py")
-PACKAGE = Path(__file__).resolve().parents[2] / "src" / "zero"
 
 
 def test_codex_agent_session_streams_in_candidate_kali(tmp_path: Path):
@@ -26,11 +25,11 @@ def test_codex_agent_session_streams_in_candidate_kali(tmp_path: Path):
     source_auth = Path.home() / ".codex" / "auth.json"
     if not source_auth.is_file():
         pytest.skip("Host Codex auth.json is unavailable")
-    image = os.environ.get("ZERO_NATIVE_CANDIDATE_IMAGE", IMAGE)
+    image = os.environ.get("ZERO_NATIVE_TEST_IMAGE", IMAGE)
     available = subprocess.run(["docker", "image", "inspect", image],
                                capture_output=True, text=True)
     if available.returncode:
-        pytest.skip(f"Build the candidate Kali image as {image} first")
+        pytest.skip(f"Build the Kali image as {image} first")
 
     home = tmp_path / "codex-home"
     home.mkdir(mode=0o700)
@@ -41,8 +40,7 @@ def test_codex_agent_session_streams_in_candidate_kali(tmp_path: Path):
         result = subprocess.run([
             "docker", "run", "--rm", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev",
             "--entrypoint", "python3", "--mount",
-            f"type=bind,src={PACKAGE},dst=/opt/zero/zero,readonly",
-            "--mount", f"type=bind,src={SCRIPT},dst=/probe.py,readonly",
+            f"type=bind,src={SCRIPT},dst=/probe.py,readonly",
             "--mount", f"type=bind,src={home},dst=/codex-home",
             "--mount", f"type=bind,src={tmp_path},dst=/work",
             "-e", "CODEX_HOME=/codex-home", "-e", "PYTHONPATH=/opt/zero",
@@ -50,7 +48,7 @@ def test_codex_agent_session_streams_in_candidate_kali(tmp_path: Path):
         ], capture_output=True, text=True, timeout=180)
     finally:
         auth.unlink(missing_ok=True)
-    assert result.returncode == 0, f"candidate Kali adapter exited {result.returncode}"
+    assert result.returncode == 0, f"baked Kali adapter exited {result.returncode}"
     details = json.loads(result.stdout)
     assert details["terminal"] == "turn_completed", details
     assert "text_completed" in details["kinds"], details
