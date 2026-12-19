@@ -51,7 +51,7 @@ def parse_native_validation(text: str) -> Validation:
     try:
         raw = json.loads(text, object_pairs_hook=_unique_json_keys,
                          parse_constant=_reject_nonfinite)
-    except (json.JSONDecodeError, NativeValidationOutputError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise NativeValidationOutputError("validator output must be exact JSON") from exc
     if not isinstance(raw, dict) or set(raw) != {"validation"}:
         raise NativeValidationOutputError("validator output needs only validation")

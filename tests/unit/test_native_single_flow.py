@@ -239,6 +239,7 @@ async def test_candidate_needs_distinct_completed_validator_turn(tmp_path: Path,
     '"candidate_event_id":"forged"}}',
     '{"validation":{"verdict":"confirmed","rationale":"x","reproducer":"y",'
     '"cvss40_score":"9.0"}}',
+    '{"validation":' + '9' * 5000 + '}',
 ])
 async def test_invalid_validator_output_keeps_candidate_pending(
     tmp_path: Path, bad_output: str,
