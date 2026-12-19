@@ -297,16 +297,29 @@ class CommandReviewService:
         self.operator = operator
         self.journal_binding = journal_binding
         self._seen: set[str] = set()
+        self._fenced_turns: set[str] = set()
         self._lock = asyncio.Lock()
 
     async def decide(self, proposal: ActionProposal) -> ReviewVerdict:
+        verdict, _turn_id = await self.decide_for_hook(proposal)
+        return verdict
+
+    async def decide_for_hook(self, proposal: ActionProposal) -> tuple[ReviewVerdict, str | None]:
+        """Return the host-bound turn with the verdict for the bridge reply fence."""
         proposal.validate()
+        binding = self.journal_binding
+        try:
+            turn_id = binding.active_turn() if binding is not None else None
+        except Exception:
+            return ReviewVerdict("reject", "host active turn unavailable"), None
         async with self._lock:
             if proposal.call_id in self._seen:
-                return ReviewVerdict("reject", "duplicate call ID")
+                return ReviewVerdict("reject", "duplicate call ID"), turn_id
+            if binding is not None and turn_id in self._fenced_turns:
+                return ReviewVerdict("reject", "turn is cancelled"), turn_id
             self._seen.add(proposal.call_id)
-        if self.journal_binding is not None:
-            return await self._decide_journal(proposal, self.journal_binding)
+        if binding is not None:
+            return await self._decide_journal(proposal, binding, turn_id), turn_id
         try:
             self.audit.append("proposal", proposal)
             assessment = assess_scope(proposal, self.scope)
@@ -334,21 +347,58 @@ class CommandReviewService:
                         )
             self.audit.append("decision", proposal, scope_decision=assessment.decision,
                               decision=verdict.decision, reason=verdict.reason)
-            return verdict
+            return verdict, None
         except Exception:
-            return ReviewVerdict("reject", "review record or service failed")
+            return ReviewVerdict("reject", "review record or service failed"), None
+
+    def fence_turn(self, turn_id: str) -> None:
+        """Block this host turn immediately; the bridge waits out in-flight replies.
+
+        This does not journal cancellation. The supervisor must separately
+        commit its cancel_turn command after awaiting bridge.fence_turn().
+        """
+        if self.journal_binding is None:
+            raise ReviewError("turn fencing requires a host journal binding")
+        if (not isinstance(turn_id, str) or not turn_id or len(turn_id) > 160
+                or any(ord(char) < 33 or ord(char) > 126 for char in turn_id)):
+            raise ReviewError("invalid turn ID")
+        self._fenced_turns.add(turn_id)
+
+    def checked_reply(self, proposal: ActionProposal, verdict: ReviewVerdict,
+                      turn_id: str | None) -> ReviewVerdict:
+        """Recheck an approval while the bridge owns its reply-write lock."""
+        if verdict.decision != "approve":
+            return verdict
+        binding = self.journal_binding
+        if binding is None:
+            return verdict
+        if (turn_id is None or turn_id in self._fenced_turns
+                or proposal.actor_id != binding.actor_id):
+            return ReviewVerdict("reject", "turn is cancelled or unbound")
+        try:
+            if binding.active_turn() != turn_id or binding.journal.hook_decision(
+                session_id=binding.session_id, run_id=binding.run_id,
+                actor_id=binding.actor_id, turn_id=turn_id, call_id=proposal.call_id,
+                proposal_event_id=_hook_event_id("hook", proposal.call_id),
+            ) != "approve":
+                raise ReviewError("journal approval is no longer current")
+        except Exception:
+            return ReviewVerdict("reject", "journal approval is no longer current")
+        return verdict
 
     async def _decide_journal(self, proposal: ActionProposal,
-                              binding: JournalReviewBinding) -> ReviewVerdict:
+                              binding: JournalReviewBinding,
+                              turn_id: str | None) -> ReviewVerdict:
         """Commit a proposal and its decisions on the host before replying.
 
         Private JSONL is a mirror. An affirmative mirror entry can precede a
         failed journal write, in which case the hook receives a rejection.
         """
         try:
-            turn_id = binding.active_turn()
             if not isinstance(turn_id, str) or not turn_id or proposal.actor_id != binding.actor_id:
                 raise ReviewError("review proposal has no matching active host actor and turn")
+            if turn_id in self._fenced_turns or binding.active_turn() != turn_id:
+                raise ReviewError("host turn was fenced before proposal")
             proposal_id = _hook_event_id("hook", proposal.call_id)
 
             def host_event(kind: str, origin: str, decision: str, reason: str) -> HostEvent:
@@ -411,7 +461,7 @@ class CommandReviewService:
                                       decision=verdict.decision, reason=verdict.reason)
                     self.audit.append("decision", proposal, scope_decision=assessment.decision,
                                       decision=verdict.decision, reason=verdict.reason)
-                    if binding.active_turn() != turn_id:
+                    if binding.active_turn() != turn_id or turn_id in self._fenced_turns:
                         raise ReviewError("host active turn changed during operator review")
                     binding.journal.append_host(host_event(
                         "operator_decision", "operator", verdict.decision, verdict.reason,
@@ -419,13 +469,13 @@ class CommandReviewService:
                 else:
                     self.audit.append("decision", proposal, scope_decision=assessment.decision,
                                       decision=verdict.decision, reason=verdict.reason)
-                    if binding.active_turn() != turn_id:
+                    if binding.active_turn() != turn_id or turn_id in self._fenced_turns:
                         raise ReviewError("host active turn changed during command review")
                     binding.journal.append_host(host_event(
                         "review_decision", "command_validator", verdict.decision,
                         verdict.reason,
                     ))
-            if binding.active_turn() != turn_id:
+            if binding.active_turn() != turn_id or turn_id in self._fenced_turns:
                 raise ReviewError("host active turn changed before hook reply")
             final = binding.journal.hook_decision(
                 session_id=binding.session_id, run_id=binding.run_id,
@@ -454,6 +504,17 @@ class DockerExecReviewBridge:
         self.service = service
         self.process: asyncio.subprocess.Process | None = None
         self._task: asyncio.Task[None] | None = None
+        self._reply_lock = asyncio.Lock()
+
+    async def fence_turn(self, turn_id: str) -> None:
+        """Fence the turn and wait for any started hook reply write to finish.
+
+        Call this before acknowledging cancellation. An approval already sent
+        to the container can still execute until provider/container teardown.
+        """
+        self.service.fence_turn(turn_id)
+        async with self._reply_lock:
+            pass
 
     async def start(self) -> None:
         self.process = await asyncio.create_subprocess_exec(
@@ -481,16 +542,28 @@ class DockerExecReviewBridge:
                     proposal = ActionProposal.from_dict(
                         json.loads(raw, object_pairs_hook=_unique_keys),
                     )
-                    verdict = await self.service.decide(proposal)
-                    answer = {"call_id": proposal.call_id,
-                              "scope_digest": proposal.scope_digest,
-                              "decision": verdict.decision, "reason": verdict.reason}
+                    verdict, turn_id = await self.service.decide_for_hook(proposal)
                 except Exception:
-                    answer = {"decision": "reject", "reason": "invalid review request"}
-                self.process.stdin.write((json.dumps(answer) + "\n").encode())
-                await self.process.stdin.drain()
+                    proposal = None
+                    verdict = ReviewVerdict("reject", "invalid review request")
+                    turn_id = None
+                await self._send_answer(proposal, verdict, turn_id)
         except (OSError, ValueError):
             pass  # A disconnected relay leaves the next hook request denied.
+
+    async def _send_answer(self, proposal: ActionProposal | None,
+                           verdict: ReviewVerdict, turn_id: str | None) -> None:
+        assert self.process is not None and self.process.stdin is not None
+        async with self._reply_lock:
+            if proposal is not None:
+                verdict = self.service.checked_reply(proposal, verdict, turn_id)
+                answer = {"call_id": proposal.call_id,
+                          "scope_digest": proposal.scope_digest,
+                          "decision": verdict.decision, "reason": verdict.reason}
+            else:
+                answer = {"decision": "reject", "reason": verdict.reason}
+            self.process.stdin.write((json.dumps(answer) + "\n").encode())
+            await self.process.stdin.drain()
 
     async def aclose(self) -> None:
         if self.process is not None:

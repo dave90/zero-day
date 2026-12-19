@@ -123,10 +123,14 @@ call IDs link the decisions to the proposal without consuming runtime sequence.
 The private JSONL is a mirror, and a failed journal write denies the hook even
 if the mirror already says approve. Cancellation before a delayed reviewer or
 operator answer blocks that decision. Cancellation after the final journal
-check but before hook delivery remains a transport race. The host collector
-and CLI/Studio supervisor do not yet instantiate this binding. A real reviewer
-model session must run in
-a separate restricted container and no-hook `CODEX_HOME`; the offline tests use
+check but before hook delivery remains a transport race unless the supervisor
+first awaits `DockerExecReviewBridge.fence_turn(turn_id)`. This host fence marks
+the turn immediately, rechecks approval under the reply-write lock, and waits
+for any already started write before cancellation is acknowledged. An approval
+already delivered can still run until provider or container teardown. The host
+collector and CLI/Studio supervisor do not yet instantiate this binding. A real
+reviewer model session must run in a separate restricted container and no-hook
+`CODEX_HOME`; the offline tests use
 a scripted session. The top-level URL check cannot interpret scripts, encoded
 targets, redirects, browser state, or child processes. The independent egress
 gate covers those requests. An agent shell sharing the hook UID can read hook

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import AsyncIterator
 
 import pytest
@@ -14,6 +15,7 @@ from zero.runtime.command_review import (
     ActionProposal,
     CommandReviewService,
     CommandValidatorAgent,
+    DockerExecReviewBridge,
     JournalReviewBinding,
     ReviewAudit,
     ReviewError,
@@ -341,6 +343,97 @@ async def test_journal_operator_approval_has_matching_final_state(tmp_path: Path
     ]
     assert events[-1]["payload"]["proposal_event_id"] == events[0]["event_id"]
     assert events[-1]["payload"]["decision"] == "approve"
+    journal.close()
+
+
+async def test_bridge_fence_denies_delayed_reviewer_and_later_proposals(tmp_path: Path):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class DelayedReviewer(ScriptedReviewer):
+        async def stream_turn(self, prompt: str, *, turn_id: str) -> AsyncIterator[AgentEvent]:
+            entered.set()
+            await release.wait()
+            async for event in super().stream_turn(prompt, turn_id=turn_id):
+                yield event
+
+    review, journal, _ = journal_service(tmp_path, DelayedReviewer())
+    bridge = DockerExecReviewBridge("unused", "/tmp/unused.sock", review)
+    first = asyncio.create_task(review.decide(proposal(
+        review.scope, "Bash", {"command": "true"}, "first",
+    )))
+    await asyncio.wait_for(entered.wait(), 1)
+    await bridge.fence_turn("turn-1")
+    release.set()
+    assert (await first).decision == "reject"
+    assert [item["event"]["kind"] for item in journal.events_after("session-1")] == [
+        "action_proposed", "scope_decision",
+    ]
+    assert (await review.decide(proposal(
+        review.scope, "Bash", {"command": "true"}, "later",
+    ))).decision == "reject"
+    assert len(journal.events_after("session-1")) == 2
+    journal.close()
+
+
+async def test_bridge_fence_waits_for_inflight_reply_and_denies_later_write(tmp_path: Path):
+    review, journal, _ = journal_service(tmp_path, ScriptedReviewer())
+    action = proposal(review.scope, "Bash", {"command": "true"})
+    verdict, turn_id = await review.decide_for_hook(action)
+    assert verdict.decision == "approve" and turn_id == "turn-1"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class PausingWriter:
+        def __init__(self) -> None:
+            self.answers: list[dict] = []
+
+        def write(self, data: bytes) -> None:
+            self.answers.append(json.loads(data))
+
+        async def drain(self) -> None:
+            entered.set()
+            await release.wait()
+
+    writer = PausingWriter()
+    bridge = DockerExecReviewBridge("unused", "/tmp/unused.sock", review)
+    bridge.process = SimpleNamespace(stdin=writer)
+    sending = asyncio.create_task(bridge._send_answer(action, verdict, turn_id))
+    await asyncio.wait_for(entered.wait(), 1)
+    fencing = asyncio.create_task(bridge.fence_turn("turn-1"))
+    await asyncio.sleep(0)
+    assert not fencing.done()  # Cancellation acknowledgement waits for the started write.
+    release.set()
+    await sending
+    await fencing
+    assert writer.answers[0]["decision"] == "approve"  # Already in flight.
+    await bridge._send_answer(action, verdict, turn_id)
+    assert writer.answers[1]["decision"] == "reject"
+    journal.close()
+
+
+async def test_bridge_rechecks_direct_journal_cancellation_before_write(tmp_path: Path):
+    review, journal, _ = journal_service(tmp_path, ScriptedReviewer())
+    action = proposal(review.scope, "Bash", {"command": "true"})
+    verdict, turn_id = await review.decide_for_hook(action)
+
+    class CapturingWriter:
+        def __init__(self) -> None:
+            self.answer: dict | None = None
+
+        def write(self, data: bytes) -> None:
+            self.answer = json.loads(data)
+
+        async def drain(self) -> None:
+            pass
+
+    writer = CapturingWriter()
+    bridge = DockerExecReviewBridge("unused", "/tmp/unused.sock", review)
+    bridge.process = SimpleNamespace(stdin=writer)
+    journal.submit_command(HostCommand(
+        session_id="session-1", run_id="run-1", command_id="cancel-before-write",
+        kind="cancel_turn", actor_id="pentester-1", turn_id="turn-1",
+    ))
+    await bridge._send_answer(action, verdict, turn_id)
+    assert writer.answer is not None and writer.answer["decision"] == "reject"
     journal.close()
 
 
