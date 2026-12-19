@@ -23,6 +23,13 @@ class _Target(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(size)
         self.server.visits.append((self.command, self.path, dict(self.headers), body))
+        if self.path == "/hold":
+            self.server.hold_started.set()
+            if self.server.hold_release.wait(3):
+                self.connection.settimeout(2)
+                if self.connection.recv(1) == b"":
+                    self.server.hold_peer_closed.set()
+            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", EXCLUDED + "/blocked")
@@ -35,6 +42,8 @@ class _Target(BaseHTTPRequestHandler):
         self.send_header("Set-Cookie", "renewed=yes; Path=/")
         self.send_header("Connection", "X-Response-Hop")
         self.send_header("X-Response-Hop", "upstream-secret")
+        self.send_header("Proxy-Connection", "X-Proxy-Response")
+        self.send_header("X-Proxy-Response", "proxy-secret")
         self.send_header("Proxy-Authenticate", "Basic synthetic")
         self.end_headers()
         if self.command != "HEAD":
@@ -50,6 +59,9 @@ class _Server(ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _Target)
         self.visits: list[tuple[str, str, dict[str, str], bytes]] = []
+        self.hold_started = threading.Event()
+        self.hold_release = threading.Event()
+        self.hold_peer_closed = threading.Event()
 
     def __enter__(self):
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -102,12 +114,14 @@ def test_authenticated_post_forwards_body_and_end_to_end_headers(proxy):
             "Host": "evil.test:9090", "Content-Type": "application/json",
             "Cookie": "session=synthetic", "Authorization": "Bearer synthetic",
             "Proxy-Authorization": "Basic synthetic", "Connection": "X-Remove",
-            "X-Remove": "hop-secret",
+            "X-Remove": "hop-secret", "Proxy-Connection": "X-Proxy-Only",
+            "X-Proxy-Only": "proxy-secret",
         },
     )
     assert status == 200 and body == b"target ok"
     assert headers["Set-Cookie"] == "renewed=yes; Path=/"
     assert "Connection" not in headers and "X-Response-Hop" not in headers
+    assert "Proxy-Connection" not in headers and "X-Proxy-Response" not in headers
     assert "Proxy-Authenticate" not in headers
     method, path, forwarded, payload = allowed.visits[0]
     assert (method, path, payload) == ("POST", "/submit", b'{"item":1}')
@@ -117,6 +131,7 @@ def test_authenticated_post_forwards_body_and_end_to_end_headers(proxy):
     assert forwarded["authorization"] == "Bearer synthetic"
     assert forwarded["content-type"] == "application/json"
     assert "proxy-authorization" not in forwarded and "x-remove" not in forwarded
+    assert "proxy-connection" not in forwarded and "x-proxy-only" not in forwarded
     assert excluded.visits == []
 
 
@@ -202,3 +217,65 @@ def test_oversize_response_is_refused(proxy, monkeypatch):
     assert status == 502
     assert allowed.visits[0][1] == "/too-large"
     assert excluded.visits == []
+
+
+@pytest.mark.parametrize("method,body", [("GET", None), ("POST", b"synthetic")])
+def test_close_rejects_http_request_paused_after_dial(proxy, monkeypatch, method, body):
+    gateway, allowed, excluded = proxy
+    entered = threading.Event()
+    release = threading.Event()
+    original = gateway.send_http_request
+
+    def paused(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "send_http_request", paused)
+    outcome: list[object] = []
+
+    def request() -> None:
+        try:
+            outcome.append(_request(gateway, method, ALLOWED + "/late", body=body))
+        except Exception as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=request, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(3)
+        gateway.close()
+    finally:
+        release.set()
+        thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert len(outcome) == 1 and isinstance(outcome[0], Exception)
+    assert allowed.visits == [] and excluded.visits == []
+    assert gateway._tunnels == set()
+
+
+def test_close_terminates_active_http_response_sockets(proxy):
+    gateway, allowed, excluded = proxy
+    outcome: list[object] = []
+
+    def request() -> None:
+        try:
+            outcome.append(_request(gateway, "GET", ALLOWED + "/hold"))
+        except Exception as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=request, daemon=True)
+    thread.start()
+    try:
+        assert allowed.hold_started.wait(3)
+        assert len(gateway._tunnels) == 2
+        gateway.close()
+        assert gateway._tunnels == set()
+        assert len(allowed.visits) == 1
+        assert excluded.visits == []
+    finally:
+        allowed.hold_release.set()
+        thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert len(outcome) == 1 and isinstance(outcome[0], Exception)
+    assert allowed.hold_peer_closed.wait(2)

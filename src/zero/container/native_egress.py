@@ -131,7 +131,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
 
     def _forward_headers(self, body: bytes) -> dict[str, str] | None:
         nominated = {item.strip().lower()
-                     for value in self.headers.get_all("Connection", [])
+                     for field in ("Connection", "Proxy-Connection")
+                     for value in self.headers.get_all(field, [])
                      for item in value.split(",")}
         excluded = _HOP_BY_HOP | nominated | {"host", "content-length", "expect"}
         headers: dict[str, str] = {}
@@ -167,10 +168,26 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         if parts.query:
             path += "?" + parts.query
         upstream = http.client.HTTPConnection(endpoint.host, endpoint.port, timeout=10)
+        upstream_socket: socket.socket | None = None
         try:
+            # Connect first; closing the gateway may win while this dial waits.
+            # Registration and the HTTP write share the shutdown lock, so a
+            # handler that registers late cannot reconnect and send afterward.
+            upstream.connect()
+            upstream_socket = upstream.sock
+            if upstream_socket is None:
+                raise OSError("upstream did not establish a socket")
             # The absolute URL, not an actor-supplied Host header, determines
             # both the physical dial and authority seen by the target.
-            upstream.request(self.command, path, body=body or None, headers=headers)
+            if not server.send_http_request(
+                self.connection, upstream, self.command, path, body, headers,
+            ):
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                self.connection.close()
+                return
             response = upstream.getresponse()
             response_body = response.read(MAX_RESPONSE_BODY + 1)
             if len(response_body) > MAX_RESPONSE_BODY:
@@ -178,7 +195,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 return
             self.send_response(response.status)
             response_connection = {item.strip().lower()
-                                   for value in response.headers.get_all("Connection", [])
+                                   for field in ("Connection", "Proxy-Connection")
+                                   for value in response.headers.get_all(field, [])
                                    for item in value.split(",")}
             response_excluded = _HOP_BY_HOP | response_connection | {"content-length"}
             for key, value in response.getheaders():
@@ -193,8 +211,11 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 self.wfile.write(response_body)
         except (OSError, http.client.HTTPException, ValueError):
-            self.send_error(502, "scoped upstream unavailable")
+            if not server.is_closing():
+                self.send_error(502, "scoped upstream unavailable")
         finally:
+            if upstream_socket is not None:
+                server.unregister_tunnel(self.connection, upstream_socket)
             upstream.close()
 
     def do_CONNECT(self) -> None:
@@ -306,6 +327,25 @@ class ScopeGateway(ThreadingHTTPServer):
                 return False
             self._tunnels.update((client, upstream))
             return True
+
+    def send_http_request(
+        self, client: socket.socket, upstream: http.client.HTTPConnection,
+        method: str, path: str, body: bytes, headers: dict[str, str],
+    ) -> bool:
+        """Register both sockets and send only before shutdown takes the lock."""
+        upstream_socket = upstream.sock
+        if upstream_socket is None:
+            raise OSError("upstream socket is not connected")
+        with self._tunnels_lock:
+            if self._closing:
+                return False
+            self._tunnels.update((client, upstream_socket))
+            upstream.request(method, path, body=body or None, headers=headers)
+            return True
+
+    def is_closing(self) -> bool:
+        with self._tunnels_lock:
+            return self._closing
 
     def unregister_tunnel(self, client: socket.socket, upstream: socket.socket) -> None:
         with self._tunnels_lock:

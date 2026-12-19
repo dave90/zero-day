@@ -95,10 +95,11 @@ tunnel have not been hardened against arbitrary HTTP/2, slow request headers,
 payload smuggling, provider authentication, or TLS SNI/authority mismatch.
 HTTPS target CONNECT carries opaque TLS bytes, so its destination IP/port is
 pinned but its encrypted Host/SNI is not checked. Provider routes can resolve
-DNS on each dial. Gateway `close()` terminates registered CONNECT tunnels but
-does not cancel an in-flight forwarded HTTP request; that request may finish
-upstream after `close()` returns. Host cancellation therefore cannot yet claim
-that all target HTTP traffic has stopped.
+DNS on each dial. Gateway `close()` also shuts down registered HTTP client and
+upstream sockets. An HTTP handler that finishes dialing after shutdown begins
+cannot send a new request: registration and the HTTP write share the shutdown
+lock. A remote server may continue processing a request already sent before
+shutdown, even after these local sockets close.
 The host frame reader serializes per-stream writes, so a stalled stream can
 delay others for up to its socket timeout. Shell traffic can use provider
 CONNECT exceptions; the gateway does not restrict them to the Codex process.
