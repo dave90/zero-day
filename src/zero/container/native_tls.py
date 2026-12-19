@@ -100,7 +100,15 @@ class TargetTLSAuthority:
                                  _context: ssl.SSLContext) -> int | None:
             # A CONNECT authority alone cannot authorize a TLS stream. A
             # different SNI could select an excluded vhost on the same IP.
-            if name is None or name.lower() != origin.host:
+            # Standard clients omit SNI for IP literals. The decrypted Host
+            # check and pinned upstream IP SAN verification still apply.
+            if name is None:
+                try:
+                    ipaddress.ip_address(origin.host)
+                except ValueError:
+                    return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+                return None
+            if name.lower() != origin.host:
                 return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
             return None
 

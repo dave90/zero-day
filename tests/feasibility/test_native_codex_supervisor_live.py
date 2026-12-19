@@ -41,7 +41,10 @@ class _UnusedReviewer(AgentSession):
         pass
 
 
-async def test_real_codex_text_turn_uses_native_supervisor(tmp_path: Path):
+@pytest.mark.parametrize("target_scheme", ["http", "https"])
+async def test_real_codex_text_turn_uses_native_supervisor(
+    tmp_path: Path, target_scheme: str,
+):
     auth_source = Path.home() / ".codex" / "auth.json"
     if not auth_source.is_file():
         pytest.skip("host Codex subscription login unavailable")
@@ -53,17 +56,19 @@ async def test_real_codex_text_turn_uses_native_supervisor(tmp_path: Path):
     engagement.mkdir()
     (engagement / "pentest.md").write_text(
         "# Synthetic scope\n```zero-scope\n"
-        '{"version":1,"allow":["http://fixture.test:8080"],"exclude":[]}\n'
+        f'{{"version":1,"allow":["{target_scheme}://fixture.test:8080"],'
+        '"exclude":[]}\n'
         "```\n", encoding="utf-8",
     )
     layout = prepare_native_layout(engagement, tmp_path / "private-run")
+    session_id = f"native-live-{target_scheme}-session"
     with RuntimeJournal(tmp_path / "host-journal" / "events.sqlite3") as journal:
         supervisor = NativeCodexSessionSupervisor(
             journal, layout, image=IMAGE,
-            session_id="native-live-session", run_id="native-live-run", actor_id="lead",
+            session_id=session_id, run_id="native-live-run", actor_id="lead",
             reviewer=CommandValidatorAgent(_UnusedReviewer(), layout.scope),
             auth_source=auth_source,
-            target_routes={Origin("http", "fixture.test", 8080):
+            target_routes={Origin(target_scheme, "fixture.test", 8080):
                            GatewayEndpoint("127.0.0.1", 8080)},
             provider_routes={
                 Origin("https", "chatgpt.com", 443): GatewayEndpoint("chatgpt.com", 443),
@@ -76,7 +81,7 @@ async def test_real_codex_text_turn_uses_native_supervisor(tmp_path: Path):
                                         turn_id="live-text-1")
             finished = await supervisor.wait_turn("live-text-1", timeout=150)
             assert finished["payload"]["status"] == "completed"
-            rows = journal.events_after("native-live-session")
+            rows = journal.events_after(session_id)
             text = "".join(row["event"]["payload"]["text"] for row in rows
                            if row["event"]["kind"] == "agent_text_end")
             assert "READY" in text

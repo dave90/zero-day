@@ -1,6 +1,7 @@
 """The target HTTPS tunnel inspects SNI, Host, and path before any pinned dial."""
 from __future__ import annotations
 
+import ipaddress
 import socket
 import ssl
 import threading
@@ -59,17 +60,21 @@ class _Server(ThreadingHTTPServer):
         self.thread.join(timeout=5)
 
 
-def _fixture_certificate(tmp_path) -> tuple[str, str, ssl.SSLContext]:
+def _fixture_certificate(tmp_path, host: str = ORIGIN.host) -> tuple[str, str, ssl.SSLContext]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, ORIGIN.host)])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
     now = datetime.now(UTC)
+    try:
+        subject_name = x509.IPAddress(ipaddress.ip_address(host))
+    except ValueError:
+        subject_name = x509.DNSName(host)
     cert = (
         x509.CertificateBuilder().subject_name(name).issuer_name(name)
         .public_key(key.public_key()).serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(minutes=1))
         .not_valid_after(now + timedelta(days=1))
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName(ORIGIN.host)]),
+        .add_extension(x509.SubjectAlternativeName([subject_name]),
                        critical=False)
         .sign(key, hashes.SHA256())
     )
@@ -106,7 +111,7 @@ def proxy(tmp_path):
 
 
 def _connect(gateway: ScopeGateway, *, authority: str = "allowed.test:443",
-             sni: str = "allowed.test") -> ssl.SSLSocket:
+             sni: str | None = "allowed.test", verify: bool = True) -> ssl.SSLSocket:
     raw = socket.create_connection(("127.0.0.1", gateway.port), 3)
     raw.settimeout(3)
     raw.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
@@ -115,7 +120,14 @@ def _connect(gateway: ScopeGateway, *, authority: str = "allowed.test:443",
         response += raw.recv(4096)
     assert response.startswith(b"HTTP/1.1 200"), response
     assert gateway.target_tls is not None
-    context = ssl.create_default_context(cadata=gateway.target_tls.ca_pem.decode())
+    if verify:
+        context = ssl.create_default_context(cadata=gateway.target_tls.ca_pem.decode())
+    else:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    if sni is None:
+        context.check_hostname = False
     return context.wrap_socket(raw, server_hostname=sni)
 
 
@@ -146,12 +158,41 @@ def test_target_https_path_and_host_are_checked_before_upstream(proxy):
 def test_target_https_rejects_other_sni_and_authority(proxy):
     gateway, target = proxy
     with pytest.raises((ssl.SSLError, OSError)):
-        _connect(gateway, sni="excluded.test")
+        _connect(gateway, sni="excluded.test", verify=False)
+    with pytest.raises((ssl.SSLError, OSError)):
+        _connect(gateway, sni=None)
     raw = socket.create_connection(("127.0.0.1", gateway.port), 3)
     with raw:
         raw.sendall(b"CONNECT excluded.test:443 HTTP/1.1\r\n\r\n")
         assert b" 403 " in raw.recv(4096).split(b"\r\n", 1)[0]
     assert target.visits == []
+
+
+def test_ip_literal_https_client_without_sni_uses_ip_san_and_exact_host(tmp_path):
+    origin = Origin("https", "127.0.0.1", 443)
+    cert, key, upstream_context = _fixture_certificate(tmp_path, host=origin.host)
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        '```zero-scope\n{"version":1,"allow":["https://127.0.0.1:443"],'
+        '"exclude":[]}\n```\n'
+    )
+    frozen = freeze_pentest_md(engagement, tmp_path / "snapshot")
+    with ExitStack() as stack:
+        target = stack.enter_context(_Server(cert, key))
+        gateway = stack.enter_context(ScopeGateway(
+            frozen, {origin: GatewayEndpoint("127.0.0.1", target.server_port)},
+            upstream_tls_context=upstream_context,
+        ))
+        with _connect(gateway, authority="127.0.0.1:443", sni="127.0.0.1") as client:
+            client.sendall(
+                b"GET /ip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            response = bytearray()
+            while chunk := client.recv(65536):
+                response.extend(chunk)
+        assert b" 200 " in response.split(b"\r\n", 1)[0]
+        assert target.visits == [("/ip", "127.0.0.1:443")]
 
 
 def test_target_https_rejects_duplicate_host_and_untrusted_upstream(proxy):

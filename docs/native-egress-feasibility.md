@@ -132,10 +132,14 @@ verifies the upstream certificate for the allowed hostname. Provider CONNECT
 remains a separate opaque exception. Local no-model Docker tests showed curl
 and Chromium reaching the allowed HTTPS instance path, while a sibling path,
 excluded private path, and another virtual host caused zero upstream requests.
-A redirect to the excluded virtual host was denied. The supervisor also staged
-the CA bundle and browser NSS trust in a real Kali container before a successful
-curl request. A read-only direct HTTPS GET to the exact supplied Gruyere
-instance returned 200; a different instance path returned 403.
+A redirect to the excluded virtual host was denied. An IP-literal HTTPS scope
+also passed with a standard client that omitted SNI; the gateway still checked
+the decrypted Host and the upstream IP SAN. The supervisor staged the CA bundle
+and browser NSS trust in a real Kali container before a successful curl request.
+A benign real Codex text turn completed with an HTTPS target route configured,
+showing that the CA bundle did not disrupt that provider connection. A read-only
+direct HTTPS GET to the exact supplied Gruyere instance returned 200; a
+different instance path returned 403.
 
 An earlier HTTP alias validation changed the browser origin and was therefore
 limited evidence for the original HTTPS site. More release evidence is still

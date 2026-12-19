@@ -16,7 +16,7 @@ from tests.unit.test_native_https_gateway import ORIGIN, _fixture_certificate, _
 from tests.e2e.test_native_codex_session import _FakeCodexSupervisor, _Reviewer
 from zero.container.native_egress import DockerExecEgressRelay, GatewayEndpoint, ScopeGateway
 from zero.container.native_layout import prepare_native_layout
-from zero.orchestrator.frozen_scope import freeze_pentest_md
+from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.journal import RuntimeJournal
 
@@ -187,3 +187,45 @@ async def test_native_supervisor_stages_target_ca_for_shell_and_browser(tmp_path
                 assert target.visits == [("/instance/supervisor", "allowed.test:443")]
             finally:
                 await supervisor.close()
+
+
+async def test_kali_curl_ip_literal_https_omits_sni_but_keeps_ip_san(tmp_path):
+    origin = Origin("https", "127.0.0.1", 443)
+    cert, key, upstream_context = _fixture_certificate(tmp_path, host=origin.host)
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        '```zero-scope\n{"version":1,"allow":["https://127.0.0.1:443"],'
+        '"exclude":[]}\n```\n'
+    )
+    frozen = freeze_pentest_md(engagement, tmp_path / "snapshot")
+    with ExitStack() as stack:
+        target = stack.enter_context(_Server(cert, key))
+        gateway = stack.enter_context(ScopeGateway(
+            frozen, {origin: GatewayEndpoint("127.0.0.1", target.server_port)},
+            upstream_tls_context=upstream_context,
+        ))
+        assert gateway.target_tls is not None
+        name = f"zero-native-https-ip-{uuid.uuid4().hex[:8]}"
+        _docker(
+            "run", "-d", "--rm", "--init", "--name", name,
+            "--network", "none", "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--tmpfs", "/tmp:rw,uid=0,gid=0,mode=1777,size=64m",
+            "--entrypoint", "sh", IMAGE, "-c", "sleep 60",
+        )
+        try:
+            _docker("exec", "-i", "--user", "0:0", name, "sh", "-c",
+                    "cat > /tmp/zero-target-ca.pem && chmod 644 /tmp/zero-target-ca.pem",
+                    input_bytes=gateway.target_tls.ca_pem)
+            with DockerExecEgressRelay(name, gateway) as relay:
+                result = _docker(
+                    "exec", "--user", "10001:10001", name,
+                    "curl", "--noproxy", "", "--cacert", "/tmp/zero-target-ca.pem",
+                    "--proxy", f"http://127.0.0.1:{relay.port}",
+                    "--fail-with-body", "--max-time", "10", origin.url + "/ip",
+                )
+                assert b"allowed HTTPS fixture" in result.stdout
+                assert target.visits == [("/ip", "127.0.0.1:443")]
+        finally:
+            _docker("rm", "-f", name)
