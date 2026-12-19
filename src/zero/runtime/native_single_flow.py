@@ -121,22 +121,8 @@ class NativeSingleAgentFlow:
             try:
                 result = await self._run(prompt)
             except Exception as exc:  # noqa: BLE001
-                error = f"{type(exc).__name__}: {exc}"
-                records: tuple[FindingRecord, ...] = ()
-                try:
-                    self.manager.actor(self.lead_actor_id)
-                except NativeActorManagerError:
-                    pass
-                else:
-                    try:
-                        records = self.manager.project_candidate_findings(
-                            self.lead_actor_id,
-                        ).records
-                    except Exception as projection_exc:  # noqa: BLE001
-                        error += ("; candidate projection failed: "
-                                  f"{type(projection_exc).__name__}: {projection_exc}")
                 result = NativeSingleFlowResult(
-                    "failed", "unknown", records=records, error=error,
+                    "failed", "unknown", error=f"{type(exc).__name__}: {exc}",
                 )
         finally:
             try:
@@ -144,6 +130,23 @@ class NativeSingleAgentFlow:
             except Exception as exc:  # noqa: BLE001
                 result = replace(result, outcome="failed",
                                  error=f"native actor cleanup failed: {type(exc).__name__}")
+            # The close fence drains any candidate events that arrived while a
+            # timed-out turn was being stopped. Replay after that fence so the
+            # host finding store includes every acknowledged pending claim.
+            try:
+                self.manager.actor(self.lead_actor_id)
+            except NativeActorManagerError:
+                pass
+            else:
+                try:
+                    records = self.manager.project_candidate_findings(
+                        self.lead_actor_id,
+                    ).records
+                    result = replace(result, records=records)
+                except Exception as exc:  # noqa: BLE001
+                    result = replace(result, outcome="failed",
+                                     error=(result.error + "; " if result.error else "")
+                                     + f"candidate projection failed: {type(exc).__name__}: {exc}")
         return result
 
     async def _run(self, prompt: str) -> NativeSingleFlowResult:
