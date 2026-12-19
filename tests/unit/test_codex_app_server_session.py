@@ -1,0 +1,236 @@
+"""Scripted Codex app-server streams; these tests never run a model turn."""
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+import pytest
+
+from zero.llm.codex_app_server import (
+    AppServerError,
+    CodexAppServerSession,
+    CodexStdioTransport,
+    NativeActionBoundaryUnavailable,
+    decode_codex_event,
+)
+
+
+class ScriptedTransport:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.notifications: list[tuple[str, dict]] = []
+        self.messages: asyncio.Queue[dict | Exception] = asyncio.Queue()
+        self.turn_number = 0
+        self.started = asyncio.Event()
+        self.closed = False
+
+    async def request(self, method: str, params: dict) -> dict:
+        self.calls.append((method, params))
+        if method == "thread/start":
+            return {"thread": {"id": "codex-thread-1"}}
+        if method == "thread/resume":
+            return {"thread": {"id": params["threadId"]}}
+        if method == "turn/start":
+            self.turn_number += 1
+            self.started.set()
+            return {"turn": {"id": f"codex-turn-{self.turn_number}"}}
+        if method == "turn/interrupt":
+            await self.messages.put({"method": "turn/completed", "params": {
+                "threadId": "codex-thread-1",
+                "turn": {"id": params["turnId"], "status": "interrupted", "items": []},
+            }})
+        return {}
+
+    async def notify(self, method: str, params: dict) -> None:
+        self.notifications.append((method, params))
+
+    async def next_message(self) -> dict:
+        item = await self.messages.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class ScriptedStdioTransport(ScriptedTransport, CodexStdioTransport):
+    """Use scripted messages while exercising the real-transport opt-in guard."""
+
+
+def msg(method: str, *, provider_turn: str = "codex-turn-1",
+        item: dict | None = None, delta: str | None = None, status: str | None = None,
+        thread: str = "codex-thread-1") -> dict:
+    params: dict = {"threadId": thread, "turnId": provider_turn}
+    if item is not None:
+        params["item"] = item
+    if delta is not None:
+        params["delta"] = delta
+        params["itemId"] = item["id"] if item else "item-1"
+    if status is not None:
+        params["turn"] = {"id": provider_turn, "status": status, "items": []}
+    return {"method": method, "params": params}
+
+
+async def test_scripted_stream_preserves_actor_turn_arguments_and_outputs(tmp_path: Path):
+    transport = ScriptedTransport()
+    shell_start = {"id": "shell-1", "type": "commandExecution", "command": "curl -I example.test",
+                   "cwd": "/work", "status": "inProgress"}
+    shell_end = {**shell_start, "status": "completed", "exitCode": 0,
+                 "aggregatedOutput": "HTTP/1.1 200 OK\n"}
+    mcp_start = {"id": "mcp-1", "type": "mcpToolCall", "server": "playwright",
+                 "tool": "browser_navigate", "arguments": {"url": "http://example.test:8080"}}
+    mcp_end = {**mcp_start, "status": "completed", "result": {"title": "Example"}}
+    edit_start = {"id": "edit-1", "type": "fileChange",
+                  "changes": [{"path": "/work/evidence.txt", "kind": "add"}]}
+    edit_end = {**edit_start, "status": "completed"}
+    for event in [
+        msg("item/agentMessage/delta", delta="wrong", provider_turn="other-turn"),
+        msg("turn/started", status="inProgress"),
+        msg("item/agentMessage/delta", delta="Checking "),
+        msg("item/started", item=shell_start),
+        msg("item/commandExecution/outputDelta", item=shell_start, delta="HTTP/1.1 "),
+        msg("item/completed", item=shell_end),
+        msg("item/started", item=mcp_start),
+        msg("item/completed", item=mcp_end),
+        msg("item/started", item=edit_start),
+        msg("item/completed", item=edit_end),
+        msg("item/completed", item={"id": "message-1", "type": "agentMessage",
+                                    "text": "Checking complete."}),
+        msg("turn/completed", status="completed"),
+    ]:
+        await transport.messages.put(event)
+    session = CodexAppServerSession(transport, actor_id="pentester-7", cwd=tmp_path)
+    events = [event async for event in session.stream_turn("Inspect the fixture", turn_id="zero-9")]
+    assert [event.kind for event in events] == [
+        "turn_started", "text_delta", "tool_started", "tool_output_delta",
+        "tool_completed", "tool_started", "tool_completed", "tool_started",
+        "tool_completed", "text_completed", "turn_completed",
+    ]
+    assert {(event.actor_id, event.turn_id, event.provider_turn_id, event.thread_id)
+            for event in events} == {("pentester-7", "zero-9", "codex-turn-1", "codex-thread-1")}
+    assert events[2].item_id == "shell-1" and events[2].payload["item"] == shell_start
+    assert events[4].payload["item"] == shell_end
+    assert events[5].payload["item"] == mcp_start
+    assert events[6].payload["item"] == mcp_end
+    assert events[7].payload["item"] == edit_start
+    assert events[8].payload["item"] == edit_end
+    assert transport.calls == [
+        ("initialize", {"clientInfo": {"name": "zero_native", "title": "Zero Native Runtime",
+                                       "version": "0.1.0"}}),
+        ("thread/start", {"cwd": str(tmp_path), "approvalPolicy": "never",
+                          "sandbox": "read-only"}),
+        ("turn/start", {"threadId": "codex-thread-1",
+                        "input": [{"type": "text", "text": "Inspect the fixture"}]}),
+    ]
+    assert transport.notifications == [("initialized", {})]
+
+
+async def test_follow_up_reuses_thread_and_resume_loads_existing_thread(tmp_path: Path):
+    transport = ScriptedTransport()
+    session = CodexAppServerSession(transport, actor_id="lead", cwd=tmp_path)
+    await transport.messages.put(msg("turn/completed", status="completed"))
+    assert [e.kind async for e in session.stream_turn("First", turn_id="zero-1")] == [
+        "turn_completed",
+    ]
+    await transport.messages.put(msg("turn/completed", provider_turn="codex-turn-2",
+                                     status="completed"))
+    assert [e.kind async for e in session.stream_turn("Follow up", turn_id="zero-2")] == [
+        "turn_completed",
+    ]
+    assert [method for method, _ in transport.calls].count("thread/start") == 1
+    assert [method for method, _ in transport.calls].count("initialize") == 1
+
+    resumed_transport = ScriptedTransport()
+    resumed = CodexAppServerSession(resumed_transport, actor_id="lead", cwd=tmp_path,
+                                    thread_id="codex-thread-1")
+    await resumed_transport.messages.put(msg("turn/completed", status="completed"))
+    assert [e.kind async for e in resumed.stream_turn("Continue", turn_id="zero-3")] == [
+        "turn_completed",
+    ]
+    assert [method for method, _ in resumed_transport.calls] == [
+        "initialize", "thread/resume", "turn/start",
+    ]
+
+
+async def test_cancellation_uses_provider_turn_id_and_waits_for_terminal_event(tmp_path: Path):
+    transport = ScriptedTransport()
+    session = CodexAppServerSession(transport, actor_id="validator-1", cwd=tmp_path)
+
+    async def collect():
+        return [event async for event in session.stream_turn("Validate", turn_id="zero-turn")]
+
+    task = asyncio.create_task(collect())
+    await asyncio.wait_for(transport.started.wait(), 1)
+    await session.cancel_turn("zero-turn")
+    events = await task
+    assert [event.kind for event in events] == ["turn_cancelled"]
+    assert ("turn/interrupt", {"threadId": "codex-thread-1", "turnId": "codex-turn-1"}) \
+        in transport.calls
+    with pytest.raises(AppServerError, match="not active"):
+        await session.cancel_turn("zero-turn")
+
+
+async def test_provider_stream_failure_yields_attributed_failure(tmp_path: Path):
+    transport = ScriptedTransport()
+    await transport.messages.put(AppServerError("connection lost"))
+    session = CodexAppServerSession(transport, actor_id="lead", cwd=tmp_path)
+    events = [event async for event in session.stream_turn("Hello", turn_id="zero-1")]
+    assert len(events) == 1 and events[0].kind == "turn_failed"
+    assert events[0].actor_id == "lead" and events[0].turn_id == "zero-1"
+    assert "connection lost" in events[0].payload["error"]
+
+
+async def test_real_stdio_transport_cannot_start_turn(tmp_path: Path):
+    real_transport = object.__new__(CodexStdioTransport)
+    session = CodexAppServerSession(real_transport, actor_id="lead", cwd=tmp_path)
+    with pytest.raises(NativeActionBoundaryUnavailable, match="experimental opt-in"):
+        [event async for event in session.stream_turn("Run a command", turn_id="zero-1")]
+
+
+async def test_experimental_opt_in_allows_real_transport_turn_path(tmp_path: Path):
+    transport = ScriptedStdioTransport()
+    await transport.messages.put(msg("turn/completed", status="completed"))
+    session = CodexAppServerSession(
+        transport, actor_id="lead", cwd=tmp_path, experimental_native_turns=True,
+    )
+    assert [event.kind async for event in session.stream_turn("Hello", turn_id="zero-1")] == [
+        "turn_completed",
+    ]
+
+
+def test_decoder_drops_other_turns_and_fails_unknown_terminal_status():
+    kwargs = {"actor_id": "lead", "turn_id": "zero-1", "provider_turn_id": "codex-1",
+              "thread_id": "thread-1"}
+    assert decode_codex_event(msg("item/agentMessage/delta", provider_turn="other",
+                                  thread="thread-1", delta="x"), **kwargs) is None
+    terminal = decode_codex_event(msg("turn/completed", provider_turn="codex-1",
+                                      thread="thread-1", status="new-status"), **kwargs)
+    assert terminal is not None and terminal.kind == "turn_failed"
+
+
+async def test_stdio_transport_declines_server_request_without_approving(tmp_path: Path):
+    script = tmp_path / "fake_app_server.py"
+    script.write_text(
+        "import json,sys\n"
+        "request=json.loads(sys.stdin.readline())\n"
+        "print(json.dumps({'id': 99, 'method': 'item/commandExecution/requestApproval', "
+        "'params': {'command': 'true'}}), flush=True)\n"
+        "denial=json.loads(sys.stdin.readline())\n"
+        "print(json.dumps({'id': request['id'], 'result': {'denied': denial}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-u", str(script), stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    transport = CodexStdioTransport(process)
+    try:
+        result = await transport.request("initialize", {})
+        assert result["denied"] == {"id": 99, "result": {"decision": "decline"}}
+        event = await transport.next_message()
+        assert event == {"method": "zero/serverRequestDenied",
+                         "params": {"method": "item/commandExecution/requestApproval"}}
+    finally:
+        await transport.aclose()
