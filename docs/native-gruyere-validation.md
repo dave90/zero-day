@@ -72,3 +72,13 @@ and returned `200 OK`. A different instance path on the same origin returned
 403 at the gateway. This check used a direct HTTP client through the gateway;
 it did not run a Codex model turn or submit a finding. The local Kali curl and
 Chromium TLS tests passed separately against synthetic HTTPS fixtures.
+
+An integrated Codex-only turn then used that inspected HTTPS route to make one
+read-only GET of the exact supplied instance. The host pinned its resolved IP,
+the gateway inspected the target TLS request, and a separate scripted Command
+Validator approved the exact Bash proposal after the scope check. The opt-in
+test passed in 15.04 seconds: the gateway observed the allowed GET, the host
+journal recorded the proposal and decision, and Codex reported `200 OK` with
+the title `Gruyere: Home`. No candidate finding was submitted. This validates
+the Codex-to-Kali-to-HTTPS-target path; it does not establish that a real Codex
+reviewer will approve target actions or that the actor can find a vulnerability.

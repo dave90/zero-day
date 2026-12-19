@@ -62,9 +62,10 @@ succeeds. A service refresh reopens the saved snapshot and native cursors.
 Deleting the attack removes its owned native run, journal, and lock directories
 after worker teardown.
 
-This route is one-shot. Follow-up messages, Swarm, Ralph, Claude, and HTTPS
-target routes are not supported by this Studio selector until trusted TLS
-inspection is available.
+This route is one-shot. Follow-up messages, Swarm, Ralph, and Claude are not
+supported by this Studio selector. HTTPS target routes use the inspected
+gateway with a temporary CA; the pinned upstream must present a certificate
+trusted for the scoped origin.
 The `no_candidates` result means no candidate event was submitted, not that an
 assessment found no vulnerability. Legacy Studio launches remain the default.
 
