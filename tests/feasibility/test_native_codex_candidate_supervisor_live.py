@@ -19,6 +19,7 @@ from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.finding_projector import NativeFindingProjector
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
+from zero.runtime.native_cli import resolve_codex_provider_routes
 
 
 pytestmark = [pytest.mark.live, pytest.mark.live_codex, pytest.mark.docker]
@@ -71,10 +72,7 @@ async def test_real_codex_submits_pending_finding_through_native_mcp(tmp_path: P
             auth_source=auth_source,
             target_routes={Origin("http", "fixture.test", 8080):
                            GatewayEndpoint("127.0.0.1", 8080)},
-            provider_routes={
-                Origin("https", "chatgpt.com", 443): GatewayEndpoint("chatgpt.com", 443),
-                Origin("https", "api.openai.com", 443): GatewayEndpoint("api.openai.com", 443),
-            },
+            provider_routes=resolve_codex_provider_routes(),
         )
         try:
             await supervisor.start(timeout=60)

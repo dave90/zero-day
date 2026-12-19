@@ -1,4 +1,4 @@
-"""Ephemeral certificate authority for inspected target HTTPS proxy sessions.
+"""Ephemeral certificate authority for inspected HTTPS gateway sessions.
 
 Only the public CA certificate enters Kali. The private signing and leaf keys
 stay in a host-private temporary directory and disappear with the gateway.
@@ -21,7 +21,7 @@ from zero.orchestrator.frozen_scope import Origin
 
 
 class TargetTLSAuthority:
-    """Issue a short-lived server certificate for each pinned HTTPS origin."""
+    """Issue a short-lived server certificate for each inspected HTTPS origin."""
 
     def __init__(self, origins: tuple[Origin, ...]) -> None:
         if not origins or any(origin.scheme != "https" for origin in origins):

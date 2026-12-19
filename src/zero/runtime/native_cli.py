@@ -10,6 +10,7 @@ import asyncio
 import ipaddress
 import re
 import shutil
+import socket
 import stat
 import tempfile
 import uuid
@@ -28,10 +29,9 @@ from zero.runtime.native_orchestrated_flow import NativeOrchestratedFlow, Native
 from zero.runtime.native_single_flow import NativeSingleAgentFlow, NativeSingleFlowResult
 
 
-_PROVIDER_ROUTES = {
-    Origin("https", "chatgpt.com", 443): GatewayEndpoint("chatgpt.com", 443),
-    Origin("https", "api.openai.com", 443): GatewayEndpoint("api.openai.com", 443),
-}
+_PROVIDER_ORIGINS = (
+    Origin("https", "chatgpt.com", 443), Origin("https", "api.openai.com", 443),
+)
 MAX_NATIVE_ACTOR_LIMIT = 100
 MAX_NATIVE_TURN_BUDGET = 100
 
@@ -112,8 +112,24 @@ def parse_target_routes(scope: FrozenScope, specs: tuple[str, ...]
         routes[origin] = endpoint
     if set(routes) != expected:
         raise NativeCLIError("target routes must exactly cover allowed non-excluded origins")
-    if set(routes) & set(_PROVIDER_ROUTES):
+    if set(routes) & set(_PROVIDER_ORIGINS):
         raise NativeCLIError("target route conflicts with a Codex provider route")
+    return routes
+
+
+def resolve_codex_provider_routes() -> dict[Origin, GatewayEndpoint]:
+    """Pin public provider addresses before any actor or gateway can dial them."""
+    routes: dict[Origin, GatewayEndpoint] = {}
+    for origin in _PROVIDER_ORIGINS:
+        try:
+            answers = socket.getaddrinfo(origin.host, origin.port, type=socket.SOCK_STREAM)
+            addresses = {ipaddress.ip_address(answer[4][0]) for answer in answers}
+        except (OSError, ValueError) as exc:
+            raise NativeCLIError("Codex provider DNS resolution failed") from exc
+        if not addresses or any(not address.is_global for address in addresses):
+            raise NativeCLIError("Codex provider DNS contains a non-public address")
+        selected = sorted(addresses, key=lambda address: (address.version, int(address)))[0]
+        routes[origin] = GatewayEndpoint(str(selected), origin.port)
     return routes
 
 
@@ -161,6 +177,7 @@ async def run_native_codex(settings: NativeRunSettings, *,
         review_home = Path(folder)
         scope = freeze_pentest_md(engagement, review_home / "scope")
         routes = parse_target_routes(scope, settings.target_routes)
+        provider_routes = await asyncio.to_thread(resolve_codex_provider_routes)
         journal_home.mkdir(mode=0o700)
         if stat.S_IMODE(journal_home.stat().st_mode) != 0o700:
             raise NativeCLIError("native host journal directory must be private")
@@ -176,7 +193,7 @@ async def run_native_codex(settings: NativeRunSettings, *,
                 manager = NativeActorManager(
                     journal, engagement, run_root, image=settings.image, run_id=run_id,
                     reviewer=reviewer, auth_source=auth,
-                    target_routes=routes, provider_routes=_PROVIDER_ROUTES,
+                    target_routes=routes, provider_routes=provider_routes,
                     max_concurrent=(1 if settings.execution_mode == "a"
                                     else settings.max_concurrent),
                     max_total_actors=(1 + settings.max_validations

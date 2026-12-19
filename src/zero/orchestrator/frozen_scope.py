@@ -7,11 +7,10 @@
     ```
 
 Version 1 entries name a scheme, host, and port and cover all paths. Version 2
-rules name an origin and a slash-terminated path prefix. HTTPS target traffic
-requires the trusted TLS-inspecting gateway; opaque CONNECT remains provider
-only. This module prepares a policy
-and host-owned snapshot; it does not enforce network access or change the
-existing runtime's advisory scope.
+rules name an origin and a slash-terminated path prefix. HTTPS target and
+provider traffic require the trusted TLS-inspecting gateway. This module
+prepares a policy and host-owned snapshot; it does not enforce network access
+or change the existing runtime's advisory scope.
 """
 from __future__ import annotations
 

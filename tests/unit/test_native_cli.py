@@ -13,10 +13,38 @@ from zero.container.native_egress import GatewayEndpoint
 from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
 from zero.runtime.native_cli import (
     NativeCLIError, NativeRunReport, NativeRunSettings, parse_target_routes,
-    run_native_codex,
+    resolve_codex_provider_routes, run_native_codex,
 )
 from zero.runtime.native_orchestrated_flow import NativeOrchestratedResult, NativePentesterTurn
 from zero.runtime.native_single_flow import NativeSingleFlowResult
+
+
+@pytest.fixture(autouse=True)
+def _fixture_provider_routes(monkeypatch):
+    monkeypatch.setattr(
+        "zero.runtime.native_cli.resolve_codex_provider_routes",
+        lambda: {Origin("https", "chatgpt.com", 443): GatewayEndpoint("8.8.8.8", 443),
+                 Origin("https", "api.openai.com", 443): GatewayEndpoint("8.8.4.4", 443)},
+    )
+
+
+def test_provider_dns_is_pinned_once_and_rejects_private_answers(monkeypatch):
+    def lookup(host, port, *, type):
+        assert port == 443 and type != 0
+        return [(None, None, None, None, ("8.8.8.8", 443)),
+                (None, None, None, None, ("1.1.1.1", 443))]
+
+    monkeypatch.setattr("zero.runtime.native_cli.socket.getaddrinfo", lookup)
+    routes = resolve_codex_provider_routes()
+    assert set(routes.values()) == {GatewayEndpoint("1.1.1.1", 443)}
+
+    def rebound(_host, _port, *, type):
+        return [(None, None, None, None, ("8.8.8.8", 443)),
+                (None, None, None, None, ("127.0.0.1", 443))]
+
+    monkeypatch.setattr("zero.runtime.native_cli.socket.getaddrinfo", rebound)
+    with pytest.raises(NativeCLIError, match="non-public"):
+        resolve_codex_provider_routes()
 
 
 def _engagement(tmp_path: Path, *, version: int = 1, scheme: str = "http") -> Path:

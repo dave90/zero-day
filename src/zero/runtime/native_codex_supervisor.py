@@ -243,7 +243,8 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         self._actor_home_staged = True
 
     async def _stage_target_ca(self) -> None:
-        if self._gateway is None or self._gateway.target_tls is None:
+        # One ephemeral gateway CA covers target and provider certificates.
+        if self._gateway is None or self._gateway.tls_authority is None:
             return
         process = await asyncio.create_subprocess_exec(
             "docker", "exec", "-i", "--user", "0:0", self.name,
@@ -252,13 +253,13 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             stderr=asyncio.subprocess.DEVNULL,
         )
         try:
-            await asyncio.wait_for(process.communicate(self._gateway.target_tls.ca_pem), 30)
+            await asyncio.wait_for(process.communicate(self._gateway.tls_authority.ca_pem), 30)
         except TimeoutError:
             process.kill()
             await process.wait()
-            raise NativeSessionError("target CA staging timed out") from None
+            raise NativeSessionError("gateway CA staging timed out") from None
         if process.returncode:
-            raise NativeSessionError("could not stage the scoped target CA")
+            raise NativeSessionError("could not stage the scoped gateway CA")
         nss_home = "/home/zero-browser/.pki/nssdb"
         if await _docker(
             "exec", "--user", "10001:10001", self.name,
@@ -269,7 +270,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
                 f"-t 'C,,' -i {_TARGET_CA}"
             ),
         ):
-            raise NativeSessionError("could not trust the scoped target CA in Chromium")
+            raise NativeSessionError("could not trust the scoped gateway CA in Chromium")
 
     async def _checkpoint_codex_auth(self) -> None:
         """Read only auth.json from tmpfs into an atomic host-private checkpoint."""
@@ -301,7 +302,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             "https_proxy": _PROXY, "http_proxy": _PROXY,
             "all_proxy": _PROXY, "no_proxy": "",
         }
-        if self._gateway is not None and self._gateway.target_tls is not None:
+        if self._gateway is not None and self._gateway.tls_authority is not None:
             env.update({
                 "CURL_CA_BUNDLE": _TARGET_CA_BUNDLE,
                 "REQUESTS_CA_BUNDLE": _TARGET_CA_BUNDLE,

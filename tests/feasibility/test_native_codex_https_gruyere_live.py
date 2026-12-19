@@ -18,6 +18,7 @@ from zero.orchestrator.frozen_scope import Origin
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
+from zero.runtime.native_cli import resolve_codex_provider_routes
 
 
 pytestmark = [pytest.mark.live, pytest.mark.live_codex, pytest.mark.gruyere,
@@ -62,11 +63,7 @@ async def test_codex_reads_exact_gruyere_instance_through_inspected_https(tmp_pa
             ),
             auth_source=auth_source,
             target_routes={ORIGIN: GatewayEndpoint(pinned_ip, 443)},
-            provider_routes={
-                Origin("https", "chatgpt.com", 443): GatewayEndpoint("chatgpt.com", 443),
-                Origin("https", "api.openai.com", 443):
-                    GatewayEndpoint("api.openai.com", 443),
-            },
+            provider_routes=resolve_codex_provider_routes(),
             egress_observer=lambda method, url, allowed:
                 decisions.append((method, url, allowed)),
         )

@@ -1,9 +1,8 @@
-"""Candidate host-side scoped HTTP gateway and networkless Docker stdio relay.
+"""Host-owned scoped HTTP gateway and networkless Docker stdio relay.
 
 The host owns routes and scope; the actor container has ``--network none`` and
-can reach only a root-owned localhost relay. HTTP parsing, provider API
-continuity, and raw-socket tool parity still need release evidence before this
-can become a production launcher.
+can reach only a root-owned localhost relay. HTTPS target and provider CONNECT
+sessions are decrypted and checked before a pinned upstream dial.
 """
 from __future__ import annotations
 
@@ -12,7 +11,6 @@ import hashlib
 import http.client
 import ipaddress
 import json
-import select
 import socket
 import ssl
 import subprocess
@@ -33,11 +31,15 @@ MAX_DATA = 64 * 1024
 MAX_FRAME = 100_000
 MAX_REQUEST_BODY = 1024 * 1024
 MAX_RESPONSE_BODY = 8 * 1024 * 1024
+MAX_PROVIDER_REQUEST_BODY = 16 * 1024 * 1024
+MAX_PROVIDER_RESPONSE_BODY = 128 * 1024 * 1024
+MAX_PROVIDER_RESPONSE_HEAD = 64 * 1024
 REQUEST_READ_TIMEOUT = 10.0
 _HOP_BY_HOP = frozenset({
     "connection", "proxy-connection", "keep-alive", "proxy-authorization",
     "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade",
 })
+_CODEX_PROVIDER_HOSTS = frozenset({"chatgpt.com", "api.openai.com"})
 DecisionObserver = Callable[[str, str, bool], None]
 
 
@@ -57,8 +59,8 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """Verify the scoped hostname while connecting only to its pinned address."""
 
     def __init__(self, origin: Origin, endpoint: GatewayEndpoint,
-                 context: ssl.SSLContext) -> None:
-        super().__init__(origin.host, origin.port, timeout=10, context=context)
+                 context: ssl.SSLContext, *, timeout: float = 10) -> None:
+        super().__init__(origin.host, origin.port, timeout=timeout, context=context)
         self._endpoint = endpoint
 
     def connect(self) -> None:
@@ -104,7 +106,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         return False
 
-    def _request_body(self) -> bytes | None:
+    def _request_body(self, *, limit: int = MAX_REQUEST_BODY) -> bytes | None:
         if self.headers.get_all("Transfer-Encoding"):
             self.send_error(501, "chunked request bodies are unsupported")
             return None
@@ -126,7 +128,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_error(400, "invalid Content-Length")
             return None
-        if length > MAX_REQUEST_BODY:
+        if length > limit:
             self.send_error(413, "request body exceeds limit")
             return None
         deadline = time.monotonic() + REQUEST_READ_TIMEOUT
@@ -174,7 +176,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             return None
         return origin.url + self.path
 
-    def _forward_headers(self, body: bytes, url: str) -> dict[str, str] | None:
+    def _forward_headers(self, body: bytes, url: str, *, websocket: bool = False
+                         ) -> dict[str, str] | None:
         nominated = {item.strip().lower()
                      for field in ("Connection", "Proxy-Connection")
                      for value in self.headers.get_all(field, [])
@@ -193,11 +196,17 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         # authority. A DNS trailing dot or mixed-case URL may otherwise reach
         # a different virtual host on the pinned endpoint.
         headers["host"] = urlsplit(target_origin(url).url).netloc
+        if websocket:
+            headers["connection"] = "Upgrade"
+            headers["upgrade"] = "websocket"
         if self.headers.get_all("Content-Length") or body or self.command in {"POST", "PUT", "PATCH"}:
             headers["content-length"] = str(len(body))
         return headers
 
     def _forward_http(self) -> None:
+        if getattr(self, "_tls_provider", False):
+            self._forward_provider()
+            return
         server: ScopeGateway = self.server
         self.close_connection = True
         url = self._target_url()
@@ -272,6 +281,255 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 server.unregister_tunnel(self.connection, upstream_socket)
             upstream.close()
 
+    def _forward_provider(self) -> None:
+        """Inspect one provider request, then stream its response without logging secrets."""
+        server: ScopeGateway = self.server
+        origin: Origin = self._tls_origin
+        self.close_connection = True
+        self._provider_response_started = False
+        url = self._target_url()
+        endpoint = server.provider_route(url) if url else None
+        # Provider URL paths, headers and bodies can contain credentials. Only
+        # the fixed service origin enters the decision stream.
+        server.observe(self.command, origin.url, endpoint is not None)
+        if endpoint is None:
+            self._deny()
+            return
+        if self.request_version != "HTTP/1.1":
+            self.send_error(505, "provider requests need HTTP/1.1")
+            return
+        upgrades = self.headers.get_all("Upgrade", [])
+        websocket = bool(upgrades)
+        connections = {value.strip().lower()
+                       for header in self.headers.get_all("Connection", [])
+                       for value in header.split(",")}
+        if websocket and (self.command != "GET" or len(upgrades) != 1
+                          or upgrades[0].lower().strip() != "websocket"
+                          or "upgrade" not in connections):
+            self.send_error(400, "unsupported provider upgrade")
+            return
+        body = self._request_body(limit=MAX_PROVIDER_REQUEST_BODY)
+        if body is None:
+            return
+        if websocket and body:
+            self.send_error(400, "provider websocket handshake cannot have a body")
+            return
+        assert url is not None
+        headers = self._forward_headers(body, url, websocket=websocket)
+        if headers is None:
+            return
+        if not websocket:
+            headers["connection"] = "close"
+        parts = urlsplit(url)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        upstream = _PinnedHTTPSConnection(
+            origin, endpoint, server.upstream_tls_context, timeout=300,
+        )
+        upstream_socket: socket.socket | None = None
+        try:
+            upstream.connect()
+            upstream_socket = upstream.sock
+            if upstream_socket is None:
+                raise OSError("provider upstream did not establish a socket")
+            if not server.send_http_request(
+                self.connection, upstream, self.command, path, body, headers,
+            ):
+                return
+            if websocket:
+                self._stream_provider_websocket(upstream_socket, server)
+            else:
+                self._stream_provider_http(upstream)
+        except Exception:
+            if not self._provider_response_started and not server.is_closing():
+                self.send_error(502, "provider upstream unavailable")
+        finally:
+            if upstream_socket is not None:
+                server.unregister_tunnel(self.connection, upstream_socket)
+            upstream.close()
+
+    def _stream_provider_http(self, upstream: http.client.HTTPSConnection) -> None:
+        response = upstream.getresponse()
+        if response.status < 200:
+            raise http.client.HTTPException("provider sent an unsupported informational response")
+        excluded = _HOP_BY_HOP | {"content-length"}
+        excluded |= {value.strip().lower()
+                     for header in response.headers.get_all("Connection", [])
+                     for value in header.split(",")}
+        self.send_response(response.status, response.reason)
+        for name, value in response.getheaders():
+            if name.lower() not in excluded:
+                self.send_header(name, value)
+        body_allowed = self.command != "HEAD" and response.status not in {204, 304}
+        if body_allowed:
+            self.send_header("Transfer-Encoding", "chunked")
+        else:
+            self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self._provider_response_started = True
+        self.wfile.flush()
+        if not body_allowed:
+            return
+        total = 0
+        while data := response.read1(MAX_DATA):
+            total += len(data)
+            if total > MAX_PROVIDER_RESPONSE_BODY:
+                return
+            self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+            self.wfile.flush()
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+    def _stream_provider_websocket(self, upstream: socket.socket,
+                                   server: ScopeGateway) -> None:
+        response = bytearray()
+        while b"\r\n\r\n" not in response:
+            data = upstream.recv(min(MAX_DATA, MAX_PROVIDER_RESPONSE_HEAD - len(response)))
+            if not data or len(response) + len(data) >= MAX_PROVIDER_RESPONSE_HEAD:
+                raise http.client.HTTPException("provider websocket response head is invalid")
+            response.extend(data)
+        head, _, first_frames = bytes(response).partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        if len(lines) < 2 or not lines[0].startswith(b"HTTP/1.1 "):
+            raise http.client.HTTPException("provider websocket status is invalid")
+        try:
+            status = int(lines[0].split(b" ", 2)[1])
+        except (IndexError, ValueError) as exc:
+            raise http.client.HTTPException("provider websocket status is invalid") from exc
+        fields: dict[str, str] = {}
+        for line in lines[1:]:
+            if not line or line[:1] in {b" ", b"\t"} or b":" not in line:
+                raise http.client.HTTPException("provider websocket header is invalid")
+            name, value = line.split(b":", 1)
+            key = name.decode("ascii", "strict").lower()
+            if key in fields and key in {"connection", "upgrade", "content-length",
+                                         "transfer-encoding"}:
+                raise http.client.HTTPException("duplicate provider websocket header")
+            fields[key] = value.decode("latin-1").strip().lower()
+        if status != 101:
+            # Preserve denial/fallback bodies; a status-only response can
+            # otherwise leave the app-server waiting for bytes we discarded.
+            self._stream_provider_rejection(
+                upstream, head + b"\r\n\r\n", first_frames, fields,
+            )
+            return
+        if (fields.get("upgrade") != "websocket"
+                or "upgrade" not in {item.strip() for item in
+                                      fields.get("connection", "").split(",")}):
+            raise http.client.HTTPException("provider websocket upgrade is invalid")
+        self.wfile.write(response)
+        self.wfile.flush()
+        self._provider_response_started = True
+        upstream.settimeout(None)
+        self.connection.settimeout(None)
+
+        def pump(source: socket.socket, destination: socket.socket) -> None:
+            try:
+                while not server.is_closing():
+                    data = source.recv(MAX_DATA)
+                    if not data:
+                        break
+                    destination.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    destination.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        incoming = threading.Thread(target=pump, args=(upstream, self.connection), daemon=True)
+        incoming.start()
+        pump(self.connection, upstream)
+        incoming.join(timeout=1)
+
+    def _stream_provider_rejection(self, upstream: socket.socket, head: bytes,
+                                   first_body: bytes, fields: dict[str, str]) -> None:
+        length = fields.get("content-length")
+        encoding = fields.get("transfer-encoding")
+        if ((length is not None and not length.isdecimal())
+                or (encoding is not None and encoding != "chunked")
+                or (length is not None and encoding is not None)):
+            raise http.client.HTTPException("provider rejection framing is invalid")
+        self.wfile.write(head)
+        self.wfile.flush()
+        self._provider_response_started = True
+        if length is not None:
+            remaining = int(length)
+            if remaining > MAX_PROVIDER_RESPONSE_BODY:
+                return
+            initial = first_body[:remaining]
+            self.wfile.write(initial)
+            self.wfile.flush()
+            remaining -= len(initial)
+            while remaining:
+                data = upstream.recv(min(MAX_DATA, remaining))
+                if not data:
+                    return
+                self.wfile.write(data)
+                self.wfile.flush()
+                remaining -= len(data)
+            return
+        if len(first_body) > MAX_PROVIDER_RESPONSE_BODY:
+            return
+        self.wfile.write(first_body)
+        self.wfile.flush()
+        total = len(first_body)
+        if encoding == "chunked":
+            pending = bytearray(first_body)
+
+            def need(count: int) -> None:
+                nonlocal total
+                while len(pending) < count:
+                    data = upstream.recv(min(MAX_DATA, count - len(pending)))
+                    if not data:
+                        raise http.client.HTTPException("incomplete provider chunked response")
+                    total += len(data)
+                    if total > MAX_PROVIDER_RESPONSE_BODY:
+                        raise http.client.HTTPException("provider rejection exceeds limit")
+                    pending.extend(data)
+                    self.wfile.write(data)
+                    self.wfile.flush()
+
+            def line() -> bytes:
+                while b"\r\n" not in pending:
+                    if len(pending) >= MAX_PROVIDER_RESPONSE_HEAD:
+                        raise http.client.HTTPException("provider chunk header exceeds limit")
+                    need(len(pending) + 1)
+                index = pending.index(b"\r\n")
+                result = bytes(pending[:index])
+                del pending[:index + 2]
+                return result
+
+            while True:
+                size_text = line().split(b";", 1)[0]
+                try:
+                    size = int(size_text, 16)
+                except ValueError as exc:
+                    raise http.client.HTTPException("invalid provider chunk size") from exc
+                if size < 0 or size > MAX_PROVIDER_RESPONSE_BODY - total:
+                    raise http.client.HTTPException("provider chunk exceeds limit")
+                if size == 0:
+                    while line():
+                        pass
+                    return
+                need(size + 2)
+                if pending[size:size + 2] != b"\r\n":
+                    raise http.client.HTTPException("invalid provider chunk terminator")
+                del pending[:size + 2]
+        # Without declared framing, HTTP/1.1 uses the upstream close as EOF.
+        while total <= MAX_PROVIDER_RESPONSE_BODY:
+            data = upstream.recv(MAX_DATA)
+            if not data:
+                return
+            total += len(data)
+            if total > MAX_PROVIDER_RESPONSE_BODY:
+                return
+            self.wfile.write(data)
+            self.wfile.flush()
+
     def do_CONNECT(self) -> None:
         server: ScopeGateway = self.server
         if getattr(self, "_tls_origin", None) is not None:
@@ -280,54 +538,31 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         target_origin_ = server.target_tls_origin(self.path)
         if target_origin_ is not None:
             server.observe("CONNECT", self.path, True)
-            self._serve_target_tls(target_origin_)
+            self._serve_inspected_tls(target_origin_, provider=False)
             return
-        endpoint = server.connect_route(self.path)
-        server.observe("CONNECT", self.path, endpoint is not None)
-        if endpoint is None:
+        provider_origin = server.provider_tls_origin(self.path)
+        server.observe("CONNECT", server.connect_authority_label(self.path),
+                       provider_origin is not None)
+        if provider_origin is None:
             self._deny()
             return
-        try:
-            upstream = socket.create_connection((endpoint.host, endpoint.port), timeout=10)
-        except OSError:
-            self.send_error(502, "scoped upstream unavailable")
-            return
-        try:
-            if not server.register_tunnel(self.connection, upstream):
-                self.close_connection = True
-                try:
-                    self.connection.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                self.connection.close()
-                return
-            self.send_response(200, "Connection Established")
-            self.end_headers()
-            self.wfile.flush()
-            self.close_connection = True
-            peers = (self.connection, upstream)
-            while True:
-                ready, _, _ = select.select(peers, (), ())
-                for source in ready:
-                    data = source.recv(MAX_DATA)
-                    if not data:
-                        return
-                    (upstream if source is self.connection else self.connection).sendall(data)
-        except OSError:
-            pass
-        finally:
-            server.unregister_tunnel(self.connection, upstream)
-            upstream.close()
+        self._serve_inspected_tls(provider_origin, provider=True)
 
-    def _serve_target_tls(self, origin: Origin) -> None:
+    def _serve_inspected_tls(self, origin: Origin, *, provider: bool) -> None:
         server: ScopeGateway = self.server
-        assert server.target_tls is not None
+        assert server.tls_authority is not None
         raw = self.connection
         # wrap_socket takes ownership of the original descriptor. Keep a dup
         # registered so gateway.close can interrupt even a stalled handshake.
         monitor = raw.dup()
         if not server.register_tunnel(monitor, monitor):
             monitor.close()
+            self.close_connection = True
+            try:
+                raw.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            raw.close()
             return
         self.close_connection = True
         try:
@@ -336,13 +571,15 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
             clear_rfile, clear_wfile = self.rfile, self.wfile
             raw.settimeout(10)
-            tls = server.target_tls.context(origin).wrap_socket(raw, server_side=True)
+            tls = server.tls_authority.context(origin).wrap_socket(raw, server_side=True)
+            tls.settimeout(300 if provider else 10)
             self.connection = tls
             self.rfile = tls.makefile("rb", self.rbufsize)
             self.wfile = tls.makefile("wb", self.wbufsize)
             clear_rfile.close()
             clear_wfile.close()
             self._tls_origin = origin
+            self._tls_provider = provider
             self.close_connection = False
             while not self.close_connection and not server.is_closing():
                 self.handle_one_request()
@@ -373,8 +610,8 @@ class ScopeGateway(ThreadingHTTPServer):
     """Host-only candidate proxy using a verified frozen exact-origin snapshot.
 
     Target routes must cover every non-excluded allowed origin exactly. Provider
-    routes are separate explicit HTTPS CONNECT exceptions. Neither map is
-    writable by the actor container. Target HTTP methods use bounded bodies.
+    routes are separate explicit inspected HTTPS exceptions. Neither map is
+    writable by the actor container. HTTP methods use bounded bodies.
     """
 
     def __init__(
@@ -400,7 +637,16 @@ class ScopeGateway(ThreadingHTTPServer):
         except ValueError as exc:
             raise ScopeError("target gateway routes require pinned IP literals") from exc
         providers = dict(provider_routes or {})
-        if any(origin.scheme != "https" or origin in scope.policy.excluded for origin in providers):
+        for origin, endpoint in providers.items():
+            try:
+                address = ipaddress.ip_address(endpoint.host)
+            except ValueError as exc:
+                raise ScopeError("provider routes require pre-resolved IP literals") from exc
+            if origin.host in _CODEX_PROVIDER_HOSTS and not address.is_global:
+                raise ScopeError("Codex provider routes require public IP literals")
+        if any(origin.scheme != "https" or origin in scope.policy.excluded
+               or any(rule.origin == origin for rule in scope.policy.path_excluded)
+               for origin in providers):
             raise ScopeError("provider CONNECT route conflicts with scope")
         if set(providers) & set(target_routes):
             raise ScopeError("provider route must not override a scoped target route")
@@ -409,7 +655,9 @@ class ScopeGateway(ThreadingHTTPServer):
         self.provider_routes = providers
         self.observer = observer
         https_origins = tuple(origin for origin in target_routes if origin.scheme == "https")
-        self.target_tls = TargetTLSAuthority(https_origins) if https_origins else None
+        all_tls_origins = https_origins + tuple(providers)
+        self.tls_authority = TargetTLSAuthority(all_tls_origins) if all_tls_origins else None
+        self.target_tls = self.tls_authority if https_origins else None
         self.upstream_tls_context = upstream_tls_context or ssl.create_default_context()
         self._thread: threading.Thread | None = None
         self._tunnels: set[socket.socket] = set()
@@ -489,24 +737,48 @@ class ScopeGateway(ThreadingHTTPServer):
             return None
         return origin if origin in self.target_routes and origin.scheme == "https" else None
 
-    def connect_route(self, authority: str) -> GatewayEndpoint | None:
-        url = "https://" + authority
+    def provider_tls_origin(self, authority: str) -> Origin | None:
         try:
-            parts = urlsplit(url)
+            parts = urlsplit("https://" + authority)
             if (not parts.hostname or not parts.port or parts.path or parts.query
-                    or parts.fragment or parts.username is not None):
+                    or parts.fragment or parts.username is not None
+                    or parts.password is not None):
                 return None
-            if self.policy.classify_target(url) == TargetDecision.EXCLUDED:
-                return None
+            origin = target_origin("https://" + authority)
         except (ScopeError, ValueError):
             return None
-        origin = target_origin(url)
-        # No target CONNECT is safe under URL-origin scope: the actor controls
-        # encrypted SNI and Host after the tunnel opens. Provider routes are a
-        # distinct trusted-service exception needed for Codex continuity.
-        if origin in self.target_routes:
+        if authority != urlsplit(origin.url).netloc:
             return None
-        return self.provider_routes.get(origin)
+        return origin if origin in self.provider_routes else None
+
+    def provider_route(self, url: str) -> GatewayEndpoint | None:
+        try:
+            if urlsplit(url).scheme != "https":
+                return None
+            return self.provider_routes.get(target_origin(url))
+        except (ScopeError, ValueError):
+            return None
+
+    @staticmethod
+    def connect_authority_label(authority: str) -> str:
+        """Keep malformed CONNECT paths and credentials out of decision logs."""
+        try:
+            parts = urlsplit("https://" + authority)
+            if (not parts.hostname or not parts.port or parts.path or parts.query
+                    or parts.fragment or parts.username is not None
+                    or parts.password is not None):
+                return "<invalid-authority>"
+            origin = target_origin("https://" + authority)
+            if authority == urlsplit(origin.url).netloc:
+                return authority
+        except (ScopeError, ValueError):
+            pass
+        return "<invalid-authority>"
+
+    def connect_route(self, authority: str) -> GatewayEndpoint | None:
+        # Legacy callers can only obtain a route after TLS inspection. A raw
+        # CONNECT dial must never return a provider endpoint.
+        return None
 
     def start(self) -> ScopeGateway:
         if self._thread is not None:
@@ -517,6 +789,8 @@ class ScopeGateway(ThreadingHTTPServer):
 
     def close(self) -> None:
         with self._tunnels_lock:
+            if self._closing:
+                return
             self._closing = True
             tunnels = tuple(self._tunnels)
             self._tunnels.clear()
@@ -530,8 +804,8 @@ class ScopeGateway(ThreadingHTTPServer):
             self.shutdown()
             self._thread.join(timeout=5)
         self.server_close()
-        if self.target_tls is not None:
-            self.target_tls.close()
+        if self.tls_authority is not None:
+            self.tls_authority.close()
 
     def __enter__(self) -> ScopeGateway:
         return self.start()
