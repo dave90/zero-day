@@ -398,9 +398,9 @@ async def begin_session(request, data, *, replay_path=None):
         target_routes = data.get("target_routes", [])
         if runtime == "native_codex":
             if (replay_path is not None or manager.scripted or cfg["backend"] != "codex"
-                    or cfg["execution_mode"] != "a" or cfg["swarm_size"] != 1
+                    or cfg["execution_mode"] not in {"a", "c"} or cfg["swarm_size"] != 1
                     or cfg["ralph"] or not cfg["container"]):
-                raise ValueError("Native runtime requires live Codex single-agent Docker mode")
+                raise ValueError("Native runtime requires live Codex Docker mode without Swarm or Ralph")
             if (not isinstance(target_routes, list) or not target_routes
                     or len(target_routes) > 32 or any(
                         not isinstance(route, str) or not route or len(route) > 500

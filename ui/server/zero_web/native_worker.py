@@ -12,6 +12,7 @@ from zero.orchestrator.ownership import WorkspaceOwnership
 from zero.runtime.command_review import ActionProposal, ReviewVerdict
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_cli import NativeRunSettings, run_native_codex
+from zero_web.native_plan import native_studio_plan
 from zero_web.stdio import CommandReader
 
 
@@ -119,7 +120,7 @@ async def main() -> int:
                         pending[1].set_result(body["answer"] == "Approve this action")
                         result = {"answered": True}
                     elif action == "message":
-                        raise ValueError("Native single-agent runs are one-shot; start a new session")
+                        raise ValueError("Native runs are one-shot; start a new session")
                     else:
                         raise ValueError("Unsupported native session command")
                     send({"type": "ack", "command_id": req["command_id"], "result": result})
@@ -131,12 +132,16 @@ async def main() -> int:
             cancel.set()
             deny_pending_questions()
 
+    plan = native_studio_plan(cfg)
     settings = NativeRunSettings(
         engagement_dir=Path.cwd(), run_root=run_root,
         auth_source=Path.home() / ".codex" / "auth.json",
         image=cfg["container_image"], goal=cfg["goal"],
         target_routes=tuple(first["target_routes"]),
-        max_validations=min(3, cfg["max_total_subagents"] or 3),
+        execution_mode=plan.execution_mode,
+        max_pentesters=plan.max_pentesters,
+        max_validations=plan.max_validations,
+        max_concurrent=plan.max_concurrent,
         actor_timeout=60, turn_timeout=cfg["llm_timeout"],
         review_timeout=min(90, cfg["llm_timeout"]),
         run_id=run_id, on_ready=on_ready, cancel_event=cancel,

@@ -16,10 +16,10 @@ from zero_web.sessions import Manager, Worker
 from zero_web.storage import Store
 
 
-def _studio(tmp_path):
+def _studio(tmp_path, config=None):
     store = Store(tmp_path / "studio")
     engagement = store.create("Native", "http://fixture.test:8080", "# Frozen scope")
-    session = store.create_session(engagement["id"], {"files_root": "zero_files"})
+    session = store.create_session(engagement["id"], {"files_root": "zero_files", **(config or {})})
     store.annotate_session(session["id"], {"runtime": "native_codex"})
     return store, engagement, store.session(session["id"])
 
@@ -165,21 +165,26 @@ async def test_native_worker_pump_mirrors_new_actor_evidence_while_running(tmp_p
     worker.native_journal.close()
 
 
-async def test_restart_recovers_final_actor_file_before_marking_run_stopped(tmp_path, monkeypatch):
-    store, engagement, session = _studio(tmp_path)
+@pytest.mark.parametrize(("mode", "actor_id"), [("a", "lead"), ("c", "pentester-1")])
+async def test_restart_recovers_final_actor_file_before_marking_run_stopped(
+    tmp_path, monkeypatch, mode, actor_id,
+):
+    store, engagement, session = _studio(tmp_path, {
+        "execution_mode": mode, "max_total_subagents": 4, "max_subagents": 2,
+    })
     worker = Worker(store, session["id"], scripted=False)
-    actor = _actor_source(worker.native_run_root())
+    actor = _actor_source(worker.native_run_root(), actor_id)
     (actor / "evidence" / "final.txt").write_text("last trace")
     journal_path = (worker.native_run_root().parent / f"{session['id']}-host"
                     / f"{session['run_id']}.sqlite3")
     journal_path.parent.mkdir(parents=True)
     native_sid = "native-" + hashlib.sha256(
-        f"{session['run_id']}:lead".encode(),
+        f"{session['run_id']}:{actor_id}".encode(),
     ).hexdigest()[:24]
     with RuntimeJournal(journal_path) as journal:
         journal.append_runtime(RuntimeEvent(
             session_id=native_sid, run_id=session["run_id"], event_id="last-text",
-            sequence=1, actor_id="lead", turn_id="turn-1", kind="agent_text_delta",
+            sequence=1, actor_id=actor_id, turn_id="turn-1", kind="agent_text_delta",
             payload={"text": "Last committed result"},
         ))
     manager = Manager(store)
@@ -197,7 +202,7 @@ async def test_restart_recovers_final_actor_file_before_marking_run_stopped(tmp_
         "Last committed result",
     ]
     files = inventory(store, engagement["id"], session["id"])
-    assert any(item["path"].endswith("/lead/evidence/final.txt") and item["sealed"]
+    assert any(item["path"].endswith(f"/{actor_id}/evidence/final.txt") and item["sealed"]
                for item in files)
 
 

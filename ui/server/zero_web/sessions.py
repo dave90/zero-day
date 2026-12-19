@@ -18,6 +18,7 @@ from zero.orchestrator.ownership import WorkspaceOwnership
 from zero.runtime.journal import RuntimeJournal
 from zero_web.native_bridge import NativeJournalStudioBridge
 from zero_web.native_evidence import NativeEvidenceMirror
+from zero_web.native_plan import native_studio_plan
 from zero_web.storage import Store, TERMINAL, identity
 
 
@@ -358,9 +359,7 @@ class Worker:
     async def recover_native_files(self) -> None:
         """Mirror the stopped actors and seal exactly this Studio session."""
         session = self.store.session(self.sid)
-        max_validations = min(3, session["config"].get("max_total_subagents") or 3)
-        actors = ("lead", *(f"finding-validator-{i}"
-                             for i in range(1, max_validations + 1)))
+        actors = native_studio_plan(session["config"]).actor_ids
         journal_path = (self.native_run_root().parent / f"{self.sid}-host"
                         / f"{session['run_id']}.sqlite3")
         if journal_path.is_symlink():

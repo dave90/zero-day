@@ -657,8 +657,14 @@ describe("default first goal and creation actions", () => {
     });
   });
 
-  it("shows an incompatible native configuration before a run can start", () => {
-    setup();
+  it("accepts native orchestrated mode with bounded Docker actors", async () => {
+    const created = setup();
+    const original = apiMock.getMockImplementation()!;
+    apiMock.mockImplementation(async (path: string, method?: string, body?: unknown) => {
+      if (path === "/engagements/new-attack/sessions")
+        return { session_id: "native-orchestrated-session" };
+      return original(path, method, body);
+    });
     fillIdentity();
     fireEvent.change(screen.getByLabelText("Run with"), {
       target: { value: "native_codex" },
@@ -667,9 +673,18 @@ describe("default first goal and creation actions", () => {
       target: { value: "http://app.example:8080=127.0.0.1:8080" },
     });
     fireEvent.click(screen.getByRole("button", { name: /^Orchestrated / }));
-    expect(screen.getByText(/Native runs require Codex, Single agent/)).toBeVisible();
-    expect(screen.getByRole("button", { name: "Create attack and run" })).toBeDisabled();
-    expect(apiMock.mock.calls.some(([path]) => path.endsWith("/sessions"))).toBe(false);
+    expect(screen.getByText(/dispatches up to three pentesters/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Create attack and run" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Create attack and run" }));
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    const start = apiMock.mock.calls.find(
+      ([path]) => path === "/engagements/new-attack/sessions",
+    );
+    expect(start?.[2]).toMatchObject({
+      runtime: "native_codex",
+      config: { backend: "codex", execution_mode: "c", swarm_size: 1,
+                ralph: false, container: true },
+    });
   });
 });
 

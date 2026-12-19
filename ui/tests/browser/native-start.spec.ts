@@ -1,12 +1,12 @@
 import { test, expect, type Page } from "../../web/test-support";
 
-async function closedNativeFixture(page: Page) {
+async function closedNativeFixture(page: Page, executionMode: "a" | "c" = "a") {
   const attack = {
     id: "native-start-fixture", name: "Native start fixture",
     target: "http://fixture.example:8080", archived: false, created_at: 1,
     context_revision: 1, session_id: "prior-native-session",
     config: {
-      backend: "codex", execution_mode: "a", swarm_size: 1,
+      backend: "codex", execution_mode: executionMode, swarm_size: 1,
       ralph: false, container: true, goal: "Initial goal",
     },
     draft: "", view: "conversation",
@@ -79,4 +79,21 @@ test("switching a closed native session to the current runtime is explicit", asy
     runtime: "legacy", config: { goal: "New current-runtime goal" },
   });
   expect(startBody()).not.toHaveProperty("target_routes");
+});
+
+test("an orchestrated native session retains bounded mode for its next run", async ({ page }) => {
+  const startBody = await closedNativeFixture(page, "c");
+  await expect(page.getByRole("combobox", { name: "Runtime for next session" }))
+    .toHaveValue("native_codex");
+  await expect(page.getByRole("combobox", { name: "Runtime for next session" }))
+    .toContainText("orchestrated");
+  await page.getByRole("textbox", { name: "Assessment goal or message" })
+    .fill("Next orchestrated goal");
+  await page.screenshot({ path: "test-results/studio-native-orchestrated.png" });
+  await page.getByRole("button", { name: "Start assessment" }).click();
+  await expect.poll(startBody).toMatchObject({
+    runtime: "native_codex",
+    target_routes: ["http://fixture.example:8080=127.0.0.1:8080"],
+    config: { execution_mode: "c", goal: "Next orchestrated goal" },
+  });
 });

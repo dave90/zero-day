@@ -11,10 +11,12 @@ import pytest
 from zero.findings.schema import Finding, FindingRecord
 from zero.runtime import HostEvent, RuntimeEvent, RuntimeJournal
 from zero.runtime.native_cli import NativeRunReport
+from zero.runtime.native_orchestrated_flow import NativeOrchestratedResult
 from zero.runtime.native_single_flow import NativeSingleFlowResult
 from zero_web import native_worker
 from zero_web.app import create_app
 from zero_web.native_bridge import NativeJournalStudioBridge
+from zero_web.native_plan import native_studio_plan
 from zero_web.sessions import Manager, Worker
 from zero_web.storage import Store
 
@@ -59,7 +61,8 @@ async def test_native_operator_reply_uses_question_id_with_exact_call(tmp_path, 
                                   "idempotency_key": "answer-1", "request_id": "question-1"})]
 
 
-async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["a", "c"])
+async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch, mode):
     app = create_app(tmp_path / "studio", scripted=False)
 
     async def preflight(_cfg, _scripted):
@@ -84,7 +87,7 @@ async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch):
                            '"exclude":[]}\n```\n',
             })).json()
             cfg = (await client.get("/api/v1/config-schema")).json()["defaults"]
-            cfg.update({"backend": "codex", "execution_mode": "a", "goal": "Read fixture"})
+            cfg.update({"backend": "codex", "execution_mode": mode, "goal": "Read fixture"})
             url = f"/api/v1/engagements/{attack['id']}/sessions"
             invalid = await client.post(url, json={
                 "config": {**cfg, "backend": "claude"}, "runtime": "native_codex",
@@ -493,13 +496,15 @@ async def test_fenced_native_worker_cannot_start_after_recovery(tmp_path, monkey
         await native_worker.main()
 
 
-async def test_native_worker_ack_follows_journaled_container_start(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["a", "c"])
+async def test_native_worker_ack_follows_journaled_container_start(tmp_path, monkeypatch, mode):
     run_root = tmp_path / "native-runs" / "session-1"
     first = {
         "version": 1, "action": "init", "command_id": "init-1", "run_id": "run-1",
         "native_run_root": str(run_root), "target_routes": ["route"],
         "config": {"container_image": "unused", "goal": "Read fixture",
-                   "llm_timeout": 10, "max_total_subagents": 0},
+                   "llm_timeout": 10, "execution_mode": mode,
+                   "max_total_subagents": 4, "max_subagents": 2},
     }
 
     class Reader:
@@ -518,11 +523,18 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
     monkeypatch.setattr(native_worker.sys, "stdin", type("Input", (), {"fileno": lambda _self: 0})())
 
     async def run(settings, *, operator=None):
+        plan = native_studio_plan(first["config"])
+        assert settings.execution_mode == mode
+        assert settings.max_pentesters == plan.max_pentesters
+        assert settings.max_validations == plan.max_validations
+        assert settings.max_concurrent == plan.max_concurrent
         home = settings.run_root.parent / f"{settings.run_root.name}-host"
         home.mkdir(mode=0o700)
         path = home / f"{settings.run_id}.sqlite3"
         with RuntimeJournal(path) as journal:
-            await settings.on_ready(settings.run_id, path, {"lead": "native-lead"})
+            await settings.on_ready(settings.run_id, path, {
+                actor_id: f"native-{actor_id}" for actor_id in plan.actor_ids
+            })
             await asyncio.sleep(0.05)
             journal.append_host(HostEvent(
                 session_id="native-lead", run_id=settings.run_id, event_id="start",
@@ -534,13 +546,15 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
             finding=Finding(title="Pending observation", summary="Needs validation",
                             endpoint="GET /fixture", evidence="Observed response"),
         )
-        return NativeRunReport(settings.run_id, path, "a" * 64,
-                               NativeSingleFlowResult("candidates", "completed", (record,)))
+        result = (NativeOrchestratedResult("candidates", "completed", records=(record,))
+                  if mode == "c" else NativeSingleFlowResult("candidates", "completed", (record,)))
+        return NativeRunReport(settings.run_id, path, "a" * 64, result)
 
     monkeypatch.setattr(native_worker, "run_native_codex", run)
     assert await native_worker.main() == 0
     lines = [json.loads(line) for line in output.getvalue().splitlines()]
     assert [row["type"] for row in lines[:3]] == ["native_binding", "event", "ack"]
+    assert set(lines[0]["actors"]) == set(native_studio_plan(first["config"]).actor_ids)
     assert lines[1]["payload"]["execution_location"] == "container"
     assert lines[2]["command_id"] == "init-1"
     finding, = [row["payload"] for row in lines if row.get("payload", {}).get("kind")

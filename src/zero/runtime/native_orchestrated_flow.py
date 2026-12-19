@@ -2,8 +2,8 @@
 
 The lead returns a bounded JSON dispatch plan. Findings come only from native
 candidate events, and verdicts come only from distinct completed Finding
-Validator turns. The dedicated native CLI selects it with execution mode c;
-the legacy interactive run and Studio do not select it yet.
+Validator turns. The dedicated native CLI and explicit Studio native runtime
+select it with execution mode c; the legacy interactive run keeps its original loop.
 """
 from __future__ import annotations
 

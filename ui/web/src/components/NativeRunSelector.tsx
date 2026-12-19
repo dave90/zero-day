@@ -7,9 +7,10 @@ export function pinnedRoutes(text: string): string[] {
 }
 
 export function nativeRunError(config: Config, routes: string): string {
-  if (config.backend !== "codex" || config.execution_mode !== "a" ||
+  if (config.backend !== "codex" ||
+      (config.execution_mode !== "a" && config.execution_mode !== "c") ||
       Number(config.swarm_size) !== 1 || config.ralph || !config.container) {
-    return "Native runs require Codex, Single agent, and Docker in the run configuration.";
+    return "Native runs require Codex, Single agent or Orchestrated, and Docker without Swarm or Ralph.";
   }
   const parsed = pinnedRoutes(routes);
   if (!parsed.length) return "Add a pinned route for every allowed target origin.";
@@ -47,14 +48,18 @@ export function NativeRunSelector({
         onChange={(event) => onRuntimeChange(event.target.value as RunRuntime)}
       >
         <option value="legacy">Current Zero runtime</option>
-        <option value="native_codex">Native Codex in Kali · single agent</option>
+        <option value="native_codex">
+          Native Codex in Kali · {config.execution_mode === "c" ? "orchestrated" : "single agent"}
+        </option>
       </select>
       {runtime === "native_codex" && (
         <div className="native-run-details">
           <p className="field-help">
             Codex and its reviewed tools run in Kali. The engagement context
             needs a <code>zero-scope</code> block with allowed origins. This
-            session accepts one goal.
+            session accepts one goal{config.execution_mode === "c"
+              ? " and dispatches up to three pentesters with independent finding validators."
+              : "."}
           </p>
           <label htmlFor={`${id}-routes`}>
             Pinned target routes · one ORIGIN=IP:PORT per line
@@ -69,8 +74,8 @@ export function NativeRunSelector({
           />
           <p className="field-help">
             Include exactly the allowed origins from <code>zero-scope</code>.
-            Use a literal IP for each reachable endpoint. HTTPS path-only scope
-            cannot run through the current gateway.
+            Use a literal IP for each reachable endpoint. HTTPS target routes
+            require trusted TLS inspection and cannot run through this gateway.
           </p>
           {error && <p className="native-run-error" role="status">{error}</p>}
         </div>

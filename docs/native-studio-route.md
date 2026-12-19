@@ -1,6 +1,7 @@
 # Native Codex Studio service route
 
-Studio can launch one Docker-native Codex lead through its session API. The
+Studio can launch a Docker-native Codex lead in single-agent or bounded
+orchestrated mode through its session API. The
 request must explicitly select `native_codex` and provide one pinned TCP route
 for every allowed origin in the frozen `zero-scope` block:
 
@@ -21,6 +22,10 @@ for every allowed origin in the frozen `zero-scope` block:
 Send this body to `POST /api/v1/engagements/{id}/sessions` with the usual CSRF
 header. The JSON example shows the required configuration fields; a real call
 must include the complete versioned `config` from `/api/v1/config-schema`.
+Set `execution_mode` to `c` to let the lead dispatch pentesters. Studio caps
+the native run at three pentesters and three independent Finding Validators,
+and honors smaller `max_total_subagents` and `max_subagents` limits. Swarm and
+Ralph cannot be combined with this route.
 The **Create attack and run** form and the next-session composer offer an
 explicit native runtime choice and pinned route inputs. A closed native
 session defaults to native for its next session and retains the prior routes;
@@ -31,9 +36,10 @@ omitting it after a native session is rejected rather than silently starting
 legacy mode.
 
 The service starts a separate host worker. That worker invokes the native
-Codex runner, which freezes `pentest.md`, starts one networkless Kali actor at a
-time, and uses a separate real Codex Command Validator. Studio receives the
-host-private journal path and planned lead/validator session IDs over its
+Codex runner, which freezes `pentest.md`, starts networkless Kali actors within
+the configured budget, and uses a separate real Codex Command Validator.
+Studio receives the host-private journal path and planned
+lead/pentester/validator session IDs over its
 worker IPC. It opens its own SQLite connection and projects only committed
 native rows to its existing snapshot and SSE stream. The startup API
 acknowledges only after a journaled Kali container start; worker exit drains
@@ -49,8 +55,9 @@ succeeds. A service refresh reopens the saved snapshot and native cursors.
 Deleting the attack removes its owned native run, journal, and lock directories
 after worker teardown.
 
-This route is one-shot. Follow-up messages, orchestrated mode, Swarm, Ralph,
-Claude, and HTTPS path-scoped targets are not supported by this Studio selector.
+This route is one-shot. Follow-up messages, Swarm, Ralph, Claude, and HTTPS
+target routes are not supported by this Studio selector until trusted TLS
+inspection is available.
 The `no_candidates` result means no candidate event was submitted, not that an
 assessment found no vulnerability. Legacy Studio launches remain the default.
 
