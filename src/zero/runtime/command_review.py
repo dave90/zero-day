@@ -135,7 +135,8 @@ def assess_scope(proposal: ActionProposal, scope: FrozenScope) -> ScopeAssessmen
     """Reject explicit excluded origins; opaque scripts need the network gate."""
     if proposal.scope_digest != scope.digest:
         return ScopeAssessment("exclude", "scope digest differs from frozen snapshot")
-    if (proposal.tool not in {"Bash", "apply_patch"}
+    if (proposal.tool not in {"Bash", "apply_patch",
+                              "mcp__zero_findings__submit_candidate_finding"}
             and not proposal.tool.startswith("mcp__playwright__")):
         return ScopeAssessment("exclude", "native tool has no review coverage")
     targets: set[str] = set()

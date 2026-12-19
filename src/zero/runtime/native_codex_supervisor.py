@@ -21,6 +21,7 @@ from zero.container.native_egress import (
 )
 from zero.container.native_layout import NativeLayout, _validate_layout
 from zero.orchestrator.frozen_scope import Origin, ScopeError
+from zero.runtime.candidate_submission import SOCKET_PATH as FINDING_SOCKET
 from zero.runtime.codex_review_setup import CodexReviewHookSettings
 from zero.runtime.command_review import (
     CommandReviewService, CommandValidatorAgent, DockerExecReviewBridge,
@@ -47,6 +48,12 @@ def _playwright_config(actor_id: str) -> str:
         "env = { PYTHONPATH = \"/opt/zero\", "
         "PLAYWRIGHT_BROWSERS_PATH = \"/opt/ms-playwright\", "
         f"PLAYWRIGHT_MCP_PROXY_SERVER = {json.dumps(_PROXY)} }}\n"
+        'default_tools_approval_mode = "approve"\n'
+        "\n[mcp_servers.zero_findings]\n"
+        f"command = {json.dumps('/usr/bin/python3')}\n"
+        f"args = {json.dumps(['-m', 'zero.runtime.finding_mcp'])}\n"
+        f"env = {{ PYTHONPATH = \"/opt/zero\", "
+        f"ZERO_FINDING_SOCKET = {json.dumps(str(FINDING_SOCKET))} }}\n"
         'default_tools_approval_mode = "approve"\n'
     )
 

@@ -15,8 +15,12 @@ import uuid
 from pathlib import Path
 from typing import AsyncIterator
 
+from zero.findings.schema import Finding
 from zero.llm.agent_session import AgentEvent, AgentSession
 from zero.llm.codex_app_server import CodexAppServerSession, CodexStdioTransport
+from zero.runtime.candidate_submission import (
+    SOCKET_PATH as FINDING_SOCKET, CandidateSubmissionError, CandidateSubmissionServer,
+)
 from zero.runtime.codex_review_setup import CodexReviewHookSettings, trust_installed_hook
 from zero.runtime.command_review import frozen_scope_from_snapshot
 from zero.runtime.protocol import HostCommand, RuntimeEvent, SCHEMA_VERSION
@@ -61,12 +65,14 @@ class ScriptedAgentSession(AgentSession):
 class NativeSessionWorker:
     def __init__(self, *, session_id: str, run_id: str, actor_id: str,
                  agent: AgentSession, first_sequence: int = 1,
-                 reviewed_tools: bool = False) -> None:
+                 reviewed_tools: bool = False,
+                 candidate_socket_path: Path | None = None) -> None:
         self.session_id = session_id
         self.run_id = run_id
         self.actor_id = actor_id
         self.agent = agent
         self.reviewed_tools = reviewed_tools
+        self.candidate_socket_path = candidate_socket_path
         self.sequence = first_sequence - 1
         self._acks: asyncio.Queue[dict] = asyncio.Queue()
         self._commands: asyncio.Queue[HostCommand | None] = asyncio.Queue()
@@ -74,15 +80,22 @@ class NativeSessionWorker:
         self._last_event: RuntimeEvent | None = None
         self._turn_task: asyncio.Task[None] | None = None
         self._current_turn_id: str | None = None
+        self._accepting_candidates = False
         self._emit_lock = asyncio.Lock()
 
     async def run(self) -> None:
+        candidate_server = (CandidateSubmissionServer(self.candidate_socket_path,
+                                                     self._submit_candidate)
+                            if self.candidate_socket_path is not None else None)
+        if candidate_server is not None:
+            await candidate_server.start()
         reader = asyncio.create_task(self._read_stdin())
         try:
             await self._emit("actor_started", payload={"backend": type(self.agent).__name__})
             while True:
                 command = await self._commands.get()
                 if command is None or command.kind == "stop_session":
+                    self._accepting_candidates = False
                     break
                 if command.command_id in self._seen_commands:
                     continue
@@ -112,12 +125,14 @@ class NativeSessionWorker:
                         self.agent.wait_seconds = wait
                         self.agent._cancel.clear()
                     self._current_turn_id = command.turn_id
+                    self._accepting_candidates = True
                     self._turn_task = asyncio.create_task(self._turn(command))
                 elif command.kind == "cancel_turn":
                     if command.turn_id != self._current_turn_id:
                         await self._emit("runtime_error", turn_id=command.turn_id,
                                          payload={"error": "cancel_turn targets another turn"})
                     elif self._turn_task is not None and not self._turn_task.done():
+                        self._accepting_candidates = False
                         try:
                             await self.agent.cancel_turn(command.turn_id or "")
                             await self._turn_task
@@ -130,6 +145,7 @@ class NativeSessionWorker:
                     await self._emit("runtime_error", turn_id=command.turn_id,
                                      payload={"error": "unsupported host command"})
         finally:
+            self._accepting_candidates = False
             if self._turn_task is not None and not self._turn_task.done():
                 self._turn_task.cancel()
             if self._turn_task is not None:
@@ -143,6 +159,14 @@ class NativeSessionWorker:
                 await reader
             except asyncio.CancelledError:
                 pass
+            if candidate_server is not None:
+                await candidate_server.aclose()
+
+    async def _submit_candidate(self, finding: Finding) -> RuntimeEvent:
+        return await self._emit(
+            "candidate_finding", payload={"finding": finding.model_dump(mode="json")},
+            require_active_candidate=True,
+        )
 
     async def _turn(self, command: HostCommand) -> None:
         turn_id = command.turn_id
@@ -162,6 +186,7 @@ class NativeSessionWorker:
                                      payload={"text": message.get("text", ""),
                                               "provider_turn_id": item.provider_turn_id})
                 elif item.kind in {"turn_completed", "turn_cancelled", "turn_failed"}:
+                    self._accepting_candidates = False
                     status = item.kind.removeprefix("turn_")
                     if tool_interruption_requested:
                         status = "failed"
@@ -195,10 +220,13 @@ class NativeSessionWorker:
         except WorkerTransportError:
             raise
         except Exception as exc:  # noqa: BLE001
+            self._accepting_candidates = False
             await self._emit("runtime_error", turn_id=turn_id,
                              payload={"error": type(exc).__name__})
             await self._emit("actor_finished", turn_id=turn_id,
                              payload={"status": "failed", "command_id": command.command_id})
+        finally:
+            self._accepting_candidates = False
 
     async def _read_stdin(self) -> None:
         reader = asyncio.StreamReader(limit=1_100_000)
@@ -232,8 +260,14 @@ class NativeSessionWorker:
             await self._acks.put({"type": "closed"})
 
     async def _emit(self, kind: str, *, turn_id: str | None = None,
-                    payload: dict | None = None) -> RuntimeEvent:
+                    payload: dict | None = None,
+                    require_active_candidate: bool = False) -> RuntimeEvent:
         async with self._emit_lock:
+            if require_active_candidate:
+                if (not self._accepting_candidates or self._current_turn_id is None
+                        or self._turn_task is None or self._turn_task.done()):
+                    raise CandidateSubmissionError("no active actor turn accepts candidates")
+                turn_id = self._current_turn_id
             self.sequence += 1
             event = RuntimeEvent(
                 session_id=self.session_id, run_id=self.run_id, actor_id=self.actor_id,
@@ -308,7 +342,9 @@ async def _main() -> None:
     worker = NativeSessionWorker(session_id=args.session_id, run_id=args.run_id,
                                  actor_id=args.actor_id, agent=agent,
                                  first_sequence=args.first_sequence,
-                                 reviewed_tools=args.backend == "codex")
+                                 reviewed_tools=args.backend == "codex",
+                                 candidate_socket_path=FINDING_SOCKET if args.backend == "codex"
+                                 else None)
     await worker.run()
 
 

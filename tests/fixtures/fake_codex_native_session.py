@@ -62,6 +62,65 @@ def reviewed_action() -> None:
     })
 
 
+def submit_candidate() -> None:
+    turn_id = "fake-candidate-turn"
+    notification("turn/started", {
+        "threadId": "fake-thread", "turn": {"id": turn_id, "status": "inProgress"},
+    })
+    finding = {
+        "title": "Synthetic cross-account order access",
+        "summary": "A disposable fixture exposes another account's order",
+        "endpoint": "/orders/1041", "method": "GET", "cwe": "CWE-639",
+        "payload_shape": "numeric order ID", "evidence": "Synthetic fixture only",
+        "verdict": "confirmed", "validation": {"verdict": "confirmed"},
+    }
+    proposal = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "mcp__zero_findings__submit_candidate_finding",
+        "tool_use_id": "fake-candidate-call-1", "tool_input": finding,
+    }
+    hook = subprocess.run(
+        ["python3", "-m", "zero.runtime.codex_review_hook"],
+        input=json.dumps(proposal), capture_output=True, text=True, timeout=15,
+        env=os.environ.copy(),
+    )
+    decision = json.loads(hook.stdout)["hookSpecificOutput"]["permissionDecision"]
+    item = {"id": "fake-candidate-item-1", "type": "mcpToolCall",
+            "server": "zero_findings", "tool": "submit_candidate_finding",
+            "status": "inProgress"}
+    notification("item/started", {"threadId": "fake-thread", "turnId": turn_id,
+                                  "item": item})
+    status = "failed"
+    if hook.returncode == 0 and decision == "allow":
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                        "clientInfo": {"name": "fake-codex", "version": "0"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "submit_candidate_finding", "arguments": finding}},
+        ]
+        mcp = subprocess.run(
+            ["python3", "-m", "zero.runtime.finding_mcp"],
+            input="".join(json.dumps(message) + "\n" for message in messages),
+            capture_output=True, text=True, timeout=30, env=os.environ.copy(),
+        )
+        if mcp.returncode == 0:
+            result = json.loads(mcp.stdout.splitlines()[-1])["result"]
+            response = json.loads(result["content"][0]["text"])
+            if not result["isError"] and response.get("status") == "pending":
+                Path("/work/submitted-candidate.json").write_text(
+                    json.dumps(response), encoding="utf-8",
+                )
+                status = "completed"
+    notification("item/completed", {"threadId": "fake-thread", "turnId": turn_id,
+                                    "item": {**item, "status": status}})
+    notification("turn/completed", {
+        "threadId": "fake-thread", "turn": {"id": turn_id, "status": "completed"},
+    })
+
+
 pending_cancel = False
 for line in sys.stdin:
     message = json.loads(line)
@@ -86,6 +145,9 @@ for line in sys.stdin:
             notification("turn/started", {"threadId": "fake-thread",
                                            "turn": {"id": "fake-wait-turn"}})
             Path("/work/waiting-marker.txt").write_text("waiting", encoding="utf-8")
+        elif prompt == "submit candidate":
+            send({"id": request_id, "result": {"turn": {"id": "fake-candidate-turn"}}})
+            submit_candidate()
         else:
             send({"id": request_id, "result": {"turn": {"id": "fake-provider-turn"}}})
             reviewed_action()
