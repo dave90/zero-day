@@ -94,3 +94,30 @@ separate unfinished work; these text-only smoke tests do not verify it. The
 CLI and Studio still use the existing `LLMBackend` until their runtime callers
 migrate. The container test uses the same credential trust model as direct
 Codex work and does not establish separate same-UID credential isolation.
+
+## Scripted Kali session supervisor
+
+`NativeSessionSupervisor` is a separate, no-token Docker path for one scripted
+actor. It launches the baked `zero.runtime.native_worker` through `docker exec
+-i`, sends persisted `HostCommand` frames, and reads ordered `RuntimeEvent`
+frames through `RuntimeStdioCollector`. The collector commits to
+`RuntimeJournal` before acknowledging each sequence. A repeated event receives
+the same acknowledgement; the worker de-duplicates repeated command IDs. The
+host records session start, cancellation fences, interruption, and close. A
+Docker startup failure raises and never starts a host agent. The supervisor
+records `session_closed` only after Docker confirms container removal; a
+removal failure leaves the session open so cleanup can be retried. The no-token
+`test_native_session_roundtrip.py` covers actor and turn attribution, replay,
+duplicate command delivery, terminal cancellation, and journal ordering in the
+candidate Kali image.
+
+The scripted coordinator runs as UID 10002. The separate browser actor identity
+is UID 10001. The Docker stdio identity test checks that UID 10001 cannot open
+UID 10002's stdout through `/proc`, while the same UID can. This is a narrow
+ownership proof for the scripted process; a Codex provider or tool process
+spawned by that coordinator would inherit UID 10002 and could forge the event
+stream. For that reason this supervisor does not expose the worker's Codex
+backend or native tool actions. Native tool notifications are post-execution
+observations; cancelling after `tool_started` is not pre-execution review.
+Scope egress, provider hook enforcement, a separate process/PID boundary,
+credential isolation if required, and CLI/Studio projection remain unfinished.

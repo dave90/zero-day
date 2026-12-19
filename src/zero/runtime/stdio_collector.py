@@ -7,6 +7,7 @@ this parser alone cannot authenticate a compromised runtime process.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -22,10 +23,12 @@ class RuntimeStreamError(RuntimeError):
 
 
 class RuntimeStdioCollector:
-    def __init__(self, journal: RuntimeJournal, *, session_id: str, run_id: str) -> None:
+    def __init__(self, journal: RuntimeJournal, *, session_id: str, run_id: str,
+                 write_lock: asyncio.Lock | None = None) -> None:
         self.journal = journal
         self.session_id = session_id
         self.run_id = run_id
+        self.write_lock = write_lock or asyncio.Lock()
 
     async def collect(self, reader: Any, writer: Any) -> int:
         """Persist each event before acknowledging it to the container.
@@ -66,5 +69,6 @@ class RuntimeStdioCollector:
             "type": "ack", "schema_version": SCHEMA_VERSION,
             "session_id": self.session_id, "run_id": self.run_id, "sequence": ack,
         }
-        writer.write(json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n")
-        await writer.drain()
+        async with self.write_lock:
+            writer.write(json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n")
+            await writer.drain()

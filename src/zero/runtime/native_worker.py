@@ -1,0 +1,265 @@
+"""One Kali-resident actor session over a Docker exec stdio channel.
+
+Only observation events cross stdout. The host owns commands, decisions, the
+journal and findings. This is a narrow session slice; CLI/Studio do not launch
+it, and the scripted backend is for offline transport verification.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+import uuid
+from pathlib import Path
+from typing import AsyncIterator
+
+from zero.llm.agent_session import AgentEvent, AgentSession
+from zero.llm.codex_app_server import CodexAppServerSession, CodexStdioTransport
+from zero.runtime.protocol import HostCommand, RuntimeEvent, SCHEMA_VERSION
+
+
+class WorkerTransportError(RuntimeError):
+    """The host connection closed or failed to acknowledge an event."""
+
+
+class ScriptedAgentSession(AgentSession):
+    """Deterministic no-token session with a cancellable wait between deltas."""
+
+    def __init__(self, actor_id: str) -> None:
+        self._actor_id = actor_id
+        self._cancel = asyncio.Event()
+        self.wait_seconds = 0.2
+
+    @property
+    def actor_id(self) -> str:
+        return self._actor_id
+
+    async def stream_turn(self, prompt: str, *, turn_id: str) -> AsyncIterator[AgentEvent]:
+        base = dict(actor_id=self.actor_id, turn_id=turn_id,
+                    provider_turn_id=f"scripted:{turn_id}", thread_id="scripted")
+        yield AgentEvent("turn_started", **base)
+        yield AgentEvent("text_delta", payload={"delta": prompt}, **base)
+        try:
+            await asyncio.wait_for(self._cancel.wait(), self.wait_seconds)
+        except TimeoutError:
+            yield AgentEvent("text_completed", payload={"item": {"text": prompt}}, **base)
+            yield AgentEvent("turn_completed", **base)
+        else:
+            yield AgentEvent("turn_cancelled", **base)
+
+    async def cancel_turn(self, turn_id: str) -> None:
+        self._cancel.set()
+
+    async def aclose(self) -> None:
+        self._cancel.set()
+
+
+class NativeSessionWorker:
+    def __init__(self, *, session_id: str, run_id: str, actor_id: str,
+                 agent: AgentSession, first_sequence: int = 1) -> None:
+        self.session_id = session_id
+        self.run_id = run_id
+        self.actor_id = actor_id
+        self.agent = agent
+        self.sequence = first_sequence - 1
+        self._acks: asyncio.Queue[dict] = asyncio.Queue()
+        self._commands: asyncio.Queue[HostCommand | None] = asyncio.Queue()
+        self._seen_commands: set[str] = set()
+        self._last_event: RuntimeEvent | None = None
+        self._turn_task: asyncio.Task[None] | None = None
+        self._current_turn_id: str | None = None
+        self._emit_lock = asyncio.Lock()
+
+    async def run(self) -> None:
+        reader = asyncio.create_task(self._read_stdin())
+        try:
+            await self._emit("actor_started", payload={"backend": type(self.agent).__name__})
+            while True:
+                command = await self._commands.get()
+                if command is None or command.kind == "stop_session":
+                    break
+                if command.command_id in self._seen_commands:
+                    continue
+                self._seen_commands.add(command.command_id)
+                if command.kind == "start_turn":
+                    if self._turn_task is not None and not self._turn_task.done():
+                        await self._emit("runtime_error", turn_id=command.turn_id,
+                                         payload={"error": "actor turn already running"})
+                        continue
+                    if not isinstance(command.payload.get("prompt"), str):
+                        await self._emit("runtime_error", turn_id=command.turn_id,
+                                         payload={"error": "start_turn requires prompt"})
+                        continue
+                    if command.turn_id is None:
+                        await self._emit("runtime_error", payload={"error": "start_turn needs turn_id"})
+                        continue
+                    if isinstance(self.agent, ScriptedAgentSession) and command.payload.get(
+                        "_test_replay_last"
+                    ) and self._last_event is not None:
+                        await self._replay_last()
+                    if isinstance(self.agent, ScriptedAgentSession):
+                        wait = command.payload.get("_test_wait_seconds", 0.2)
+                        if not isinstance(wait, (int, float)) or not 0 <= wait <= 30:
+                            await self._emit("runtime_error", turn_id=command.turn_id,
+                                             payload={"error": "invalid scripted wait"})
+                            continue
+                        self.agent.wait_seconds = wait
+                        self.agent._cancel.clear()
+                    self._current_turn_id = command.turn_id
+                    self._turn_task = asyncio.create_task(self._turn(command))
+                elif command.kind == "cancel_turn":
+                    if command.turn_id != self._current_turn_id:
+                        await self._emit("runtime_error", turn_id=command.turn_id,
+                                         payload={"error": "cancel_turn targets another turn"})
+                    elif self._turn_task is not None and not self._turn_task.done():
+                        try:
+                            await self.agent.cancel_turn(command.turn_id or "")
+                            await self._turn_task
+                        except WorkerTransportError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            await self._emit("runtime_error", turn_id=command.turn_id,
+                                             payload={"error": type(exc).__name__})
+                else:
+                    await self._emit("runtime_error", turn_id=command.turn_id,
+                                     payload={"error": "unsupported host command"})
+        finally:
+            if self._turn_task is not None and not self._turn_task.done():
+                self._turn_task.cancel()
+            if self._turn_task is not None:
+                try:
+                    await self._turn_task
+                except (asyncio.CancelledError, WorkerTransportError):
+                    pass
+            await self.agent.aclose()
+            reader.cancel()
+            try:
+                await reader
+            except asyncio.CancelledError:
+                pass
+
+    async def _turn(self, command: HostCommand) -> None:
+        turn_id = command.turn_id
+        if turn_id is None:
+            await self._emit("runtime_error", payload={"error": "start_turn needs turn_id"})
+            return
+        tool_interruption_requested = False
+        try:
+            async for item in self.agent.stream_turn(command.payload["prompt"], turn_id=turn_id):
+                if item.kind == "text_delta":
+                    await self._emit("agent_text_delta", turn_id=turn_id,
+                                     payload={"text": item.payload["delta"],
+                                              "provider_turn_id": item.provider_turn_id})
+                elif item.kind == "text_completed":
+                    message = item.payload.get("item", {})
+                    await self._emit("agent_text_end", turn_id=turn_id,
+                                     payload={"text": message.get("text", ""),
+                                              "provider_turn_id": item.provider_turn_id})
+                elif item.kind in {"turn_completed", "turn_cancelled", "turn_failed"}:
+                    status = item.kind.removeprefix("turn_")
+                    if tool_interruption_requested:
+                        status = "failed"
+                    await self._emit("actor_finished", turn_id=turn_id,
+                                     payload={"status": status, "command_id": command.command_id,
+                                              "provider_turn_id": item.provider_turn_id})
+                elif item.kind.startswith("tool_"):
+                    # Tool items arrive after the provider has started execution;
+                    # they cannot serve as pre-execution review proposals.
+                    if not tool_interruption_requested:
+                        tool_interruption_requested = True
+                        await self._emit("runtime_error", turn_id=turn_id,
+                                         payload={"error": "native tool event has no scope review"})
+                        await self.agent.cancel_turn(turn_id)
+        except WorkerTransportError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            await self._emit("runtime_error", turn_id=turn_id,
+                             payload={"error": type(exc).__name__})
+            await self._emit("actor_finished", turn_id=turn_id,
+                             payload={"status": "failed", "command_id": command.command_id})
+
+    async def _read_stdin(self) -> None:
+        reader = asyncio.StreamReader(limit=1_100_000)
+        protocol = asyncio.StreamReaderProtocol(reader)
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: protocol, sys.stdin.buffer,
+        )
+        try:
+            while line := await reader.readline():
+                message = json.loads(line)
+                if not isinstance(message, dict):
+                    raise ValueError("host frame must be an object")
+                if message.get("type") == "ack":
+                    await self._acks.put(message)
+                elif message.get("type") == "host_command":
+                    command = HostCommand(**message["command"])
+                    if command.session_id != self.session_id or command.run_id != self.run_id:
+                        raise ValueError("host command belongs to another session")
+                    if command.actor_id not in {None, self.actor_id}:
+                        raise ValueError("host command belongs to another actor")
+                    await self._commands.put(command)
+                    if command.kind == "stop_session":
+                        break
+                else:
+                    raise ValueError("unknown host frame")
+        except (ValueError, TypeError, KeyError) as exc:
+            print(f"native worker protocol error: {type(exc).__name__}", file=sys.stderr)
+        finally:
+            transport.close()
+            await self._commands.put(None)
+            await self._acks.put({"type": "closed"})
+
+    async def _emit(self, kind: str, *, turn_id: str | None = None,
+                    payload: dict | None = None) -> RuntimeEvent:
+        async with self._emit_lock:
+            self.sequence += 1
+            event = RuntimeEvent(
+                session_id=self.session_id, run_id=self.run_id, actor_id=self.actor_id,
+                event_id=uuid.uuid4().hex, sequence=self.sequence, kind=kind,
+                turn_id=turn_id, payload=payload or {},
+            )
+            await self._send_event(event)
+            self._last_event = event
+            return event
+
+    async def _replay_last(self) -> None:
+        async with self._emit_lock:
+            assert self._last_event is not None
+            await self._send_event(self._last_event)
+
+    async def _send_event(self, event: RuntimeEvent) -> None:
+        frame = {"type": "runtime_event", "event": event.to_dict()}
+        try:
+            sys.stdout.buffer.write(json.dumps(frame, separators=(",", ":")).encode() + b"\n")
+            sys.stdout.buffer.flush()
+        except OSError as exc:
+            raise WorkerTransportError("host event pipe closed") from exc
+        ack = await self._acks.get()
+        if ack != {"type": "ack", "schema_version": SCHEMA_VERSION,
+                   "session_id": self.session_id, "run_id": self.run_id,
+                   "sequence": event.sequence}:
+            raise WorkerTransportError("host did not acknowledge the persisted event")
+
+
+async def _main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--session-id", required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--actor-id", required=True)
+    parser.add_argument("--backend", choices=("scripted", "codex"), required=True)
+    parser.add_argument("--first-sequence", type=int, default=1)
+    args = parser.parse_args()
+    if args.backend == "scripted":
+        agent: AgentSession = ScriptedAgentSession(args.actor_id)
+    else:
+        transport = await CodexStdioTransport.start(Path("/work"))
+        agent = CodexAppServerSession(transport, actor_id=args.actor_id, cwd=Path("/work"))
+    worker = NativeSessionWorker(session_id=args.session_id, run_id=args.run_id,
+                                 actor_id=args.actor_id, agent=agent,
+                                 first_sequence=args.first_sequence)
+    await worker.run()
+
+
+if __name__ == "__main__":
+    asyncio.run(_main())

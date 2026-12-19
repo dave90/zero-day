@@ -36,7 +36,13 @@ async def _run(*args: str) -> tuple[int, str, str]:
     return process.returncode or 0, stdout.decode(), stderr.decode()
 
 
-async def test_other_uid_cannot_write_runtime_docker_exec_stdout():
+@pytest.mark.parametrize(
+    ("coordinator_uid", "other_uid"),
+    [("10001:10001", "10002:10002"), ("10002:10002", "10001:10001")],
+)
+async def test_other_uid_cannot_write_runtime_docker_exec_stdout(
+    coordinator_uid: str, other_uid: str,
+):
     """A Docker exec stdio channel is protected only when actors use distinct UIDs."""
     name = f"zero-stdio-{uuid.uuid4().hex[:8]}"
     rc, _out, err = await _run(
@@ -47,7 +53,7 @@ async def test_other_uid_cannot_write_runtime_docker_exec_stdout():
     coordinator = None
     try:
         coordinator = await asyncio.create_subprocess_exec(
-            "docker", "exec", "-i", "--user", "10001:10001", name,
+            "docker", "exec", "-i", "--user", coordinator_uid, name,
             "python3", "-u", "-c",
             "import os,sys; print(os.getpid(),flush=True); sys.stdin.readline(); print('DONE')",
             stdin=asyncio.subprocess.PIPE,
@@ -64,7 +70,7 @@ async def test_other_uid_cannot_write_runtime_docker_exec_stdout():
             "\nexcept OSError: print('denied')"
         )
         rc, out, err = await _run(
-            "docker", "exec", "--user", "10002:10002", name,
+            "docker", "exec", "--user", other_uid, name,
             "python3", "-c", probe, str(pid),
         )
         assert rc == 0, err
@@ -72,7 +78,7 @@ async def test_other_uid_cannot_write_runtime_docker_exec_stdout():
         # The same UID can open the stream, proving that DAC separation is the
         # useful boundary, rather than Docker exec somehow hiding the fd.
         rc, out, err = await _run(
-            "docker", "exec", "--user", "10001:10001", name,
+            "docker", "exec", "--user", coordinator_uid, name,
             "python3", "-c", probe, str(pid),
         )
         assert rc == 0, err
