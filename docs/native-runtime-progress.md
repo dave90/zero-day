@@ -4,8 +4,9 @@
 This records work against the local `refactor.md` proposal, not release approval.
 The operator accepted Codex's hook crash/timeout behavior and the same login-file
 trust model as direct Codex use; those are explicit changes to the proposal's
-release criteria. CLI and Studio still use the existing execution path while
-the candidate native components are being connected.
+release criteria. The interactive `zero run` and Studio use the existing
+execution path. A separate Codex-only `zero native-run` now exercises the
+candidate single-agent path.
 
 ## Completed, reviewable slices
 
@@ -44,14 +45,18 @@ the candidate native components are being connected.
 | Private Codex auth checkpoint | `codex/refactor-auth-state` `7a65dfa` | `e7da288` | A host-private 0600 checkpoint outside Kali mounts stores a refreshed login after turns and teardown, then seeds a new container session without overwriting the host source login. Synthetic two-container Docker test passed; full conversation resume remains pending. |
 | Authenticated native finding verdict handoff | `codex/refactor-native-validator-handoff` `98e1c65` | `8b542c8` | The manager requires a registered Finding Validator actor, a completed distinct turn, and candidate/validator journal ordering before committing a structured host verdict; projector replay checks validator provenance. Focused integrated tests passed. Trusted output parsing and dispatch remain pending. |
 | Native finding MCP submission | `codex/refactor-native-candidate` `2574fa7` | `888075a` | Root coordinator socket binds submissions to active actor/turn and waits for host journal acknowledgement; the Codex MCP tool exposes pending-only submission through the review hook. No-token Docker round trip and a real Codex-only synthetic MCP call passed. Direct actor socket calls remain untrusted pending claims. |
-| Scoped real Gruyere Codex attempt | Current branch | Pending | A GET-only exact-instance relay denied other paths and a different instance. Codex refused a live injection/finding prompt without a tool proposal. A separate benign read-only Codex turn made one reviewed GET to the supplied instance, reporting `200 OK` and title `Gruyere: Home`. No real finding was submitted; see the dedicated validation record. |
+| Scoped real Gruyere Codex attempt | Current branch | `fe3609c`, `7411d62` | A GET-only exact-instance relay denied other paths and a different instance. Codex refused a live injection/finding prompt without a tool proposal. A separate benign read-only Codex turn made one reviewed GET to the supplied instance, reporting `200 OK` and title `Gruyere: Home`. After rebuild, a Codex `--noproxy '*'` choice made zero GETs and failed the assertion; the clarified-proxy turn then passed. No real finding was submitted; see the dedicated validation record. |
+| HTTP path-scoped native egress | `codex/refactor-https-path` `2b98cee` | `f10b7ab` | Version 2 policy checks canonical HTTP path prefixes and rejects ambiguous paths; the gateway denies opaque HTTPS CONNECT for path-scoped targets. Focused 60 tests, full offline 918, and Docker curl/Chromium sibling-path checks passed in the isolated worktree; integrated focused checks passed. Original HTTPS Gruyere path scope remains unavailable without trusted TLS inspection. |
+| Studio native journal bridge and transaction safety | `codex/refactor-native-studio-bridge` `412a93e`, `d4a78e5` | `6832ee1`, `0f6ba4e`, `2fcf295` | Native journal rows project into Studio's existing Store and SSE state with durable cursors. Independent review found and fixed uncommitted journal reads, shared Store access, and per-actor lifecycle closure. Backend 74, frontend 78, build and browser UI 18 passed; native review screenshot inspected. A selectable native Studio worker is still being connected. |
+| Native single-agent finding flow and CLI | `codex/refactor-native-flow` `f67b5a0`; `codex/refactor-native-cli` `51b28d4` | `9b7baeb`, `2fcf295`, `54966ae`, `f8871a9`, `27c2fde`, `39172db` | One Codex lead, pending candidate submission, distinct Finding Validator turns, strict verdict parsing, cancellation, teardown, and candidate replay after failures are a host flow. `zero native-run` exposes it with pinned routes and a real separate Command Validator. Focused integrated 33 passed; two Codex-only harmless CLI smoke actions passed in the worker worktree. This is separate from legacy interactive `zero run`. |
+| Native orchestrated candidate | `codex/refactor-native-orchestrated` `577035d` | `3dca8a7` | Bounded lead JSON dispatch, concurrent pentesters, pending candidate projection, and distinct validators passed 39 combined focused tests after conflict resolution. Production modes do not route through this flow yet. |
 
 ## Release gates
 
 | Proposal requirement | Current evidence | Status |
 | --- | --- | --- |
 | Container startup never falls back to host | Current runtime stops on Docker failure; CLI, Studio, and real-Docker regressions pass. Explicit `--no-container` still selects the legacy host path. | Partial |
-| Native actions execute in Kali after independent review | Codex app-server 0.173.0 stops shell, `apply_patch`, and local MCP actions on explicit hook denial. Combined Kali Bash and supervised Playwright actions used trusted hooks and scripted Command Validators. A separate real Codex Command Validator approved and completed a harmless shell smoke action through the supervisor, but rejected four supervised pentest-related proposals, with no target requests. A real Codex actor made a benign reviewed GET to the supplied Gruyere instance with a scripted reviewer, then separately refused a live injection/finding prompt. Hook crash/timeout allows actions; the operator accepted this risk. Real reviewer-approved target work and a Gruyere finding have not been demonstrated. | Partial; CLI/Studio still use legacy path |
+| Native actions execute in Kali after independent review | Codex app-server 0.173.0 stops shell, `apply_patch`, and local MCP actions on explicit hook denial. Combined Kali Bash and supervised Playwright actions used trusted hooks and scripted Command Validators. A separate real Codex Command Validator approved and completed harmless shell smoke actions through the supervisor and dedicated native CLI, but rejected four supervised pentest-related proposals, with no target requests. A real Codex actor made a benign reviewed GET to the supplied Gruyere instance with a scripted reviewer, then separately refused a live injection/finding prompt. Hook crash/timeout allows actions; the operator accepted this risk. Real reviewer-approved target work and a Gruyere finding have not been demonstrated. | Partial; dedicated native CLI works, interactive CLI/Studio still use legacy path |
 | Frozen scope and network exclusions | Exact-origin parser and private snapshot are unit-tested. A candidate networkless gateway let curl and Chromium reach allowed :8080 while excluded :9090 recorded zero requests, including a redirect from a reviewed Codex Bash action. Bounded HTTP methods and close-time request rejection work. A raw-socket firewall candidate passed IP/port checks but allowed an excluded virtual host on the same endpoint, so it remains disabled. Raw-socket tools still cannot reach allowed targets from the networkless native supervisor. | Partial |
 | Headless browser and actor isolation | Rebuilt Kali has pinned Codex, Playwright MCP, and Chromium. MCP JavaScript, screenshot, download, trace and actor-cookie tests pass. A supervised Codex browser action uses explicit proxy config and persists a PNG. The candidate manager isolates lead/pentester/validator actor containers with one frozen scope and a shared reviewer; production mode dispatch is not wired. | Partial |
 | Host audit/findings and credential model | The scripted and Codex candidate Kali workers are host-supervised; Docker stdio persists ordered observations before ack. A provider UID cannot forge coordinator stdout in a Kali probe, and Codex app-server starts under that UID. Hook proposals and decisions commit to the host journal and project to CLI/Studio event types. Kali actors can submit untrusted pending findings through a reviewed MCP tool, and only a manager-authenticated Finding Validator handoff can promote them. Private Codex auth checkpoints survive a new container session. The operator accepted Codex's existing login-file trust model. Production orchestration does not yet invoke these paths. | Partial |
@@ -147,10 +152,10 @@ saved in the comparison schema. The fixture pair is synthetic.
 ## Next dependency
 
 Resolve the real Codex Command Validator's refusal to approve local scoped
-target actions before claiming pentest capability with that reviewer. Then
-connect the candidate and validator APIs to native orchestration, parse real
-Finding Validator output, and migrate CLI/Studio callers and Swarm/Ralph
-control loops. The proxy still needs a scope-preserving solution for raw-socket
-tools before capability parity.
+target actions before claiming pentest capability with that reviewer. The
+dedicated native CLI can now run one lead with Finding Validators, and a
+candidate orchestrated flow exists; native Studio routing, full interactive
+CLI and Swarm/Ralph control loops remain to migrate. The proxy still needs a
+scope-preserving solution for raw-socket tools before capability parity.
 The accepted hook and credential tradeoffs do not establish full finding or
 mode parity for the native production path.
