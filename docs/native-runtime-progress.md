@@ -36,8 +36,11 @@ the candidate native components are being connected.
 | Native journal UI projection | `codex/refactor-native-ui-projector` `c84b1f9` | `7eccfe2` | Ordered, replay-safe projection distinguishes host review decisions from untrusted provider tool metadata. Inline CLI rendering and semantic unit tests pass; Studio worker routing remains pending. |
 | Studio native review activity | `codex/refactor-native-studio-events` `55a8205` | `0d507cc` | Host decisions and untrusted provider telemetry persist and render separately with actor/call IDs and no routine approval control. Integrated Vitest 78, backend 66, build, and browser UI 18 passed; native review screenshot visually inspected. |
 | Actor-scoped Playwright in supervised Kali | `codex/refactor-native-browser-supervisor` `ab6f902` | `987a4db` | Root-owned Codex config starts Playwright MCP with explicit browser path and scoped proxy. A Codex-only supervised navigation and screenshot passed on the candidate image: journal approval preceded allowed page request; excluded target had zero requests; PNG persisted. |
-| Real Codex reviewer decision attempt | `codex/refactor-supervised-live-action` `1da0fda` | `c7f5e56` | Four supervised actor proposals reached the real Codex Command Validator and were rejected. The journal recorded allowed scope then reviewer rejection, no actions ran, and containers closed. See the dedicated feasibility record; no approved native action was demonstrated with this reviewer. |
-| Real reviewer native smoke action | Current branch | Pending | A separate real Codex Command Validator approved a harmless `printf hello` proposal through the native supervisor. The host journal shows proposal, scope allowance, reviewer approval, then completed tool action. Opt-in Codex-only test passed twice after the stronger ordering assertion. In-scope target actions remain rejected. |
+| Real Codex reviewer decision attempt | `codex/refactor-supervised-live-action` `1da0fda` | `c7f5e56` | Four supervised actor proposals reached the real Codex Command Validator and were rejected. The journal recorded allowed scope then reviewer rejection, no actions ran, and containers closed. See the dedicated feasibility record; no target action was approved in these attempts. |
+| Real reviewer native smoke action | Current branch | `be73def` | A separate real Codex Command Validator approved a harmless `printf hello` proposal through the native supervisor. The host journal shows proposal, scope allowance, reviewer approval, then completed tool action. Opt-in Codex-only test passed twice after the stronger ordering assertion. In-scope target actions remain rejected. |
+| Native host finding projection | `codex/refactor-native-findings` `d84e00a` | `0871841` | Untrusted candidate events create pending findings only. A matching host Finding Validator event can promote the derived finding ID; spoofed runtime verdicts and unmatched host events cannot. Replay deduplicates and repairs an interrupted index write. Integrated focused unit tests: 13 passed. Validator session authentication and submission wiring are pending. |
+| Raw-socket network boundary probe | `codex/refactor-native-raw-egress` `0d8b08f` | `0d47374` | A disposable no-token firewall sidecar let Python TCP and `nmap -sT` reach the allowed :8080 and blocked excluded :9090, DNS, IPv4/IPv6 escapes, and actor firewall changes. It also proved an excluded virtual host can ride the allowed IP:port, so this lane is disabled under exact-origin scope. |
+| Multi-actor native manager candidate | `codex/refactor-native-actor-manager` `00e9446` | `11d7e13` | One frozen digest, disjoint actor containers/work/evidence, shared serialized reviewer, concurrent/total actor limits, role turn budgets, and teardown passed a two-actor no-token Docker test. This is a host pool, not the production orchestrated control loop. |
 
 ## Release gates
 
@@ -45,10 +48,10 @@ the candidate native components are being connected.
 | --- | --- | --- |
 | Container startup never falls back to host | Current runtime stops on Docker failure; CLI, Studio, and real-Docker regressions pass. Explicit `--no-container` still selects the legacy host path. | Partial |
 | Native actions execute in Kali after independent review | Codex app-server 0.173.0 stops shell, `apply_patch`, and local MCP actions on explicit hook denial. Combined Kali Bash and supervised Playwright actions used trusted hooks and scripted Command Validators. A separate real Codex Command Validator approved and completed a harmless shell smoke action through the supervisor, but rejected four supervised pentest-related proposals, with no target requests. Hook crash/timeout allows actions; the operator accepted this risk. Real reviewer-approved target work has not been demonstrated. | Partial; CLI/Studio still use legacy path |
-| Frozen scope and network exclusions | Exact-origin parser and private snapshot are unit-tested. A candidate networkless gateway let curl and Chromium reach allowed :8080 while excluded :9090 recorded zero requests, including a redirect from a reviewed Codex Bash action. Bounded HTTP methods and close-time request rejection work. The gateway is outside the production launcher and blocks raw-socket tools even for allowed targets. | Partial |
-| Headless browser and actor isolation | Rebuilt Kali has pinned Codex, Playwright MCP, and Chromium. MCP JavaScript, screenshot, download, trace and actor-cookie tests pass. A supervised Codex browser action now uses explicit proxy config and persists a PNG. Each candidate session has its own container; multi-actor production isolation is not wired. | Partial |
-| Host audit/findings and credential model | The scripted and Codex candidate Kali workers are host-supervised; Docker stdio persists ordered observations before ack. A provider UID cannot forge coordinator stdout in a Kali probe, and Codex app-server starts under that UID. Hook proposals and decisions commit to the host journal and project to CLI/Studio event types. The operator accepted Codex's existing login-file trust model. Native findings are not projected yet. | Partial |
-| Cancellation, recovery, modes, capability parity | Adapter and journal replay/cancellation have scripted tests. The candidate supervisor fences hook replies and removes its container before reporting a cancelled turn stopped; this passed a no-token Kali test. CLI and Studio still use the old path; Swarm, Ralph and native findings have not migrated. | Partial candidate evidence; production parity unverified |
+| Frozen scope and network exclusions | Exact-origin parser and private snapshot are unit-tested. A candidate networkless gateway let curl and Chromium reach allowed :8080 while excluded :9090 recorded zero requests, including a redirect from a reviewed Codex Bash action. Bounded HTTP methods and close-time request rejection work. A raw-socket firewall candidate passed IP/port checks but allowed an excluded virtual host on the same endpoint, so it remains disabled. Raw-socket tools still cannot reach allowed targets from the networkless native supervisor. | Partial |
+| Headless browser and actor isolation | Rebuilt Kali has pinned Codex, Playwright MCP, and Chromium. MCP JavaScript, screenshot, download, trace and actor-cookie tests pass. A supervised Codex browser action uses explicit proxy config and persists a PNG. The candidate manager isolates lead/pentester/validator actor containers with one frozen scope and a shared reviewer; production mode dispatch is not wired. | Partial |
+| Host audit/findings and credential model | The scripted and Codex candidate Kali workers are host-supervised; Docker stdio persists ordered observations before ack. A provider UID cannot forge coordinator stdout in a Kali probe, and Codex app-server starts under that UID. Hook proposals and decisions commit to the host journal and project to CLI/Studio event types. Untrusted native finding candidates now project to host pending records, with only matching host validator events able to promote them. The operator accepted Codex's existing login-file trust model. Candidate submission and authenticated validator handoff are not wired. | Partial |
+| Cancellation, recovery, modes, capability parity | Adapter and journal replay/cancellation have scripted tests. The candidate supervisor fences hook replies and removes its container before reporting a cancelled turn stopped; this passed a no-token Kali test. The candidate actor manager bounds actor starts and turns and drains containers; the finding projector replays into host state. CLI and Studio still use the old path; Swarm, Ralph, native finding submission, and restart/resume have not migrated. | Partial candidate evidence; production parity unverified |
 | Both provider configurations | This machine has no Claude Code CLI. Live validation used Codex only as requested. Claude support in the proposal is not verified. | Unverified |
 
 The rebuilt integrated `zero-sandbox:latest` image is
@@ -114,12 +117,19 @@ saved in the comparison schema. The fixture pair is synthetic.
   supervisor on the integrated image (15.75 and 13.92 seconds). The second run
   asserted proposal, scope allowance, reviewer approval, and completed native
   tool action in journal order. Ruff passed for the new test.
+- After integrating the finding projector, disabled raw-socket probe, and
+  multi-actor manager, `uv run --no-sync pytest -q` passed: 930 passed, 49 live
+  tests deselected in 103.31 seconds. Full-repo Ruff passed. Studio backend
+  passed 66; frontend Vitest passed 78; the production build passed; Playwright
+  browser UI passed 18. The native review activity and 1100px Studio screenshots
+  were visually inspected after that browser run.
 
 ## Next dependency
 
 Resolve the real Codex Command Validator's refusal to approve local scoped
-target actions before claiming pentest capability with that reviewer. Then migrate CLI/Studio
-callers and remaining actor types to the supervised native path, with findings
-and replay projection. The proxy still needs a solution for raw-socket tools
-before capability parity. The accepted hook and credential tradeoffs do not
-establish full finding or mode parity for the native production path.
+target actions before claiming pentest capability with that reviewer. Then
+connect native finding submission and authenticated Finding Validator handoff,
+and migrate CLI/Studio callers and Swarm/Ralph control loops. The proxy still
+needs a scope-preserving solution for raw-socket tools before capability parity.
+The accepted hook and credential tradeoffs do not establish full finding or
+mode parity for the native production path.
