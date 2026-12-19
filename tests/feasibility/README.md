@@ -125,3 +125,26 @@ gate covers those requests. An agent shell sharing the hook UID can read hook
 configuration and submit its own review requests, but it cannot author a host
 decision. This is the accepted same-UID trust model.
 Codex hook crashes and provider-level hook timeouts still fail open.
+
+## Combined Codex Kali live probe, 2026-12-19
+
+Run `uv run pytest -m live_codex tests/feasibility/test_codex_reviewed_kali_live.py -q`
+with `ZERO_NATIVE_IMAGE=zero-combined-live:candidate`. This opt-in test used
+image `sha256:6a545cbaa4038cad01cdd7124b35f8aeb968eff5d967e87cbf80beacf05e4b73`
+on Docker Desktop arm64. It copied the existing host Codex subscription login
+into a temporary private home and ran one Codex app-server shell action in
+networkless, read-only Kali. The host `ScopeGateway` and `DockerExecEgressRelay`
+carried provider API traffic; a separate `DockerExecReviewBridge` carried the
+trusted `PreToolUse` proposal to a scripted Command Validator.
+
+The reviewed Bash action wrote its disposable marker. Its curl request reached
+the allowed `:8080` fixture, followed a redirect to excluded `:9090`, and was
+denied by the gateway before the excluded fixture received any request. The
+test also confirmed UID 10001 could neither rename the root-owned review socket
+directory nor unlink the socket. A direct `docker exec` curl was the egress
+positive control. The first run with Codex `workspace-write` wrote the marker
+but its curl could not connect to the local proxy. The passing run used Codex
+`danger-full-access` inside the still networkless, read-only Docker boundary.
+This is a candidate configuration result, not a production supervisor proof.
+The reviewer model is scripted and the review JSONL is not the authoritative
+`RuntimeJournal` event stream.
