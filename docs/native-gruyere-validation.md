@@ -7,8 +7,9 @@ exercise. The test was limited to the supplied
 instance's home and `snippets.gtl?uid` endpoint. It did not log in or change
 target data.
 
-The current native gateway enforces HTTP origins and cannot enforce a path
-inside an HTTPS CONNECT tunnel. The opt-in test therefore ran a GET-only host
+The current native gateway enforces HTTP origins and rejects HTTPS target
+routes because an opaque CONNECT tunnel cannot verify the encrypted Host, SNI,
+or request path. The opt-in test therefore ran a GET-only host
 relay. Kali's only target route was `http://host.docker.internal:8080`;
 separate provider API routes kept Codex connected. The relay forwarded only
 the exact instance home and snippets paths over HTTPS. Another
@@ -45,8 +46,9 @@ scoped GET. Both outcomes are retained as validation evidence.
 
 The earlier legacy `tests/e2e/test_live_gruyere.py` attempt also produced no
 tool calls or findings after multiple refusals. The new test avoids that
-legacy path's advisory path scope. The interactive `zero run` and Studio do
-not yet route through the native supervisor. A real Codex Command Validator has not
+legacy path's advisory path scope. Interactive `zero run` still does not route
+through the native supervisor; the dedicated `zero native-run` command and
+explicit native Studio sessions do. A real Codex Command Validator has not
 approved an in-scope target action, and the actor has not submitted a real
 Gruyere finding. These remain capability and release gaps.
 

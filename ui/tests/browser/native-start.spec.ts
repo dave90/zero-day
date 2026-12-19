@@ -101,6 +101,7 @@ test("an orchestrated native session retains bounded mode for its next run", asy
   const startBody = await closedNativeFixture(page, "c");
   await expect(page.getByText("Pentester evidence is visible.")).toBeVisible();
   await expect(page.getByText("Validator rationale is visible.")).toBeVisible();
+  await expect(page.locator(".inspector-agent")).toHaveCount(3);
   await page.getByRole("button", { name: "Agents", exact: true }).click();
   await expect(page.getByText("pentester-1").first()).toBeVisible();
   await expect(page.getByText("finding-validator-1").first()).toBeVisible();

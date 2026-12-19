@@ -26,6 +26,8 @@ Set `execution_mode` to `c` to let the lead dispatch pentesters. Studio caps
 the native run at three pentesters and three independent Finding Validators,
 and honors smaller `max_total_subagents` and `max_subagents` limits. Swarm and
 Ralph cannot be combined with this route.
+Each native actor uses one Codex turn; the legacy turn-budget controls do not
+set a larger native budget yet.
 The **Create attack and run** form and the next-session composer offer an
 explicit native runtime choice and pinned route inputs. A closed native
 session defaults to native for its next session and retains the prior routes;

@@ -6,8 +6,8 @@ The operator accepted Codex's hook crash/timeout behavior and the same login-fil
 trust model as direct Codex use; those are explicit changes to the proposal's
 release criteria. The interactive `zero run` still uses the existing execution
 path. The Codex-only `zero native-run` exercises single-agent and bounded
-orchestrated candidate paths. Studio can explicitly start a Codex native
-single-agent run; legacy sessions remain available.
+orchestrated candidate paths. Studio can explicitly start Codex native
+single-agent or bounded orchestrated runs; legacy sessions remain available.
 
 ## Completed, reviewable slices
 
@@ -48,6 +48,7 @@ single-agent run; legacy sessions remain available.
 | Native finding MCP submission | `codex/refactor-native-candidate` `2574fa7` | `888075a` | Root coordinator socket binds submissions to active actor/turn and waits for host journal acknowledgement; the Codex MCP tool exposes pending-only submission through the review hook. No-token Docker round trip and a real Codex-only synthetic MCP call passed. Direct actor socket calls remain untrusted pending claims. |
 | Scoped real Gruyere Codex attempt | Current branch | `fe3609c`, `7411d62` | A GET-only exact-instance relay denied other paths and a different instance. Codex refused a live injection/finding prompt without a tool proposal. A separate benign read-only Codex turn made one reviewed GET to the supplied instance, reporting `200 OK` and title `Gruyere: Home`. After rebuild, a Codex `--noproxy '*'` choice made zero GETs and failed the assertion; the clarified-proxy turn then passed. No real finding was submitted; see the dedicated validation record. |
 | HTTP path-scoped native egress | `codex/refactor-https-path` `2b98cee` | `f10b7ab` | Version 2 policy checks canonical HTTP path prefixes and rejects ambiguous paths; the gateway denies opaque HTTPS CONNECT for path-scoped targets. Focused 60 tests, full offline 918, and Docker curl/Chromium sibling-path checks passed in the isolated worktree; integrated focused checks passed. Original HTTPS Gruyere path scope remains unavailable without trusted TLS inspection. |
+| Opaque HTTPS target tunnel refusal | Current branch | `91eea29` | Independent review found that origin-scoped target CONNECT could carry a different encrypted SNI/Host to an excluded vhost on the same pinned endpoint. Native CLI and gateway now reject all HTTPS target routes before execution; Codex provider CONNECT remains a separate exception. Focused CLI/gateway unit tests and the Kali HTTP path curl/Chromium check pass. Generic raw TCP remains disabled under URL scope. |
 | Studio native journal bridge and transaction safety | `codex/refactor-native-studio-bridge` `412a93e`, `d4a78e5` | `6832ee1`, `0f6ba4e`, `2fcf295` | Native journal rows project into Studio's existing Store and SSE state with durable cursors. Independent review found and fixed uncommitted journal reads, shared Store access, and per-actor lifecycle closure. Backend 74, frontend 78, build and browser UI 18 passed; native review screenshot inspected. A selectable native Studio worker is still being connected. |
 | Native single-agent finding flow and CLI | `codex/refactor-native-flow` `f67b5a0`; `codex/refactor-native-cli` `51b28d4` | `9b7baeb`, `2fcf295`, `54966ae`, `f8871a9`, `27c2fde`, `39172db` | One Codex lead, pending candidate submission, distinct Finding Validator turns, strict verdict parsing, cancellation, teardown, and candidate replay after failures are a host flow. `zero native-run` exposes it with pinned routes and a real separate Command Validator. Focused integrated 33 passed; two Codex-only harmless CLI smoke actions passed in the worker worktree. A real Gruyere native CLI turn refused before any tool proposal, reviewer decision, or GET; its host journal and cleanup passed. This is separate from legacy interactive `zero run`. |
 | Native orchestrated candidate | `codex/refactor-native-orchestrated` `577035d` | `3dca8a7` | Bounded lead JSON dispatch, concurrent pentesters, pending candidate projection, and distinct validators passed 39 combined focused tests after conflict resolution. Production modes do not route through this flow yet. |
@@ -56,6 +57,7 @@ single-agent run; legacy sessions remain available.
 | Studio operator escalation | Current branch | `bdd76e9`, `106eb2f` | A versioned worker answer binds a generated question ID to the exact reviewed call ID. API projection and browser display/answer tests cover the path. Cancel, close and EOF deny pending questions. |
 | Studio native lifecycle and artifact recovery | `codex/refactor-studio-native` `11fe49d`; `codex/refactor-native-evidence-studio` `9504505` | `d9d9ade`, `8925f04`, `106eb2f`, `676a92c`, `44cb73f` | Studio verifies run-labeled Docker cleanup before terminal state, fences late-start workers, replays committed native journal rows after restart, and mirrors bounded actor `/work` and `/evidence` files into sealed history. Independent review found the cleanup, operator-ID, and restart gaps; focused regressions now pass. |
 | Studio native runtime controls | `codex/refactor-native-ui-selection` `289deeb` | `0c59d0a` | Create-and-run and next-session forms explicitly select native Codex and pinned routes. A closed native session defaults to native with its previous routes; switching to legacy is explicit. Integrated frontend Vitest 80, Studio backend 98, production build, and all 21 Chromium browser tests passed; native start screenshot inspected. |
+| Studio native orchestrated route | `codex/refactor-studio-native-c` `86f0900` | `e0f2b79`, `f62c80c` | Shared bounded actor planning drives both launch and restart recovery for mode `c`; Studio accepts up to three pentesters and three Finding Validators, with smaller configured total/concurrent caps. Native actor text and lifecycle appear in the conversation, Agents view, and inspector. Native actors currently have one model turn each. |
 
 ## Release gates
 
@@ -63,14 +65,14 @@ single-agent run; legacy sessions remain available.
 | --- | --- | --- |
 | Container startup never falls back to host | Current runtime stops on Docker failure; CLI, Studio, and real-Docker regressions pass. Explicit `--no-container` still selects the legacy host path. | Partial |
 | Native actions execute in Kali after independent review | Codex app-server 0.173.0 stops shell, `apply_patch`, and local MCP actions on explicit hook denial. Combined Kali Bash and supervised Playwright actions used trusted hooks and scripted Command Validators. A separate real Codex Command Validator approved harmless shell actions through the supervisor, dedicated native CLI, and explicit Studio API route, but rejected four supervised pentest-related proposals, with no target requests. A real Codex actor made a benign reviewed GET to the supplied Gruyere instance with a scripted reviewer, then separately refused a live injection/finding prompt. Hook crash/timeout allows actions; the operator accepted this risk. Real reviewer-approved target work and a Gruyere finding have not been demonstrated. | Partial; dedicated native CLI and explicit Studio route work; interactive CLI remains legacy |
-| Frozen scope and network exclusions | Exact-origin parser and private snapshot are unit-tested. A candidate networkless gateway let curl and Chromium reach allowed :8080 while excluded :9090 recorded zero requests, including a redirect from a reviewed Codex Bash action. Bounded HTTP methods and close-time request rejection work. A raw-socket firewall candidate passed IP/port checks but allowed an excluded virtual host on the same endpoint, so it remains disabled. Raw-socket tools still cannot reach allowed targets from the networkless native supervisor. | Partial |
-| Headless browser and actor isolation | Rebuilt Kali has pinned Codex, Playwright MCP, and Chromium. MCP JavaScript, screenshot, download, trace and actor-cookie tests pass. A supervised Codex browser action uses explicit proxy config and persists a PNG. The candidate manager isolates lead/pentester/validator actor containers with one frozen scope and a shared reviewer; production mode dispatch is not wired. | Partial |
-| Host audit/findings and credential model | The scripted and Codex candidate Kali workers are host-supervised; Docker stdio persists ordered observations before ack. A provider UID cannot forge coordinator stdout in a Kali probe, and Codex app-server starts under that UID. Hook proposals and decisions commit to the host journal and project to CLI/Studio event types. Kali actors can submit untrusted pending findings through a reviewed MCP tool, and only a manager-authenticated Finding Validator handoff can promote them. Private Codex auth checkpoints survive a new container session. The operator accepted Codex's existing login-file trust model. Production orchestration does not yet invoke these paths. | Partial |
-| Cancellation, recovery, modes, capability parity | Adapter and journal replay/cancellation have scripted tests. The candidate supervisor fences hook replies and removes its container before reporting a cancelled turn stopped; this passed a no-token Kali test. Studio now fences uncertain cleanup, replays the native journal, captures final actor files, and blocks an orphaned worker from starting after recovery. The dedicated CLI has bounded single-agent and orchestrated paths; Studio offers an explicit single-agent route. Codex auth continuity across containers is tested, but provider conversation and journal resume are not. Interactive CLI, Swarm and Ralph have not migrated. | Partial candidate evidence; production parity unverified |
+| Frozen scope and network exclusions | Exact-origin parser and private snapshot are unit-tested. A candidate networkless gateway let curl and Chromium reach allowed :8080 while excluded :9090 recorded zero requests, including a redirect from a reviewed Codex Bash action. Bounded HTTP methods and close-time request rejection work. HTTPS target routes now fail at startup because opaque CONNECT cannot enforce virtual hosts; Codex provider CONNECT remains a separate exception. A raw-socket firewall candidate passed IP/port checks but allowed an excluded virtual host on the same endpoint, so it remains disabled. Raw-socket tools still cannot reach allowed targets from the networkless native supervisor. | Partial |
+| Headless browser and actor isolation | Rebuilt Kali has pinned Codex, Playwright MCP, and Chromium. MCP JavaScript, screenshot, download, trace and actor-cookie tests pass. A supervised Codex browser action uses explicit proxy config and persists a PNG. The candidate manager isolates lead/pentester/validator actor containers with one frozen scope and a shared reviewer; dedicated CLI and explicit Studio mode `c` route through bounded dispatch. Swarm/Ralph parity remains open. | Partial |
+| Host audit/findings and credential model | The scripted and Codex candidate Kali workers are host-supervised; Docker stdio persists ordered observations before ack. A provider UID cannot forge coordinator stdout in a Kali probe, and Codex app-server starts under that UID. Hook proposals and decisions commit to the host journal and project to CLI/Studio event types. Kali actors can submit untrusted pending findings through a reviewed MCP tool, and only a manager-authenticated Finding Validator handoff can promote them. Private Codex auth checkpoints survive a new container session. The operator accepted Codex's existing login-file trust model. The dedicated CLI and explicit Studio native routes invoke these paths; interactive `zero run` does not. | Partial |
+| Cancellation, recovery, modes, capability parity | Adapter and journal replay/cancellation have scripted tests. The candidate supervisor fences hook replies and removes its container before reporting a cancelled turn stopped; this passed a no-token Kali test. Studio now fences uncertain cleanup, replays the native journal, captures final actor files, and blocks an orphaned worker from starting after recovery. The dedicated CLI and Studio have bounded single-agent and orchestrated paths. Native actors have one turn each. Codex auth continuity across containers is tested, but provider conversation and journal resume are not. Interactive CLI, Swarm and Ralph have not migrated. | Partial candidate evidence; production parity unverified |
 | Both provider configurations | This machine has no Claude Code CLI. Live validation used Codex only as requested. Claude support in the proposal is not verified. | Unverified |
 
 The rebuilt integrated `zero-sandbox:latest` image is
-`sha256:502e298ca705fab0a340333c7b5ffb930ec0544780bc70029a91ae1215b11252`
+`sha256:2ab204b399102f758bbd543e6034608f655ee3cbb654da1d4ad6f870ab4955bb`
 (linux/arm64).
 No real BountyBench or blind-target baseline/candidate result sets have been
 saved in the comparison schema. The fixture pair is synthetic.
@@ -78,23 +80,17 @@ saved in the comparison schema. The fixture pair is synthetic.
 ## Latest integrated verification
 
 - Rebuilt `zero-sandbox:latest` to the image ID above. The default
-  `uv run --no-sync pytest -q` suite passed **1,026** unit and Docker tests;
-  52 live tests were deselected (121.17 seconds). Full-repo Ruff passed.
-- Studio backend passed 97 tests with one skip before the final recovery
-  reporting correction. Its focused regression file passed 16 tests after that
-  correction. Frontend Vitest passed 78 tests and the production build passed.
-- The first 19-test Playwright UI run found a stale native footer assertion:
-  18 passed, one failed. The assertion was corrected and its two focused
-  native browser tests passed. The native review and operator question
-  screenshots were visually inspected.
+  `uv run --no-sync pytest -q` suite passed **1,029** unit and Docker tests;
+  52 live tests were deselected (122.06 seconds). Full-repo Ruff passed.
+- Studio backend passed 114 tests with one skip. Frontend Vitest passed 80
+  tests and the production build passed.
+- The complete Playwright Chromium UI suite passed 22 tests after native
+  actor message and status projection. The native review, operator question,
+  and orchestrated session screenshots were visually inspected.
 - The Codex-only read-only Gruyere home GET test passed again on the rebuilt
-  image in 22.38 seconds. It used the exact supplied instance through the
+  image in 19.60 seconds. It used the exact supplied instance through the
   GET-only relay and a scripted Command Validator. This is a reachability
   check; no vulnerability was found or claimed.
-- After the Studio selector integration, the backend suite passed 98 tests with
-  one skip, frontend Vitest passed 80 tests, and the frontend production build
-  passed. The complete Chromium browser suite passed 21/21 tests in 28.4
-  seconds. The native operator and next-session screenshots were inspected.
 
 ## Earlier local verification (before the Kali browser and adapter integration)
 

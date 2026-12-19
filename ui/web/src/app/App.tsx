@@ -811,14 +811,20 @@ export default function App() {
                                   : "Orchestrator"}
                               </strong>
                               <small>
-                                {state?.lifecycle} · {state?.status?.turn || 0}{" "}
+                                {session.runtime === "native_codex"
+                                  ? state?.actors?.lead?.state || state?.lifecycle
+                                  : state?.lifecycle} · {session.runtime === "native_codex"
+                                  ? state?.actors?.lead?.turn || 0
+                                  : state?.status?.turn || 0}{" "}
                                 turns
                               </small>
                             </div>
                           </button>
                           {Object.values(state?.actors || {})
                             .filter(
-                              (a) => !["agent", "orchestrator"].includes(a.id),
+                              (a) => !["agent", "orchestrator",
+                                ...(session.runtime === "native_codex" ? ["lead"] : []),
+                              ].includes(a.id),
                             )
                             .slice(-5)
                             .map((a) => (
