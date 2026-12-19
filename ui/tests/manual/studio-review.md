@@ -28,8 +28,8 @@ status, scenario, expected/actual result, screenshots, defects, and retest resul
     restart service, and confirm no other attack or old interaction is affected.
 13. Import/inspect a recording, explicitly replay it, compare replay/live labels, archive/restore,
     then reset only inactive synthetic `.pentest/` artifacts and confirm the stated preserved data.
-14. Inspect empty, error, missing/log-disabled, truncated, model-unavailable, Docker-failure/host
-    fallback states and cross-browser file import/SSE/focus (Chromium, Firefox, WebKit).
+14. Inspect empty, error, missing/log-disabled, truncated, model-unavailable, Docker startup
+    failure and explicit host execution states, plus cross-browser file import/SSE/focus.
 15. Inspect at least one real run/result per declared Codex model and attach the complete serial
     model × mode × profile matrix manifest. Capability requires a real independent confirmation.
 

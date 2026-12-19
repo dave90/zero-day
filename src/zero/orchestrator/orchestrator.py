@@ -575,31 +575,31 @@ class Orchestrator:
                 ))
                 await self._emit(AgentTextEnd())
 
-            execution_warning = ""
             if self.cfg.use_container:
                 try:
                     await self._start_container_and_swap_tools()
                 except Exception as e:  # noqa: BLE001 — Docker missing / not running / image absent
-                    self.audit.write("container_start_failed", error=f"{type(e).__name__}: {e}")
-                    execution_warning = f"{type(e).__name__}: {e}"
-                    if self._terminal_announcements:
-                        for ln in (
-                            "",
-                            f"⚠  could not start the sandbox container ({type(e).__name__}: {e}).",
-                            "   Falling back to HOST execution — code/binary tools will require",
-                            "   approval on every call. Install/start Docker (and build the",
-                            "   zero-sandbox image) for sandboxed execution, or pass --no-container.",
-                        ):
-                            await self._emit(AgentTextDelta(text=ln + "\n"))
-                        await self._emit(AgentTextEnd())
-                    self._container = None
-                    self._rpc = None
+                    from zero.container.manager import ContainerError
+
+                    error = f"Sandbox startup failed ({type(e).__name__}: {e})"
+                    self.audit.write("container_start_failed", error=error)
+                    await self._emit(RuntimeFailure(error=error))
+                    await self._emit(RuntimeState(
+                        lifecycle="failed", activity="idle", backend=self.cfg.backend,
+                        model=effective_model, warning=error,
+                    ))
+                    await self._emit(SessionEnd())
+                    # The frontend consumes the terminal events before the caller
+                    # receives the failure. No agent task has been created yet.
+                    frontend_task = asyncio.create_task(frontend(self), name="frontend")
+                    await frontend_task
+                    raise ContainerError(error) from e
 
             await self._emit(RuntimeState(
                 lifecycle="active", activity="idle", backend=self.cfg.backend,
                 model=effective_model, execution_location=(
                     "sandbox" if self._container is not None else "host"
-                ), context_window=self.cfg.context_window, warning=execution_warning,
+                ), context_window=self.cfg.context_window,
                 llm_log_enabled=bool(self.cfg.llm_log or os.environ.get("ZERO_LLM_LOG_DIR")),
                 model_log_dir=(os.environ.get("ZERO_LLM_LOG_DIR") or
                                str(self.cfg.cwd / ".pentest" / "llm")),

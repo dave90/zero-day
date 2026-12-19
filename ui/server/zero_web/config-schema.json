@@ -169,7 +169,7 @@
     "type": "boolean",
     "default": true,
     "choices": [],
-    "help": "Run tool calls inside the Docker sandbox (image: zero-sandbox). ON by default (secure). Falls back to host execution if Docker is unavailable; --no-container forces host execution."
+    "help": "Run tool calls inside the Docker sandbox (image: zero-sandbox). ON by default. Startup failure stops the run; --no-container explicitly selects legacy host execution."
   },
   {
     "key": "container_image",

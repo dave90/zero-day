@@ -126,7 +126,8 @@ async def main():
                 if payload["kind"] == "agent_text_end":
                     messages.pop(actor, None)
             send({"type": "event", "payload": payload, "message_id": mid, "run_id": event_run})
-            if not initialized and payload["kind"] == "runtime_state":
+            if (not initialized and payload["kind"] == "runtime_state"
+                    and payload["lifecycle"] == "active"):
                 # The service persists stdout in order. Publish the actual
                 # execution location before acknowledging startup, so its first
                 # session snapshot cannot race the event pump's scheduling.

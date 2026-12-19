@@ -111,10 +111,9 @@ is a **tool sandbox**: tool calls are proxied into it over an HTTP RPC channel
                               └───────────────┘
 ```
 
-If sandbox startup fails, the system **falls back to host execution** and
-applies the host-execution approval policy (§3.9). Pass `--no-container` to force
-host execution. Memory/todo calls and orchestrator-only control operations remain
-host-side even when the sandbox is running.
+If sandbox startup fails, the run stops before an agent turn. Pass `--no-container`
+to explicitly select the legacy host execution path. Memory/todo calls and
+orchestrator-only control operations remain host-side even when the sandbox is running.
 
 ---
 

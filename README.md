@@ -297,8 +297,9 @@ see [architecture.md](architecture.md) for policy details and intercepted-operat
 
 `pentest.md` guides the agents; it does not enforce network isolation. `--scope-host` only
 blocklists that hostname in the safe `web_fetch` tool, routing target work toward assessment
-tools. It is not an allowlist for other tools. If sandbox startup fails, the runtime can fall
-back to host execution; Studio displays that state and the host approval policy applies.
+tools. It is not an allowlist for other tools. If sandbox startup fails, the run stops
+before an agent turn; Studio reports the failure. `--no-container` explicitly selects
+the legacy host execution path.
 
 ### Paths and logging
 
@@ -456,7 +457,7 @@ remain separate; the Studio guide records the unverified live and manual release
 | `zero` cannot import its package or dependencies | Run `uv sync` and invoke commands through `uv run` from within the checkout. Studio uses `uv sync --project ui/server`. |
 | Backend CLI missing or authentication fails | Check the chosen backend is on the launching terminal's `PATH`; run `codex login status` or `claude auth status` as that user, authenticate, then retry **Start assessment**. |
 | Sandbox image unavailable | Start Docker and run `docker build -t zero-sandbox:latest -f docker/Dockerfile .` from the repository root. Inspect readiness with `docker image inspect zero-sandbox:latest`. |
-| Studio reports host execution | Sandbox startup failed after preflight. Check Docker and the selected image; host code/binary calls use the host approval policy. End the runtime before retrying with changed settings. |
+| Studio reports sandbox startup failure | The run stopped before an agent turn. Check Docker and the selected image, then start a new session. |
 | Port already in use | Stop the existing service or launch the built UI with `--port 4321`. The dev script expects service port 4318 and frontend port 4319. |
 | Studio page missing or frontend changes absent | Run `npm --prefix ui/web ci` and `npm --prefix ui/web run build`, then open the service URL; use port 4319 only with the dev server. |
 | A container cannot reach a target on the host | Container `127.0.0.1` refers to the container. Use `host.docker.internal` and make the target listen on an interface reachable from Docker. |

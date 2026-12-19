@@ -81,6 +81,44 @@ async def test_runtime_task_failure_surfaces_and_releases_ownership(tmp_path, mo
                 pass
 
 
+@pytest.mark.parametrize("mode", ["a", "c"])
+async def test_container_start_failure_never_launches_host_agent(tmp_path, mode):
+    from zero.container.manager import ContainerError
+
+    orch = Orchestrator(OrchestratorConfig(
+        cwd=tmp_path, backend="echo", execution_mode=mode,
+        use_container=True, goal="Do not run",
+    ))
+    events = []
+
+    async def fail_start():
+        raise ContainerError("synthetic Docker failure")
+
+    async def unexpected_agent(_):
+        pytest.fail("an agent turn started after sandbox startup failed")
+
+    async def frontend(runtime):
+        while True:
+            event = await asyncio.wait_for(runtime.ui_queue.get(), 3)
+            events.append(event)
+            if isinstance(event, SessionEnd):
+                return
+
+    orch._start_container_and_swap_tools = fail_start
+    orch._agent_main = unexpected_agent
+    orch._orchestrator_main = unexpected_agent
+    with pytest.raises(ContainerError, match="Sandbox startup failed"):
+        await orch.run_headless(frontend)
+    assert any(isinstance(e, RuntimeFailure) for e in events)
+    from zero.ui.render import render_event
+
+    assert any("Sandbox startup failed" in line for e in events for line in render_event(e))
+    assert any(isinstance(e, RuntimeState) and e.lifecycle == "failed" for e in events)
+    assert not any(isinstance(e, RuntimeState) and e.lifecycle == "active" for e in events)
+    with WorkspaceOwnership(tmp_path):
+        pass
+
+
 async def test_cancelled_operator_wait_expires_with_source_metadata(tmp_path):
     orch = Orchestrator(OrchestratorConfig(cwd=tmp_path, backend="echo", use_container=False))
     task = asyncio.create_task(

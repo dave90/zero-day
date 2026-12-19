@@ -59,6 +59,7 @@ class Worker:
         self.pending = {}
         self.tasks = []
         self.closing = False
+        self.ready = False
         self.write_lock = asyncio.Lock()
         self.startup = asyncio.Event()
         self.stderr_tail = ""
@@ -112,6 +113,7 @@ class Worker:
                 run_id=session["run_id"],
                 timeout=90,
             )
+            self.ready = True
         except BaseException:
             await self.close()
             raise
@@ -201,12 +203,16 @@ class Worker:
             self.store.append(
                 self.sid, {"kind": "runtime_error", "error": f"Worker exited unexpectedly ({code})"}
             )
+        failed_at_startup = not self.ready and code != 0
         self.store.append(
             self.sid,
             {
                 "kind": "runtime_state",
                 "activity": "idle",
-                "lifecycle": "closed" if self.closing or code == 0 else "interrupted",
+                "lifecycle": (
+                    "failed" if failed_at_startup else
+                    "closed" if self.closing or code == 0 else "interrupted"
+                ),
             },
         )
         session = self.store.session(self.sid)

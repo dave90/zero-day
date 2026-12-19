@@ -13,6 +13,7 @@ from zero.ui.events import (
     GoalBanner,
     RalphIteration,
     ReasoningSummary,
+    RuntimeFailure,
     SessionEnd,
     SessionSummary,
     Status,
@@ -99,6 +100,8 @@ def render_event(ev: UIEvent) -> Iterable[str]:
         yield from _render_session_summary(ev)
     elif isinstance(ev, TurnCancelled):
         yield f"  ⨯ turn cancelled: {ev.reason}"
+    elif isinstance(ev, RuntimeFailure):
+        yield f"  ✗ {ev.error}"
     elif isinstance(ev, SubagentStarted):
         yield f"  ⟳ [{ev.subkind} {ev.subagent_id}] started — {ev.target}  «{ev.idea}»"
     elif isinstance(ev, SubagentFinished):

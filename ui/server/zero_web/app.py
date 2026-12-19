@@ -331,7 +331,7 @@ async def preflight(cfg: dict, scripted: bool):
     if cfg["container"]:
         if not shutil.which("docker"):
             raise ValueError(
-                "Docker is unavailable. Install/start Docker or explicitly choose host execution."
+                "Docker is unavailable. Install/start Docker before running the assessment."
             )
         process = await asyncio.create_subprocess_exec(
             "docker",

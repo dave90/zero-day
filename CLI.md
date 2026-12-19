@@ -226,8 +226,8 @@ For external capability evaluation, see the
 - `pentest.md` is passed to the agents as context; it is not a network firewall.
   `--scope-host` only blocks that hostname in the safe `web_fetch` tool. Other security tools are
   not restricted to hosts listed in `pentest.md`.
-- If the Docker sandbox cannot start, `zero` prints a warning and falls back to host execution.
-  Host code and binary calls then require approval unless `--allow-host-exec` is enabled.
+- If the Docker sandbox cannot start, `zero` reports the failure and stops before an agent turn.
+  `--no-container` still explicitly selects the legacy host execution path.
 - The sandbox mounts the engagement directory read/write at `/work`. Run `zero` from a dedicated
   engagement directory when the current directory contains unrelated sensitive files.
 - `.pentest/audit.jsonl`, `thinking.log`, and `.pentest/llm/` can contain credentials, payloads,

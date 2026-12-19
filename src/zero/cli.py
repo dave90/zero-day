@@ -157,8 +157,8 @@ def main() -> None:
     show_default=True,
     help=(
         "Run tool calls inside the Docker sandbox (image: zero-sandbox). ON by"
-        " default (secure). Falls back to host execution if Docker is"
-        " unavailable; --no-container forces host execution."
+        " default. Startup failure stops the run; --no-container explicitly"
+        " selects legacy host execution."
     ),
 )
 @click.option(
@@ -417,7 +417,12 @@ def run(
         analyzer_validator_max_turns=analyzer_validator_max_turns,
     )
     orch = Orchestrator(cfg)
-    asyncio.run(orch.run_interactive())
+    from zero.container.manager import ContainerError
+
+    try:
+        asyncio.run(orch.run_interactive())
+    except ContainerError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @main.command()

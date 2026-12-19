@@ -515,7 +515,7 @@ export default function App() {
         </div>
         {!!state?.effective.warning && (
           <div className="test-environment">
-            Sandbox startup failed · host execution is active ·{" "}
+            Sandbox startup failed · assessment stopped ·{" "}
             {String(state.effective.warning)}
           </div>
         )}

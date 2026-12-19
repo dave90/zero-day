@@ -43,7 +43,7 @@ docker build -t zero-sandbox:latest -f docker/Dockerfile .
 
 Create a conversation, import/edit `pentest.md`, attach context, configure the run, then
 send the first goal. Studio checks CLI authentication and Docker/image readiness before
-starting a live session. A later sandbox startup failure is shown as **host execution**.
+starting a live session. A later sandbox startup failure stops the run and is shown as a failure.
 Scope is advisory; `scope_host` preserves `web_fetch` blocklist semantics.
 
 ## Using the workspace
