@@ -564,6 +564,7 @@ describe("default first goal and creation actions", () => {
     );
     expect(start?.[2]).toEqual({
       config: postedConfig(),
+      runtime: "legacy",
       idempotency_key: "creation-run-key",
     });
     expect(start?.[2].config).toMatchObject({
@@ -618,6 +619,57 @@ describe("default first goal and creation actions", () => {
     expect(
       screen.getByRole("button", { name: "Create attack and run" }),
     ).toBeDisabled();
+  });
+
+  it("starts native Codex only with explicit pinned routes and single-agent Docker settings", async () => {
+    const created = setup();
+    const original = apiMock.getMockImplementation()!;
+    apiMock.mockImplementation(async (path: string, method?: string, body?: unknown) => {
+      if (path === "/engagements/new-attack/sessions")
+        return { session_id: "native-session" };
+      return original(path, method, body);
+    });
+    fillIdentity();
+    fireEvent.change(screen.getByLabelText("Engagement context pentest.md"), {
+      target: { value: '# Scope\n```zero-scope\n{"version":1,"allow":["http://app.example:8080"],"exclude":[]}\n```' },
+    });
+    fireEvent.change(screen.getByLabelText("Run with"), {
+      target: { value: "native_codex" },
+    });
+    expect(screen.getByLabelText("Backend")).toHaveValue("codex");
+    expect(screen.getByRole("button", { name: /^Single agent / })).toHaveAttribute(
+      "aria-pressed", "true",
+    );
+    expect(screen.getByRole("button", { name: "Create attack and run" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
+      target: { value: " http://app.example:8080=127.0.0.1:8080 \n" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create attack and run" }));
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    const start = apiMock.mock.calls.find(
+      ([path]) => path === "/engagements/new-attack/sessions",
+    );
+    expect(start?.[2]).toMatchObject({
+      runtime: "native_codex",
+      target_routes: ["http://app.example:8080=127.0.0.1:8080"],
+      config: { backend: "codex", execution_mode: "a", swarm_size: 1,
+                ralph: false, container: true },
+    });
+  });
+
+  it("shows an incompatible native configuration before a run can start", () => {
+    setup();
+    fillIdentity();
+    fireEvent.change(screen.getByLabelText("Run with"), {
+      target: { value: "native_codex" },
+    });
+    fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
+      target: { value: "http://app.example:8080=127.0.0.1:8080" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Orchestrated / }));
+    expect(screen.getByText(/Native runs require Codex, Single agent/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Create attack and run" })).toBeDisabled();
+    expect(apiMock.mock.calls.some(([path]) => path.endsWith("/sessions"))).toBe(false);
   });
 });
 

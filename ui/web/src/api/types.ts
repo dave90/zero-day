@@ -113,6 +113,7 @@ export interface SessionState {
 export interface Session {
   kind?: string;
   runtime?: "native_codex";
+  target_routes?: string[];
   id: string;
   engagement_id: string;
   config: Config;

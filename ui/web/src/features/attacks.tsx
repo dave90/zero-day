@@ -35,6 +35,12 @@ import {
   InitialRunSettings,
   approvalError,
 } from "../components/InitialRunSettings";
+import {
+  NativeRunSelector,
+  nativeRunError,
+  pinnedRoutes,
+  type RunRuntime,
+} from "../components/NativeRunSelector";
 function goalForTemplate(template?: AttackTemplate): string {
   const goal = String(template?.config.goal || "");
   return goal.trim() ? goal : defaultFirstGoal(template?.target);
@@ -84,6 +90,8 @@ export function NewAttack({
       ...schema.defaults,
       ...initialTemplate?.config,
     }),
+    [runtime, setRuntime] = useState<RunRuntime>("legacy"),
+    [targetRoutes, setTargetRoutes] = useState(""),
     [files, setFiles] = useState<File[]>([]),
     [creatingAction, setCreatingAction] = useState<"save" | "run" | null>(null),
     [error, setError] = useState("");
@@ -105,7 +113,24 @@ export function NewAttack({
     setGoal(goalForTemplate(template));
     setAutomaticGoal(automaticGoalForTemplate(template));
     setConfig({ ...schema.defaults, ...template?.config });
+    setRuntime("legacy");
+    setTargetRoutes("");
     setFiles([]);
+  }
+  function chooseRuntime(next: RunRuntime) {
+    setRuntime(next);
+    if (next === "native_codex") {
+      setConfig((current) => ({
+        ...current,
+        backend: "codex",
+        model: current.backend === "codex" ? current.model : "",
+        execution_mode: "a",
+        swarm_size: 1,
+        ralph: false,
+        ralph_resume: false,
+        container: true,
+      }));
+    }
   }
   async function create(e: FormEvent) {
     e.preventDefault();
@@ -115,6 +140,10 @@ export function NewAttack({
       submitter instanceof HTMLButtonElement && submitter.value === "run";
     if (run && !goal.trim()) {
       setError("Enter the first assessment goal before running.");
+      return;
+    }
+    if (run && runtime === "native_codex" && nativeRunError(config, targetRoutes)) {
+      setError(nativeRunError(config, targetRoutes));
       return;
     }
     submitting.current = true;
@@ -141,7 +170,12 @@ export function NewAttack({
         const result = await api<{ session_id: string }>(
           `/engagements/${attack.id}/sessions`,
           "POST",
-          { config: attack.config, idempotency_key: key() },
+          {
+            config: attack.config,
+            runtime,
+            ...(runtime === "native_codex" && { target_routes: pinnedRoutes(targetRoutes) }),
+            idempotency_key: key(),
+          },
         );
         attack = { ...attack, session_id: result.session_id, draft: "" };
       }
@@ -313,8 +347,9 @@ export function NewAttack({
           />
           <p className="field-help">
             Saved locally as pentest.md and passed verbatim to this attack’s
-            agents. You can edit it before creating the attack. Scope is
-            advisory.
+            agents. You can edit it before creating the attack. {runtime === "native_codex"
+              ? "Native runs use the zero-scope block to enforce allowed and excluded targets."
+              : "Scope is advisory."}
           </p>
           <label className="block-label" htmlFor="new-goal">
             First goal
@@ -343,6 +378,15 @@ export function NewAttack({
             config={config}
             schema={schema}
             onChange={setConfig}
+          />
+          <NativeRunSelector
+            id="new-run-runtime"
+            label="Run with"
+            runtime={runtime}
+            onRuntimeChange={chooseRuntime}
+            routes={targetRoutes}
+            onRoutesChange={setTargetRoutes}
+            config={config}
           />
           <label
             className="drop-zone"
@@ -373,7 +417,9 @@ export function NewAttack({
           <span className="field-help">
             {buildingContext
               ? "Generate or cancel template fill to continue."
-              : "Run now with these settings, or save a draft to start later."}
+              : runtime === "native_codex"
+                ? "Native runtime and routes apply when you run now. Drafts do not save this choice."
+                : "Run now with these settings, or save a draft to start later."}
           </span>
           <div className="spacer" />
           <button
@@ -397,7 +443,8 @@ export function NewAttack({
             value="run"
             className="button primary"
             disabled={
-              busy || buildingContext || !!approvalError(config) || !goal.trim()
+              busy || buildingContext || !!approvalError(config) || !goal.trim() ||
+              (runtime === "native_codex" && !!nativeRunError(config, targetRoutes))
             }
           >
             {creatingAction === "run"

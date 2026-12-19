@@ -32,6 +32,12 @@ import { saveViewState, questionDrafts } from "../api/view-state";
 import { PlanOutline } from "../components/PlanOutline";
 import { RuntimeProgress } from "../components/RuntimeProgress";
 import { NativeActivityGroup } from "../components/NativeActivity";
+import {
+  NativeRunSelector,
+  nativeRunError,
+  pinnedRoutes,
+  type RunRuntime,
+} from "../components/NativeRunSelector";
 import { runtimeStatus } from "../api/runtime-status";
 import {
   Badge,
@@ -350,13 +356,27 @@ export function Conversation({
   const navigate = useNavigate();
   const client = useQueryClient(),
     [sending, setSending] = useState(false),
-    [note, setNote] = useState("");
+    [note, setNote] = useState(""),
+    [nextRun, setNextRun] = useState<{
+      sessionId: string;
+      runtime: RunRuntime;
+      routes: string;
+    }>({
+      sessionId: session?.id || "",
+      runtime: session?.runtime === "native_codex" ? "native_codex" : "legacy",
+      routes: session?.target_routes?.join("\n") || "",
+    });
   const scroll = useRef<HTMLDivElement>(null),
     follow = useRef(true),
     input = useRef<HTMLTextAreaElement>(null),
     programmatic = useRef(false);
   const state = session?.snapshot,
     nativeSession = session?.runtime === "native_codex",
+    choiceIsCurrent = nextRun.sessionId === (session?.id || ""),
+    nextRuntime: RunRuntime = choiceIsCurrent
+      ? nextRun.runtime : nativeSession ? "native_codex" : "legacy",
+    nextRoutes = choiceIsCurrent
+      ? nextRun.routes : session?.target_routes?.join("\n") || "",
     pending = Object.values(state?.interactions || {}),
     messages = [...history, ...(state?.messages || [])].filter(
       (m) =>
@@ -395,7 +415,7 @@ export function Conversation({
   }, [state?.seq, pending.length]);
   async function send() {
     if (!draft.trim() || sending) return;
-    if (nativeSession) {
+    if (nativeSession && live) {
       setNote("This native session accepts one goal. Start another session explicitly to continue.");
       return;
     }
@@ -442,6 +462,10 @@ export function Conversation({
       }
       return;
     }
+    if (!live && nextRuntime === "native_codex" && nativeRunError(config, nextRoutes)) {
+      onError(nativeRunError(config, nextRoutes));
+      return;
+    }
     setSending(true);
     setNote("");
     try {
@@ -460,7 +484,14 @@ export function Conversation({
         const r = await api<{ session_id: string }>(
           `/engagements/${attack.id}/sessions`,
           "POST",
-          { config: { ...config, goal: draft }, idempotency_key: key() },
+          {
+            config: { ...config, goal: draft },
+            runtime: nextRuntime,
+            ...(nextRuntime === "native_codex" && {
+              target_routes: pinnedRoutes(nextRoutes),
+            }),
+            idempotency_key: key(),
+          },
         );
         onStarted(r.session_id);
         client.invalidateQueries({ queryKey: ["attacks"] });
@@ -624,11 +655,26 @@ export function Conversation({
         </div>
       </div>
       <div className="composer-wrap">
+        {!live && (
+          <NativeRunSelector
+            id="next-session-runtime"
+            label="Runtime for next session"
+            runtime={nextRuntime}
+            onRuntimeChange={(runtime) => setNextRun({
+              sessionId: session?.id || "", runtime, routes: nextRoutes,
+            })}
+            routes={nextRoutes}
+            onRoutesChange={(routes) => setNextRun({
+              sessionId: session?.id || "", runtime: nextRuntime, routes,
+            })}
+            config={config}
+          />
+        )}
         <div className="composer">
           <textarea
             ref={input}
             aria-label="Assessment goal or message"
-            disabled={nativeSession}
+            disabled={nativeSession && live}
             value={draft}
             onChange={(e) => onDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -722,7 +768,9 @@ export function Conversation({
                 className="send-button"
                 aria-label={live ? "Send message" : "Start assessment"}
                 disabled={
-                  nativeSession ||
+                  (nativeSession && live) ||
+                  (!live && nextRuntime === "native_codex" &&
+                    !!nativeRunError(config, nextRoutes)) ||
                   !draft.trim() ||
                   sending ||
                   pending.some((p) => p.kind === "plan_checkpoint")
@@ -741,9 +789,11 @@ export function Conversation({
         <div className="composer-note">
           <span>
             {note ||
-              (session?.runtime === "native_codex"
+              (nativeSession && live
                 ? "Frozen scope and network routing apply to native actions. This session accepts one goal."
-                : "Scope is advisory. Review decisions and independently validated evidence.")}
+                : nextRuntime === "native_codex"
+                  ? "The next session will run native Codex in Kali with frozen scope and pinned routes."
+                  : "Scope is advisory. Review decisions and independently validated evidence.")}
           </span>
           <span>
             <CornerDownLeft size={11} /> to send · Shift + Enter for newline

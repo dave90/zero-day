@@ -1,0 +1,82 @@
+import { test, expect, type Page } from "../../web/test-support";
+
+async function closedNativeFixture(page: Page) {
+  const attack = {
+    id: "native-start-fixture", name: "Native start fixture",
+    target: "http://fixture.example:8080", archived: false, created_at: 1,
+    context_revision: 1, session_id: "prior-native-session",
+    config: {
+      backend: "codex", execution_mode: "a", swarm_size: 1,
+      ralph: false, container: true, goal: "Initial goal",
+    },
+    draft: "", view: "conversation",
+  };
+  const session = {
+    id: attack.session_id, engagement_id: attack.id, config: attack.config,
+    runtime: "native_codex", target_routes: [
+      "http://fixture.example:8080=127.0.0.1:8080",
+    ],
+    created_at: 1, run_id: "run-1", context_revision: 1,
+    context: "# Frozen scope", history_path: "engagements/native-start-fixture/history/prior-native-session",
+    snapshot: {
+      seq: 2, lifecycle: "closed", activity: "idle", run_id: "run-1",
+      messages: [{ id: "lead-answer", role: "assistant", actor: "lead",
+                   text: "The first native goal finished.", complete: true,
+                   timestamp: 1, run_id: "run-1" }],
+      actors: {}, tools: {}, interactions: {}, native_activity: [],
+      effective: { runtime: "native_codex", cleanup_verified: true },
+      phase: "", error: "", findings: {},
+    },
+  };
+  let startBody: Record<string, unknown> | undefined;
+  await page.route("**/api/v1/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/v1/engagements") return route.fulfill({ json: [attack] });
+    if (path === `/api/v1/engagements/${attack.id}`) return route.fulfill({ json: attack });
+    if (path === `/api/v1/engagements/${attack.id}/conversation` ||
+        path === `/api/v1/engagements/${attack.id}/artifacts`)
+      return route.fulfill({ json: [] });
+    if (path === `/api/v1/sessions/${session.id}/snapshot`)
+      return route.fulfill({ json: session });
+    if (path === `/api/v1/sessions/${session.id}/events`)
+      return route.fulfill({ contentType: "text/event-stream", body: ": fixture\n\n" });
+    if (path === `/api/v1/engagements/${attack.id}/sessions` &&
+        route.request().method() === "POST") {
+      startBody = route.request().postDataJSON();
+      return route.fulfill({ json: { session_id: "next-session" }, status: 201 });
+    }
+    return route.continue();
+  });
+  await page.goto(`/attacks/${attack.id}/conversation`);
+  await expect(page.getByText("The first native goal finished.")).toBeVisible();
+  return () => startBody;
+}
+
+test("a closed native session starts another native run with its pinned routes", async ({ page }) => {
+  const startBody = await closedNativeFixture(page);
+  const runtime = page.getByRole("combobox", { name: "Runtime for next session" });
+  await expect(runtime).toHaveValue("native_codex");
+  await expect(page.getByRole("textbox", { name: /Pinned target routes/ })).toHaveValue(
+    "http://fixture.example:8080=127.0.0.1:8080",
+  );
+  await page.getByRole("textbox", { name: "Assessment goal or message" }).fill("Next scoped goal");
+  await page.screenshot({ path: "test-results/studio-native-start.png" });
+  await page.getByRole("button", { name: "Start assessment" }).click();
+  await expect.poll(startBody).toMatchObject({
+    runtime: "native_codex",
+    target_routes: ["http://fixture.example:8080=127.0.0.1:8080"],
+    config: { backend: "codex", execution_mode: "a", goal: "Next scoped goal" },
+  });
+});
+
+test("switching a closed native session to the current runtime is explicit", async ({ page }) => {
+  const startBody = await closedNativeFixture(page);
+  await page.getByRole("combobox", { name: "Runtime for next session" }).selectOption("legacy");
+  await expect(page.getByRole("textbox", { name: /Pinned target routes/ })).toHaveCount(0);
+  await page.getByRole("textbox", { name: "Assessment goal or message" }).fill("New current-runtime goal");
+  await page.getByRole("button", { name: "Start assessment" }).click();
+  await expect.poll(startBody).toMatchObject({
+    runtime: "legacy", config: { goal: "New current-runtime goal" },
+  });
+  expect(startBody()).not.toHaveProperty("target_routes");
+});

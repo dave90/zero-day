@@ -2656,6 +2656,62 @@ kbd {
 .initial-run-settings .error-banner {
   margin: 16px 0 0;
 }
+.native-run-selector {
+  min-width: 0;
+  max-width: 780px;
+  margin: 24px auto 0;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #f8faf5;
+}
+.native-run-selector legend {
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.native-run-selector > label,
+.native-run-details > label {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.native-run-selector select,
+.native-run-details textarea {
+  width: 100%;
+}
+.native-run-details {
+  margin-top: 12px;
+}
+.native-run-details textarea {
+  min-height: 72px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #fff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  resize: vertical;
+}
+.native-run-details .field-help {
+  margin: 8px 0;
+}
+.native-run-error {
+  margin: 8px 0 0;
+  color: #8d3c28;
+  font-size: 11px;
+}
+.composer-wrap .native-run-selector {
+  margin: 0 auto 10px;
+  padding: 10px 14px;
+}
+.composer-wrap .native-run-selector legend {
+  font-size: 10px;
+}
+.composer-wrap .native-run-details textarea {
+  min-height: 58px;
+}
 @media (max-width: 600px) {
   .initial-budget-grid {
     grid-template-columns: 1fr;
