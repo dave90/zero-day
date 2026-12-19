@@ -1,0 +1,148 @@
+"""One-shot Codex native worker using Studio's versioned child-process IPC."""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from zero.runtime.journal import RuntimeJournal
+from zero.runtime.native_cli import NativeRunSettings, run_native_codex
+from zero_web.stdio import CommandReader
+
+
+PROTOCOL = sys.stdout
+sys.stdout = sys.stderr
+
+
+def send(data: dict) -> None:
+    PROTOCOL.write(json.dumps({"version": 1, **data}, default=str) + "\n")
+    PROTOCOL.flush()
+
+
+async def main() -> int:
+    reader = CommandReader(sys.stdin.fileno())
+    first = json.loads(await reader.readline())
+    if first.get("version") != 1 or first.get("action") != "init":
+        raise ValueError("Expected versioned native initialization")
+    cfg = first["config"]
+    run_id = first["run_id"]
+    run_root = Path(first["native_run_root"])
+    run_root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cancel = asyncio.Event()
+    bound = asyncio.Event()
+    journal_path: Path | None = None
+    actor_sessions: dict[str, str] = {}
+    acknowledged = False
+
+    async def on_ready(actual_run_id: str, path: Path, actors: dict[str, str]) -> None:
+        nonlocal journal_path, actor_sessions
+        if actual_run_id != run_id or "lead" not in actors:
+            raise ValueError("Native runner returned a mismatched Studio binding")
+        journal_path = path
+        actor_sessions = actors
+        send({"type": "native_binding", "run_id": run_id,
+              "journal_path": str(path), "actors": actors})
+        bound.set()
+
+    async def commands() -> None:
+        try:
+            while line := await reader.readline():
+                req: dict = {}
+                try:
+                    req = json.loads(line)
+                    if req.get("version") != 1:
+                        raise ValueError("Unsupported worker protocol")
+                    action = req.get("action")
+                    if action in {"cancel", "close"}:
+                        cancel.set()
+                        result = {"cancelled": True} if action == "cancel" else {}
+                    elif action == "message":
+                        raise ValueError("Native single-agent runs are one-shot; start a new session")
+                    else:
+                        raise ValueError("Unsupported native session command")
+                    send({"type": "ack", "command_id": req["command_id"], "result": result})
+                except Exception as exc:
+                    send({"type": "ack", "command_id": req.get("command_id", ""),
+                          "error": str(exc)})
+        finally:
+            # The service disappeared. Cancel the model and tear down Docker actors.
+            cancel.set()
+
+    settings = NativeRunSettings(
+        engagement_dir=Path.cwd(), run_root=run_root,
+        auth_source=Path.home() / ".codex" / "auth.json",
+        image=cfg["container_image"], goal=cfg["goal"],
+        target_routes=tuple(first["target_routes"]),
+        max_validations=min(3, cfg["max_total_subagents"] or 3),
+        actor_timeout=60, turn_timeout=cfg["llm_timeout"],
+        review_timeout=min(90, cfg["llm_timeout"]),
+        run_id=run_id, on_ready=on_ready, cancel_event=cancel,
+    )
+    run_task = asyncio.create_task(run_native_codex(settings))
+    command_task = asyncio.create_task(commands())
+    try:
+        # A binding only means host setup succeeded. Wait for the lead's
+        # journaled container start before acknowledging Studio startup.
+        while not bound.is_set():
+            if run_task.done():
+                await run_task
+                raise RuntimeError("Native run stopped before its journal was ready")
+            await asyncio.sleep(0.05)
+        assert journal_path is not None
+        with RuntimeJournal(journal_path) as journal:
+            while True:
+                rows = journal.events_after(actor_sessions["lead"])
+                if any(row["origin"] == "supervisor"
+                       and row["event"]["kind"] == "session_started" for row in rows):
+                    send({"type": "event", "run_id": run_id, "payload": {
+                        "kind": "runtime_state", "lifecycle": "active", "activity": "running",
+                        "backend": "codex", "execution_location": "container",
+                        "runtime": "native_codex",
+                    }})
+                    send({"type": "ack", "command_id": first["command_id"],
+                          "result": {"ready": True}})
+                    acknowledged = True
+                    break
+                if run_task.done():
+                    await run_task
+                    raise RuntimeError("Native run stopped before its container started")
+                await asyncio.sleep(0.05)
+        report = await run_task
+        if report.result.outcome == "failed":
+            send({"type": "event", "run_id": run_id, "payload": {
+                "kind": "runtime_error", "error": report.result.error or
+                f"Native lead ended with {report.result.lead_status}",
+            }})
+        send({"type": "event", "run_id": run_id, "payload": {
+            "kind": "runtime_state", "lifecycle": (
+                "failed" if report.result.outcome == "failed" else "closed"
+            ), "activity": "idle", "runtime": "native_codex",
+            "scope_digest": report.scope_digest,
+        }})
+        return 1 if report.result.outcome == "failed" else 0
+    except Exception as exc:
+        if not acknowledged:
+            send({"type": "ack", "command_id": first["command_id"], "error": str(exc)})
+        send({"type": "event", "run_id": run_id,
+              "payload": {"kind": "runtime_error", "error": f"{type(exc).__name__}: {exc}"}})
+        send({"type": "event", "run_id": run_id,
+              "payload": {"kind": "runtime_state", "lifecycle": "failed", "activity": "idle"}})
+        return 1
+    finally:
+        cancel.set()
+        command_task.cancel()
+        await asyncio.gather(command_task, return_exceptions=True)
+        if not run_task.done():
+            await asyncio.gather(run_task, return_exceptions=True)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(asyncio.run(main()))
+    except BaseException as exc:
+        if not isinstance(exc, SystemExit):
+            send({"type": "event", "payload": {
+                "kind": "runtime_error", "error": f"{type(exc).__name__}: {exc}",
+            }})
+        raise

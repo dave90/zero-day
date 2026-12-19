@@ -342,6 +342,7 @@ export function Conversation({
         [
           "orchestrator",
           "pentest",
+          "lead",
           "analyzer",
           "analyzer_validator",
           "swarm_summarizer",
@@ -713,7 +714,9 @@ export function Conversation({
         <div className="composer-note">
           <span>
             {note ||
-              "Scope is advisory. Review decisions and independently validated evidence."}
+              (session?.runtime === "native_codex"
+                ? "Frozen scope and network routing apply to native actions. Review the recorded decisions and evidence."
+                : "Scope is advisory. Review decisions and independently validated evidence.")}
           </span>
           <span>
             <CornerDownLeft size={11} /> to send · Shift + Enter for newline

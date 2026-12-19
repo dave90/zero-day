@@ -1,0 +1,58 @@
+# Native Codex Studio service route
+
+Studio can launch one Docker-native Codex lead through its session API. The
+request must explicitly select `native_codex` and provide one pinned TCP route
+for every allowed origin in the frozen `zero-scope` block:
+
+```json
+{
+  "config": {
+    "backend": "codex",
+    "execution_mode": "a",
+    "container": true,
+    "goal": "Inspect the scoped app"
+  },
+  "runtime": "native_codex",
+  "target_routes": ["http://fixture.test:8080=127.0.0.1:8080"],
+  "idempotency_key": "one-client-generated-key"
+}
+```
+
+Send this body to `POST /api/v1/engagements/{id}/sessions` with the usual CSRF
+header. The JSON example shows the required configuration fields; a real call
+must include the complete versioned `config` from `/api/v1/config-schema`.
+The frontend does not yet offer controls for choosing this runtime or entering
+the pinned routes. The selection applies to this session, not every later run
+in the attack workspace.
+
+The service starts a separate host worker. That worker invokes the native
+Codex runner, which freezes `pentest.md`, starts one networkless Kali actor at a
+time, and uses a separate real Codex Command Validator. Studio receives the
+host-private journal path and planned lead/validator session IDs over its
+worker IPC. It opens its own SQLite connection and projects only committed
+native rows to its existing snapshot and SSE stream. The startup API
+acknowledges only after a journaled Kali container start; worker exit drains
+the remaining rows before closing the Studio run. A service refresh reopens
+the saved snapshot and native cursors. Deleting the attack removes its owned
+native run and journal directories after worker teardown.
+
+This route is one-shot. Follow-up messages, orchestrated mode, Swarm, Ralph,
+Claude, and HTTPS path-scoped targets are not supported by this Studio selector.
+The `no_candidates` result means no candidate event was submitted, not that an
+assessment found no vulnerability. Legacy Studio launches remain the default.
+
+## Observed Codex smoke
+
+An isolated service run on 2026-12-19 used a disposable Studio store and
+`http://fixture.test:8080` pinned to `127.0.0.1:8080`. The goal requested only
+local `printf hello`; the actor made **no HTTP target request**. Codex proposed
+`sha256sum /work/pentest.md && head -c 2500 /work/pentest.md`, then
+`printf hello`. For each action, the host journal recorded scope `allow`, a
+separate real Codex Command Validator `approve`, and tool observations. Studio
+returned HTTP 201 at start, projected the lead's answer and native review
+activity, saved the scope digest, and ended with lifecycle `closed` and no
+error. The lead's cursor reached journal position 56. No `zero-native-*`
+container remained. This demonstrates Studio routing, review, persistence,
+and teardown for harmless native shell actions; it does not establish target
+HTTP reachability or finding capability. The scratch store remains at
+`/var/folders/s6/h3q52cwj6dz9fdp0g_mgcv3r0000gn/T/zero-studio-native-smoke-o2i2lxkn`.

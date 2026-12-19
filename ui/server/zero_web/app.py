@@ -233,10 +233,21 @@ async def delete_engagement(request):
 
         parent = store.root / "engagements"
         path = contained(store.root, parent / eid)
+        native_parent = store.root / "native-runs"
+        native_paths = [
+            native_parent / name
+            for session in sessions if session.get("runtime") == "native_codex"
+            for name in (session["id"], f"{session['id']}-host")
+        ]
+        if native_parent.is_symlink() or any(item.is_symlink() for item in native_paths):
+            return JSONResponse({"error": "Native run path is a symlink"}, 409)
         try:
             if path.exists():
                 with WorkspaceOwnership(contained(path, path / "work")):
                     await asyncio.to_thread(shutil.rmtree, path)
+            for native_path in native_paths:
+                if native_path.exists():
+                    await asyncio.to_thread(shutil.rmtree, native_path)
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, 409)
         except OSError:
@@ -374,6 +385,23 @@ async def begin_session(request, data, *, replay_path=None):
         cfg = validate_config(data["config"])
         if not cfg["goal"] or not cfg["goal"].strip():
             raise ValueError("Enter the first assessment goal")
+        runtime = data.get("runtime", "legacy")
+        if not isinstance(runtime, str) or runtime not in {"legacy", "native_codex"}:
+            raise ValueError("Unknown assessment runtime")
+        target_routes = data.get("target_routes", [])
+        if runtime == "native_codex":
+            if (replay_path is not None or manager.scripted or cfg["backend"] != "codex"
+                    or cfg["execution_mode"] != "a" or cfg["swarm_size"] != 1
+                    or cfg["ralph"] or not cfg["container"]):
+                raise ValueError("Native runtime requires live Codex single-agent Docker mode")
+            if (not isinstance(target_routes, list) or not target_routes
+                    or len(target_routes) > 32 or any(
+                        not isinstance(route, str) or not route or len(route) > 500
+                        for route in target_routes
+                    )):
+                raise ValueError("Native runtime needs pinned target route strings")
+        elif target_routes:
+            raise ValueError("Target routes require the native runtime")
         for key_name in ("files_root", "burp_dir"):
             if cfg[key_name]:
                 path = contained(store.work(eid), store.work(eid) / cfg[key_name])
@@ -397,6 +425,11 @@ async def begin_session(request, data, *, replay_path=None):
         row["config"] = cfg
         store.save_engagement(row)
         session = store.create_session(eid, cfg)
+        if runtime == "native_codex":
+            store.annotate_session(session["id"], {
+                "runtime": runtime, "target_routes": target_routes,
+            })
+            session = store.session(session["id"])
         if replay_path is not None:
             store.annotate_session(session["id"], {"kind": "replay", "replay_path": replay_path})
             session = store.session(session["id"])
