@@ -1,7 +1,11 @@
 # Candidate native Codex session
 
-`NativeCodexSessionSupervisor` is an explicit, one-actor host API. CLI and
-Studio do not call it. The caller supplies a prepared `NativeLayout`, a
+This records an early one-actor candidate. The current explicit native CLI and
+Studio routes use this supervisor through the actor manager; see
+[native runtime progress](native-runtime-progress.md) for integrated evidence.
+
+`NativeCodexSessionSupervisor` is an explicit, one-actor host API. The caller
+supplies a prepared `NativeLayout`, a
 host-only `RuntimeJournal`, an independent `CommandValidatorAgent`, a Codex
 login source, and exact target/provider routes. The candidate starts a Kali
 container with no network namespace route, a read-only root, root coordinator
@@ -72,11 +76,13 @@ is scripted; it does not measure a model's review judgment. The separate
 combined Kali feasibility test covers a reviewed Bash action without this
 supervisor.
 
-This remains a candidate. The user accepted Codex's normal hook
-crash/timeout fail-open behavior and direct login-file trust model. The
-gateway still cannot give raw-socket tools access to allowed targets, cannot
-inspect HTTPS target SNI behind CONNECT, and has the documented HTTP parser
-limits. The browser test proves the normal reviewed hook path on Docker Desktop;
+At this candidate stage, the user accepted Codex's normal hook
+crash/timeout fail-open behavior and direct login-file trust model. That
+gateway could not give raw-socket tools access to allowed targets or inspect
+HTTPS target SNI behind CONNECT, and had the documented HTTP parser limits.
+The integrated gateway now inspects target and provider TLS; raw-socket
+access remains unavailable under the exact-origin policy. The browser test
+proves the normal reviewed hook path on Docker Desktop;
 Linux bind-mount ownership and hook crash/timeout behavior remain outside this
 proof. Findings projection, legacy audit, CLI and Studio migration are separate
 work.

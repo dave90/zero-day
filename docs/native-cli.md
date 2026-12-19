@@ -49,8 +49,11 @@ pins every allowed origin to a host-reachable IP and port; routes are checked
 before Codex starts. The Kali actors have no direct network and the host gateway
 enforces the frozen scope. Target HTTPS uses a temporary certificate authority
 inside the actor, inspects SNI, Host, and path in the gateway, and verifies the
-upstream certificate while dialing the pinned IP. Opaque provider CONNECT
-remains a separate exception. An HTTP alias or relay can change origin semantics,
+upstream certificate while dialing the pinned IP. Codex provider CONNECT uses
+the same host-owned CA: the gateway checks the CONNECT authority, SNI, and
+decrypted Host, then verifies upstream TLS while dialing a public IP pinned at
+run startup. Provider HTTP/1.1 responses stream through the gateway, including
+SSE and WebSocket upgrades. An HTTP alias or relay can change origin semantics,
 so it requires separate scope review before use. Upstream certificates must
 chain to the host's trusted roots; untrusted local certificates fail the run's
 target request.

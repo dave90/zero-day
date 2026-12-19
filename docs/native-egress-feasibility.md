@@ -1,5 +1,10 @@
 # Networkless native egress feasibility
 
+This record includes early candidate-image experiments. The integrated native
+supervisor now uses the relay and inspected TLS gateway for both target and
+Codex provider traffic; see [native runtime progress](native-runtime-progress.md)
+for the current image and verification results.
+
 `tests/e2e/test_native_egress.py` exercises a candidate target egress boundary
 without a model, credentials, or external target. It uses the integrated Kali
 image and local synthetic HTTP fixtures on 127.0.0.1:8080 (allowed) and :9090
@@ -46,14 +51,14 @@ Docker Desktop would not bind-mount a live host Unix socket into this Kali
 container: a file bind failed with `operation not supported`, and a directory
 bind exposed a socket that reset connections. The stdio relay avoids that
 mount. It is for untrusted **egress bytes only**; command-review decisions
-need a distinct channel and host parser. The current native runtime does not
-start this relay or use this proxy.
+need a distinct channel and host parser. The first feasibility probe did not
+start a production session; the integrated native supervisor now does.
 
 ## Reusable candidate modules
 
 `zero.container.native_egress.ScopeGateway` now accepts a verified frozen
 `pentest.md` snapshot, a pinned literal-IP route for each non-excluded allowed
-origin, and separate explicit HTTPS provider CONNECT routes. It rejects route
+origin, and separate inspected HTTPS provider routes. It rejects route
 overlap and scope-snapshot edits. `DockerExecEgressRelay` starts a root-owned
 `zero.container.egress_relay` process through `docker exec -i`; the untrusted
 actor keeps UID 10001 and `--network none`. Stdio frames carry opaque egress
@@ -82,7 +87,7 @@ explicit `chatgpt.com:443` / `api.openai.com:443` provider routes. It invoked no
 native tool and contacted no target. This demonstrates normal API continuity
 for that one authenticated Codex version and image on this host.
 
-This remains a candidate proxy. Target HTTP now forwards GET, HEAD, POST, PUT,
+Target HTTP forwards GET, HEAD, POST, PUT,
 PATCH, DELETE, and OPTIONS to a pinned IP after classifying each absolute URL
 against the frozen exact-origin policy. Caller end-to-end headers, including
 Cookie and Authorization, pass through; the URL supplies Host, and hop-by-hop
@@ -90,21 +95,22 @@ and proxy headers are removed. Request bodies are capped at 1 MiB with a
 10-second total read deadline, and responses at 8 MiB. The Docker fixture
 confirms an authenticated POST and POST redirect to excluded :9090, with zero
 requests at that fixture. Target routes still need explicit pinned IPs.
-Chunked requests and `Expect: 100-continue` are refused. The HTTP parser and
-tunnel have not been hardened against arbitrary HTTP/2, slow request headers,
-payload smuggling, provider authentication, or TLS SNI/authority mismatch.
-HTTPS target CONNECT carries opaque TLS bytes, so its destination IP/port is
-pinned but its encrypted Host/SNI is not checked. Provider routes can resolve
-DNS on each dial. Gateway `close()` also shuts down registered HTTP client and
-upstream sockets. An HTTP handler that finishes dialing after shutdown begins
-cannot send a new request: registration and the HTTP write share the shutdown
-lock. A remote server may continue processing a request already sent before
-shutdown, even after these local sockets close.
+Chunked requests and `Expect: 100-continue` are refused. The gateway negotiates
+HTTP/1.1 for inspected TLS and does not implement arbitrary HTTP/2 or slow
+request-header protection. Target and Codex provider CONNECT now terminate at a
+host-owned temporary CA: CONNECT authority, TLS SNI, decrypted Host, and
+upstream certificate are checked before forwarding to a pinned IP. Production
+provider DNS is resolved once at startup and refuses non-public answers.
+Gateway `close()` shuts down registered HTTP client and upstream sockets. A
+late dial cannot send a request after shutdown; registration finishes under a
+lock, then a potentially blocked write runs outside it so close can interrupt
+the socket. A remote server may continue processing a request already sent
+before shutdown, even after these local sockets close.
 The host frame reader serializes per-stream writes, so a stalled stream can
 delay others for up to its socket timeout. Shell traffic can use provider
 CONNECT exceptions; the gateway does not restrict them to the Codex process.
-Mandatory review and cancellation remain separate gates. No production
-launcher starts these modules yet.
+Mandatory review and cancellation remain separate gates. The explicit native
+CLI and Studio routes now start these modules.
 
 ## Path-scoped targets
 
@@ -128,9 +134,9 @@ The candidate inspected **HTTPS** lane terminates target CONNECT with an
 ephemeral CA whose private key remains host-side. Native Kali curl and Chromium
 trust only its public certificate. The gateway rejects a mismatched SNI, Host,
 CONNECT authority, or decrypted path, dials only the pinned literal IP, and
-verifies the upstream certificate for the allowed hostname. Provider CONNECT
-remains a separate opaque exception. Local no-model Docker tests showed curl
-and Chromium reaching the allowed HTTPS instance path, while a sibling path,
+verifies the upstream certificate for the allowed hostname. Local no-model
+Docker tests showed curl and Chromium reaching the allowed HTTPS instance path,
+while a sibling path,
 excluded private path, and another virtual host caused zero upstream requests.
 A redirect to the excluded virtual host was denied. An IP-literal HTTPS scope
 also passed with a standard client that omitted SNI; the gateway still checked
