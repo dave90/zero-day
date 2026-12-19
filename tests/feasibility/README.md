@@ -173,3 +173,19 @@ without opening an approval prompt. Studio now renders those two native event
 kinds as recorded activity, retaining actor, turn, and hook call IDs without
 adding routine approval controls. The scripted browser fixture verifies their
 display. CLI and Studio workers do not feed this projector yet.
+
+## Native finding projection, 2026-12-19
+
+`NativeFindingProjector` replays the host `RuntimeJournal` and writes to the
+engagement's host-only `.pentest/findings` store. A container
+`candidate_finding` observation contributes a `Finding` as pending evidence;
+candidate-provided verdict or validation fields have no authority. A committed
+`finding_validator` HostEvent promotes it only when the candidate event ID,
+derived finding ID, run, actor, and turn all match and the validator actor ID
+is distinct. The host helper records the validator's structured `Validation`
+before projection. This identity check does not authenticate the validator
+session; the eventual actor manager must do that. Full journal replay computes
+the final outcome before writing files, deduplicates by the existing finding
+fingerprint, and heals an interrupted index update. The findings store is
+required to live under the engagement, outside the native run mounts. CLI and
+Studio actor modes do not invoke this projector yet.

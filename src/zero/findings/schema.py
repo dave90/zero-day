@@ -53,3 +53,10 @@ class FindingRecord(BaseModel):
     duplicate_of: str | None = None
     created_at: float = Field(default_factory=time.time)
     submitted_by: str = "pentest"
+    # Native journal provenance. Empty for records created by legacy agent loops.
+    source_session_id: str = ""
+    source_run_id: str = ""
+    source_turn_id: str = ""
+    source_event_id: str = ""
+    validated_by: str = ""
+    validation_event_id: str = ""
