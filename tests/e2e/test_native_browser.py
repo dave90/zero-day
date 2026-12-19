@@ -1,13 +1,16 @@
 """Candidate Kali browser checks; no model or native agent action is started.
 
-Build this branch's image first:
-    docker build -t zero-native-browser:candidate -f docker/Dockerfile .
+Build the image first:
+    docker build -t zero-sandbox:latest -f docker/Dockerfile .
+
+Set ZERO_NATIVE_IMAGE to test another tag.
 
 The private host bind mount behavior here is verified on Docker Desktop/macOS.
 Linux needs an explicit UID mapping or ownership plan before this is a release gate.
 """
 from __future__ import annotations
 
+import os
 import platform
 import shutil
 import subprocess
@@ -23,7 +26,7 @@ from mcp.client.stdio import stdio_client
 from zero.container.browser import browser_paths
 
 
-IMAGE = "zero-native-browser:candidate"
+IMAGE = os.environ.get("ZERO_NATIVE_IMAGE", "zero-sandbox:latest")
 FIXTURE_URL = "http://browser-fixture:8765/"
 _HTML = ("<!doctype html><title>Browser fixture</title>"
          "<h1 id='state'>starting</h1>"
@@ -60,10 +63,10 @@ def _image_exists() -> bool:
 pytestmark = [
     pytest.mark.docker,
     pytest.mark.skipif(platform.system() != "Darwin", reason="browser bind UID mapping needs Linux design"),
-    pytest.mark.skipif(not _image_exists(), reason=(
-        "candidate image absent — docker build -t zero-native-browser:candidate "
-        "-f docker/Dockerfile ."
-    )),
+    pytest.mark.skipif(
+        not _image_exists(),
+        reason=f"{IMAGE} image not built — docker build -t {IMAGE} -f docker/Dockerfile .",
+    ),
 ]
 
 

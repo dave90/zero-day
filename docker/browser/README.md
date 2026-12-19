@@ -6,10 +6,12 @@ lockfile pins this combination. The image still starts the legacy tool RPC
 server by default; installing these binaries does not enable native agent tools.
 
 ```bash
-docker build -t zero-native-browser:candidate -f docker/Dockerfile .
+docker build -t zero-sandbox:latest -f docker/Dockerfile .
 UV_CACHE_DIR=/private/tmp/zero-uv-cache uv run pytest -m docker -q \
   tests/e2e/test_native_browser.py
 ```
+
+Set `ZERO_NATIVE_IMAGE` to run the Docker test against another image tag.
 
 For each native actor, the trusted supervisor supplies a private writable
 `/evidence` mount and runs `python3 -m zero.container.browser <actor-id>` as UID
