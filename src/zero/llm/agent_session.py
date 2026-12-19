@@ -1,7 +1,8 @@
 """Event-based provider session contract for the planned native runtime.
 
 The current production LLMBackend still returns one envelope per turn. This
-contract is separate until native actions have a proven fail-closed boundary.
+contract is separate while normal-path command review, scope networking, and
+runtime callers are being connected.
 """
 from __future__ import annotations
 
