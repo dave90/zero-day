@@ -1,13 +1,17 @@
 """Frozen routing and CONNECT shutdown checks for the candidate host gateway."""
 from __future__ import annotations
 
+import json
 import socket
+import subprocess
 import threading
 
 import pytest
 
 from zero.container.egress_relay import _Relay
-from zero.container.native_egress import GatewayEndpoint, ScopeGateway
+from zero.container.native_egress import (
+    DockerExecEgressRelay, GatewayEndpoint, RelayError, ScopeGateway,
+)
 from zero.orchestrator.frozen_scope import Origin, ScopeError, freeze_pentest_md
 
 
@@ -65,6 +69,25 @@ def test_container_relay_releases_socket_after_both_directions_close():
     finally:
         client.close()
         peer.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"NetworkMode": "bridge"},
+    {"ReadonlyRootfs": False},
+    {"CapDrop": []},
+    {"Privileged": True},
+    {"SecurityOpt": []},
+])
+def test_host_relay_refuses_actor_without_networkless_boundary(monkeypatch, change):
+    config = {"NetworkMode": "none", "ReadonlyRootfs": True,
+              "CapDrop": ["ALL"], "Privileged": False,
+              "SecurityOpt": ["no-new-privileges:true"]}
+    config.update(change)
+    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs:
+                        subprocess.CompletedProcess([], 0, json.dumps([{"HostConfig": config}]), ""))
+    relay = DockerExecEgressRelay("synthetic-container", None)
+    with pytest.raises(RelayError, match="networkless"):
+        relay._verify_container_boundary()
 
 
 def test_coalesced_connect_payload_survives_and_gateway_close_ends_tunnel(tmp_path):

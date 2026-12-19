@@ -262,9 +262,32 @@ class DockerExecEgressRelay:
         self.error: Exception | None = None
         self.reader: threading.Thread | None = None
 
+    def _verify_container_boundary(self) -> None:
+        result = subprocess.run(
+            ["docker", "inspect", self.container_name],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode:
+            raise RelayError("cannot inspect actor container boundary")
+        try:
+            config = json.loads(result.stdout)[0]["HostConfig"]
+            safe = (
+                config["NetworkMode"] == "none"
+                and config["ReadonlyRootfs"] is True
+                and config["Privileged"] is False
+                and "ALL" in config["CapDrop"]
+                and any(option.startswith("no-new-privileges")
+                        for option in config["SecurityOpt"])
+            )
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise RelayError("actor container boundary inspect is malformed") from exc
+        if not safe:
+            raise RelayError("actor container lacks networkless read-only boundary")
+
     def start(self) -> DockerExecEgressRelay:
         if self.process is not None:
             raise RelayError("egress relay already started")
+        self._verify_container_boundary()
         self.process = subprocess.Popen(
             ["docker", "exec", "-i", "--user", "0:0", self.container_name,
              "python3", "-u", "-m", "zero.container.egress_relay", "--port", str(self.port)],

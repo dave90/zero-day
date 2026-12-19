@@ -58,7 +58,10 @@ overlap and scope-snapshot edits. `DockerExecEgressRelay` starts a root-owned
 `zero.container.egress_relay` process through `docker exec -i`; the untrusted
 actor keeps UID 10001 and `--network none`. Stdio frames carry opaque egress
 bytes only. Closing the gateway shuts down active CONNECT tunnels, and both
-relay ends remove closed stream sockets.
+relay ends remove closed stream sockets. Before starting, the host relay
+inspects Docker state and refuses a container with another network mode, a
+writable root, retained capabilities, privilege, or missing
+`no-new-privileges`.
 
 The candidate image `zero-native-egress-runtime:candidate`
 (`sha256:6dd7ceabde2b966447b8800fc8c248d1714afca3507a15f9e1b03dd97dba0c9a`,
