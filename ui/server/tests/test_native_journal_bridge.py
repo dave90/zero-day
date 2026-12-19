@@ -150,6 +150,21 @@ def test_native_actor_closed_before_turn_does_not_claim_work(tmp_path):
         assert (actor["turn"], actor["state"]) == (0, "closed")
 
 
+def test_later_unfinished_turn_cannot_inherit_earlier_completed_status(tmp_path):
+    store, sid, run_id = studio(tmp_path)
+    with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
+        journal.append_host(host(run_id, "start", "session_started", "supervisor"))
+        journal.append_runtime(runtime(run_id, 1, "actor_started"))
+        journal.append_runtime(runtime(run_id, 2, "actor_finished",
+                                       payload={"status": "completed"}))
+        journal.append_runtime(runtime(run_id, 3, "agent_text_delta", turn_id="turn-2",
+                                       payload={"text": "Interrupted work"}))
+        journal.append_host(host(run_id, "close", "session_closed", "supervisor"))
+        bridge(journal, store, sid, run_id).poll()
+        actor = store.session(sid)["snapshot"]["actors"][ACTOR]
+        assert (actor["turn"], actor["state"]) == (2, "closed")
+
+
 def test_restart_replays_text_context_without_duplicating_studio_events(tmp_path):
     store, sid, run_id = studio(tmp_path)
     with RuntimeJournal(tmp_path / "native.sqlite3") as journal:

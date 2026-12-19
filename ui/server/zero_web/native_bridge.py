@@ -95,8 +95,9 @@ class NativeJournalStudioBridge:
             session_id=self.native_session_id, run_id=self.run_id, actor_id=self.actor_id,
         )
         active_messages: dict[tuple[str, str], str] = {}
-        observed_turns: set[str] = set()
-        last_terminal_status: str | None = None
+        # Insertion order identifies the last observed turn. A prior completed
+        # turn cannot make a later interrupted turn look finished.
+        observed_turns: dict[str, str | None] = {}
         output = []
         for row in rows:
             position = row.get("position", cursor + 1) if isinstance(row, dict) else cursor + 1
@@ -108,11 +109,11 @@ class NativeJournalStudioBridge:
                         and event.get("actor_id") == self.actor_id):
                     turn_id = event.get("turn_id")
                     if isinstance(turn_id, str) and turn_id:
-                        observed_turns.add(turn_id)
-                    if event["kind"] == "actor_finished":
+                        observed_turns.setdefault(turn_id, None)
+                    if event["kind"] == "actor_finished" and turn_id in observed_turns:
                         status = event["payload"].get("status")
                         if status in {"completed", "failed", "cancelled"}:
-                            last_terminal_status = status
+                            observed_turns[turn_id] = status
                 if (self.lifecycle_owner and row["origin"] == "supervisor"
                         and event["kind"] == "session_started"):
                     entries.insert(0, ({
@@ -135,13 +136,14 @@ class NativeJournalStudioBridge:
                                else "orchestrator" if config.get("execution_mode") == "c"
                                else "pentest")
                     started = event["kind"] == "session_started"
+                    final_status = next(reversed(observed_turns.values()), None)
                     entries.append(({
                         "kind": "actor_snapshot", "actor_id": self.actor_id,
                         "actors": [{
                             "id": self.actor_id, "subkind": subkind,
                             "state": ("running" if started else
-                                      "done" if last_terminal_status == "completed" else
-                                      last_terminal_status or "closed"),
+                                      "done" if final_status == "completed" else
+                                      final_status or "closed"),
                             "turn": len(observed_turns),
                         }],
                     }, ""))
