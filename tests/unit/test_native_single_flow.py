@@ -183,6 +183,22 @@ async def test_completed_lead_text_without_candidate_is_no_finding(tmp_path: Pat
         journal.close()
 
 
+async def test_failed_lead_still_persists_acknowledged_candidate_as_pending(tmp_path: Path):
+    manager, journal, engagement = _manager(
+        tmp_path, {"lead": _Plan(candidates=1, status="failed")},
+    )
+    try:
+        result = await NativeSingleAgentFlow(manager).run("Investigate")
+        assert result.outcome == "failed" and result.lead_status == "failed"
+        assert len(result.records) == 1 and result.records[0].validation is None
+        assert result.attempts == ()
+        assert len(FindingsStore(engagement / ".pentest" / "findings")
+                   .all_records("pending")) == 1
+        assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
+    finally:
+        journal.close()
+
+
 @pytest.mark.parametrize("verdict", ["confirmed", "rejected", "pending"])
 async def test_candidate_needs_distinct_completed_validator_turn(tmp_path: Path, verdict: str):
     output = json.loads(VALIDATION)

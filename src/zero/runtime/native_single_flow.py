@@ -148,11 +148,14 @@ class NativeSingleAgentFlow:
         terminal = await self._wait_or_cancel(lead.actor_id, lead_turn_id)
         lead_status = terminal["payload"]["status"]
         await self.manager.close_actor(lead.actor_id)
-        if self._cancel.is_set() or lead_status == "cancelled":
-            return NativeSingleFlowResult("cancelled", lead_status)
-        if lead_status != "completed":
-            return NativeSingleFlowResult("failed", lead_status)
+        # Candidate submissions are journal-acknowledged before the actor's
+        # terminal status. Preserve them as pending even if a later tool or
+        # model failure prevents an independent validation turn.
         projected = self.manager.project_candidate_findings(lead.actor_id)
+        if self._cancel.is_set() or lead_status == "cancelled":
+            return NativeSingleFlowResult("cancelled", lead_status, projected.records)
+        if lead_status != "completed":
+            return NativeSingleFlowResult("failed", lead_status, projected.records)
         if not projected.records:
             return NativeSingleFlowResult("no_findings", lead_status)
         attempts: list[NativeValidationAttempt] = []

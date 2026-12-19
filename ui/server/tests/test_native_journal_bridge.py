@@ -42,10 +42,12 @@ def host(run_id, event_id, kind, origin, *, session_id=NATIVE_SID, actor_id=ACTO
     )
 
 
-def bridge(journal, store, sid, run_id, *, native_sid=NATIVE_SID, actor_id=ACTOR):
+def bridge(journal, store, sid, run_id, *, native_sid=NATIVE_SID, actor_id=ACTOR,
+           lifecycle_owner=False):
     return NativeJournalStudioBridge(
         journal=journal, store=store, studio_session_id=sid,
         native_session_id=native_sid, run_id=run_id, actor_id=actor_id,
+        lifecycle_owner=lifecycle_owner,
     )
 
 
@@ -78,7 +80,7 @@ def test_committed_native_rows_reach_studio_with_actor_and_review_authority(tmp_
         }))
         journal.append_host(host(run_id, "close", "session_closed", "supervisor"))
 
-        emitted = bridge(journal, store, sid, run_id).poll()
+        emitted = bridge(journal, store, sid, run_id, lifecycle_owner=True).poll()
         assert store.events(sid) == emitted
         assert [event["kind"] for event in emitted] == [
             "runtime_state", "activity_line", "activity_line", "agent_text_delta",
@@ -242,12 +244,32 @@ def test_source_positions_are_independent_for_interleaved_native_sessions(tmp_pa
         assert first.poll() == second.poll() == []
 
 
+def test_actor_close_does_not_end_shared_studio_run(tmp_path):
+    store, sid, run_id = studio(tmp_path)
+    with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
+        first = bridge(journal, store, sid, run_id)
+        second = bridge(journal, store, sid, run_id, native_sid="native-session-2",
+                        actor_id="pentester-2")
+        journal.append_host(host(run_id, "start", "session_started", "supervisor"))
+        journal.append_host(host(run_id, "close", "session_closed", "supervisor"))
+        assert [event["kind"] for event in first.poll()] == ["activity_line", "session_end"]
+        assert store.session(sid)["snapshot"]["lifecycle"] != "closed"
+
+        journal.append_runtime(runtime(run_id, 1, "agent_text_delta",
+                                       session_id="native-session-2", actor_id="pentester-2",
+                                       payload={"text": "later actor"}))
+        assert [event["kind"] for event in second.poll()] == ["agent_text_delta"]
+        assert store.session(sid)["snapshot"]["messages"][0]["text"] == "later actor"
+
+
 async def test_stream_drains_closed_session_and_stops(tmp_path):
     store, sid, run_id = studio(tmp_path)
     with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
         journal.append_host(host(run_id, "start", "session_started", "supervisor"))
         journal.append_host(host(run_id, "close", "session_closed", "supervisor"))
-        emitted = [event async for event in bridge(journal, store, sid, run_id).stream(
+        emitted = [event async for event in bridge(
+            journal, store, sid, run_id, lifecycle_owner=True,
+        ).stream(
             asyncio.Event(), interval=0.001,
         )]
         assert [event["kind"] for event in emitted] == [

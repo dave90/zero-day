@@ -82,7 +82,8 @@ class RuntimeJournal:
         self._db.commit()
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            self._db.close()
 
     def __enter__(self) -> RuntimeJournal:
         return self
@@ -91,20 +92,22 @@ class RuntimeJournal:
         self.close()
 
     def runtime_ack(self, session_id: str) -> int:
-        row = self._db.execute(
-            "SELECT COALESCE(MAX(runtime_sequence),0) AS ack FROM events WHERE session_id=?",
-            (session_id,),
-        ).fetchone()
-        return int(row["ack"])
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COALESCE(MAX(runtime_sequence),0) AS ack FROM events WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            return int(row["ack"])
 
     def events_after(self, session_id: str, position: int = 0) -> list[dict[str, Any]]:
         """Read committed events in host journal order for an audit/UI projector."""
-        rows = self._db.execute(
-            "SELECT position, origin, body FROM events WHERE session_id=? AND position>? "
-            "ORDER BY position", (session_id, position),
-        )
-        return [{"position": row["position"], "origin": row["origin"],
-                 "event": json.loads(row["body"])} for row in rows]
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT position, origin, body FROM events WHERE session_id=? AND position>? "
+                "ORDER BY position", (session_id, position),
+            )
+            return [{"position": row["position"], "origin": row["origin"],
+                     "event": json.loads(row["body"])} for row in rows]
 
     def append_runtime(self, event: RuntimeEvent) -> int:
         """Commit an observation and return the highest contiguous runtime sequence.
@@ -244,11 +247,12 @@ class RuntimeJournal:
             return True
 
     def pending_commands(self, session_id: str) -> list[HostCommand]:
-        rows = self._db.execute(
-            "SELECT body FROM commands WHERE session_id=? AND acknowledged=0 ORDER BY rowid",
-            (session_id,),
-        )
-        return [HostCommand(**json.loads(row["body"])) for row in rows]
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT body FROM commands WHERE session_id=? AND acknowledged=0 ORDER BY rowid",
+                (session_id,),
+            )
+            return [HostCommand(**json.loads(row["body"])) for row in rows]
 
     def hook_decision(self, *, session_id: str, run_id: str, actor_id: str,
                       turn_id: str, call_id: str, proposal_event_id: str) -> str | None:

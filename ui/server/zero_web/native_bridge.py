@@ -21,13 +21,17 @@ class NativeJournalStudioBridge:
     """Copy one native actor's committed rows into one Studio session."""
 
     def __init__(self, *, journal: RuntimeJournal, store: Store, studio_session_id: str,
-                 native_session_id: str, run_id: str, actor_id: str) -> None:
+                 native_session_id: str, run_id: str, actor_id: str,
+                 lifecycle_owner: bool = False) -> None:
         self.journal = journal
         self.store = store
         self.studio_session_id = studio_session_id
         self.native_session_id = native_session_id
         self.run_id = run_id
         self.actor_id = actor_id
+        # A native actor's session can end while other actors keep the Studio
+        # run alive. Only a caller that owns the whole run may close its lifecycle.
+        self.lifecycle_owner = lifecycle_owner
         if store.session(studio_session_id)["run_id"] != run_id:
             raise ValueError("native run does not match the Studio session")
         binding = store.native_binding(studio_session_id, native_session_id)
@@ -98,13 +102,15 @@ class NativeJournalStudioBridge:
                 projected = projector.project([row])
                 entries = self._text_entries(projected, position, active_messages)
                 event = row["event"]
-                if row["origin"] == "supervisor" and event["kind"] == "session_started":
+                if (self.lifecycle_owner and row["origin"] == "supervisor"
+                        and event["kind"] == "session_started"):
                     entries.insert(0, ({
                         "kind": "runtime_state", "lifecycle": "active", "activity": "idle",
                         "backend": "codex", "execution_location": "container",
                         "actor_id": self.actor_id,
                     }, ""))
-                elif row["origin"] == "supervisor" and event["kind"] == "session_closed":
+                elif (self.lifecycle_owner and row["origin"] == "supervisor"
+                      and event["kind"] == "session_closed"):
                     entries.append(({
                         "kind": "runtime_state", "lifecycle": "closed", "activity": "idle",
                         "backend": "codex", "execution_location": "container",

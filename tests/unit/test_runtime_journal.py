@@ -1,5 +1,7 @@
 """The host/container protocol must stay safe across retries and transport loss."""
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -45,6 +47,44 @@ def allow(journal: RuntimeJournal) -> None:
                              decision="allow"))
     journal.append_host(host("review_decision", origin="command_validator", event_id="review-1",
                              decision="approve"))
+
+
+def test_projection_read_waits_for_commit_and_never_sees_rolled_back_event(
+    tmp_path: Path, monkeypatch,
+):
+    with RuntimeJournal(tmp_path / "events.sqlite3") as journal:
+        inserted = Event()
+        release = Event()
+        reading = Event()
+        original_insert = journal._insert_event
+
+        def pause_then_rollback(*args):
+            original_insert(*args)
+            inserted.set()
+            assert release.wait(2)
+            raise RuntimeError("simulate failed transaction")
+
+        monkeypatch.setattr(journal, "_insert_event", pause_then_rollback)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writer = pool.submit(journal.append_runtime,
+                                 runtime(1, "actor_started", turn=None, call=None))
+            assert inserted.wait(2)
+
+            def read_for_studio():
+                reading.set()
+                return journal.events_after("session-1")
+
+            reader = pool.submit(read_for_studio)
+            try:
+                assert reading.wait(2)
+                with pytest.raises(FutureTimeout):
+                    reader.result(timeout=0.1)
+            finally:
+                release.set()
+            with pytest.raises(RuntimeError, match="failed transaction"):
+                writer.result(timeout=2)
+            assert reader.result(timeout=2) == []
+        assert journal.runtime_ack("session-1") == 0
 
 
 def test_replay_ack_survives_restart_and_rejects_changed_or_out_of_order_event(tmp_path: Path):
