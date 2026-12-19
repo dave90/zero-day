@@ -11,6 +11,8 @@ from zero.ui.events import (
     AskUser,
     Finding,
     GoalBanner,
+    NativeProviderToolObservation,
+    NativeReviewEvent,
     RalphIteration,
     ReasoningSummary,
     RuntimeFailure,
@@ -71,6 +73,20 @@ def render_event(ev: UIEvent) -> Iterable[str]:
     elif isinstance(ev, ToolProposal):
         pretty = summarize_tool_call(ev.tool, ev.args)
         yield f"  → {ev.tool}  [{ev.risk_level}]  {pretty}"
+    elif isinstance(ev, NativeReviewEvent):
+        if ev.stage == "proposal":
+            pretty = summarize_tool_call(ev.tool, ev.arguments)
+            yield f"  → {ev.tool} [hook proposal observed · call {ev.call_id}] {pretty}"
+        else:
+            outcome = "DENIED" if ev.decision in {"exclude", "reject"} else (
+                "APPROVED" if ev.final and ev.decision == "approve" else ev.decision
+            )
+            yield (f"  ↳ {ev.stage} {outcome} [call {ev.call_id}]"
+                   f" — {ev.reason}")
+    elif isinstance(ev, NativeProviderToolObservation):
+        item = f" · {ev.item_type}" if ev.item_type else ""
+        yield (f"  ◌ provider observed {ev.event}{item}"
+               f" [item {ev.item_id or '?'}; untrusted telemetry]")
     elif isinstance(ev, ToolObservation):
         status = "ok" if ev.ok else "FAIL"
         # Tight: show at most ~6 lines / 400 chars in the scrollback.

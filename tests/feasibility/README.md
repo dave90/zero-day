@@ -160,3 +160,15 @@ but its curl could not connect to the local proxy. The passing run used Codex
 This is a candidate configuration result, not a production supervisor proof.
 The reviewer model is scripted and the review JSONL is not the authoritative
 `RuntimeJournal` event stream.
+
+## Native journal UI projection, 2026-12-19
+
+`NativeUIProjector` maps ordered `RuntimeJournal.events_after` rows for one
+actor to Zero `UIEvent` values. It retains actor, turn, and hook call IDs and
+deduplicates overlapping journal pages. Hook proposals are labelled untrusted
+observations; scope, reviewer, and operator decisions are separate host
+decisions. Provider tool metadata has no proven hook call ID and appears only
+as untrusted telemetry. The inline UI renderer displays denials and telemetry
+without opening an approval prompt. CLI and Studio workers do not feed this
+projector yet, and Studio's TypeScript frontend does not render the new native
+review and provider telemetry event kinds yet.
