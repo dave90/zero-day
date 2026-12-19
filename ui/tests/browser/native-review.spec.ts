@@ -62,6 +62,7 @@ test("Studio displays native review provenance without approval controls", async
   ];
   const session = {
     id: "native-review-session",
+    runtime: "native_codex",
     engagement_id: attack.id,
     config: attack.config,
     created_at: 1,
@@ -127,6 +128,11 @@ test("Studio displays native review provenance without approval controls", async
   await expect(page.getByRole("region", { name: "Tool approval" })).toHaveCount(
     0,
   );
+  await expect(
+    page.getByText(
+      "Frozen scope and network routing apply to native actions. Review the recorded decisions and evidence.",
+    ),
+  ).toBeVisible();
   await activity.scrollIntoViewIfNeeded();
   await page.screenshot({ path: "test-results/studio-native-review.png" });
 });
