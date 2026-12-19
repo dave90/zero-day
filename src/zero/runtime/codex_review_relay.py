@@ -33,6 +33,19 @@ def run(path: Path) -> None:
     busy = threading.Lock()
     stopped = threading.Event()
 
+    def host_exchange(request: bytes) -> bytes | None:
+        try:
+            sys.stdout.buffer.write(request)
+            sys.stdout.buffer.flush()
+            answer = sys.stdin.buffer.readline(MAX_MESSAGE_BYTES + 1)
+        except (OSError, ValueError):
+            stopped.set()
+            return None
+        if not answer or len(answer) > MAX_MESSAGE_BYTES or not answer.endswith(b"\n"):
+            stopped.set()
+            return None
+        return answer
+
     def forward(conn: socket.socket) -> None:
         try:
             with conn:
@@ -41,16 +54,13 @@ def run(path: Path) -> None:
                 if not request or len(request) > MAX_MESSAGE_BYTES or not request.endswith(b"\n"):
                     conn.sendall(b'{"decision":"reject","reason":"invalid proposal"}\n')
                     return
-                sys.stdout.buffer.write(request)
-                sys.stdout.buffer.flush()
-                answer = sys.stdin.buffer.readline(MAX_MESSAGE_BYTES + 1)
-                if not answer or len(answer) > MAX_MESSAGE_BYTES or not answer.endswith(b"\n"):
+                answer = host_exchange(request)
+                if answer is None:
                     conn.sendall(b'{"decision":"reject","reason":"host review unavailable"}\n')
-                    stopped.set()
                     return
                 conn.sendall(answer)
         except (OSError, ValueError):
-            stopped.set()
+            pass  # A cancelled hook may reset its socket; later reviews still run.
         finally:
             busy.release()
 

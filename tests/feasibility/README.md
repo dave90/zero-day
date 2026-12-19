@@ -45,9 +45,8 @@ network gate must still block out-of-scope requests from approved commands and
 browser actions. No native production action path is enabled by these probes.
 
 The local MCP probe checks the generic Codex MCP hook path. It does not establish
-Playwright MCP coverage, browser request enforcement, credential isolation, audit
-integrity, or any Kali image behavior. The same-UID Codex credential trust model
-is a user-accepted design decision; the probes do not demonstrate isolation.
+Playwright MCP coverage, browser request enforcement, audit integrity, or any
+Kali image behavior. The user accepted the same-UID Codex credential trust model.
 
 Codex's [hook documentation](https://learn.chatgpt.com/docs/hooks) describes hook
 trust and warns that some tool paths can skip hooks. The
@@ -80,7 +79,7 @@ does not demonstrate an independent action boundary for Codex on this host.
 No guard from these probes was added to the runtime or Kali image. CLI and
 Studio do not launch native actions yet. The accepted Codex hook crash/timeout
 risk will apply when the native action path is wired. These OS probes do not
-establish fail-closed review, credential isolation, or network scope enforcement.
+establish fail-closed review or network scope enforcement.
 
 ## Normal-path command review, 2026-12-19
 
@@ -102,11 +101,12 @@ review service. This path works with `--network none`; a mounted host Unix socke
 failed on Docker Desktop (`ENOTSUP`). The no-model Docker test uses a synthetic
 reviewer and confirms allow, excluded-target deny, and service-outage deny in
 the rebuilt `zero-hook-review:candidate` Kali image
-(`sha256:ecdd3de67a927db7c984f1c2224d91560d6e32edb6593e1c6350456f220643cc`).
+(`sha256:a69e81ac18bb8f75ba4f61ca7d1dd1d8e0a5185e408a26069fec1a9f6e0f8aad`).
 While one review occupies the stdio channel, the relay denies
 another proposal promptly instead of queuing it toward the provider hook
-timeout. This concurrent-denial case also passed the no-model Docker test;
-throughput beyond one pending review per relay has not been exercised.
+timeout. A cancelled client reset also leaves the relay serving later reviews.
+Both cases passed the no-model Docker test; throughput beyond one pending
+review per relay has not been exercised.
 
 An opt-in host-side Codex 0.173.0 app-server run passed with `--enable hooks`:
 the trusted normal hook sent a `Bash` proposal to a local synthetic reviewer,
@@ -123,5 +123,5 @@ a scripted session. The top-level URL check cannot interpret scripts, encoded
 targets, redirects, browser state, or child processes. The independent egress
 gate covers those requests. An agent shell sharing the hook UID can read hook
 configuration and submit its own review requests, but it cannot author a host
-decision; this is the accepted same-UID trust model, not an isolation proof.
+decision. This is the accepted same-UID trust model.
 Codex hook crashes and provider-level hook timeouts still fail open.

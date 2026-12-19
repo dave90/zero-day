@@ -115,6 +115,39 @@ async def test_networkless_docker_hook_relay_allows_reviews_and_denies_outage(tm
         reviewer.pause.set()
         assert (await pending)["hookSpecificOutput"]["permissionDecision"] == "allow"
         assert reviewer.calls == 2
+
+        # A cancelled hook resets its client socket after the host has received
+        # the proposal. The relay must keep serving later actions.
+        reviewer.entered = asyncio.Event()
+        reviewer.pause = asyncio.Event()
+        cancelled = {"actor_id": "pentester-1", "call_id": uuid.uuid4().hex,
+                     "provider": "codex", "tool": "Bash", "arguments": {"command": "pwd"},
+                     "cwd": "/work", "scope_digest": frozen.digest}
+        reset_client = (
+            "import socket,struct,sys; "
+            "s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); "
+            "s.sendall(sys.argv[2].encode()+b'\\n'); "
+            "sys.stdin.buffer.read(1); "
+            "s.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,struct.pack('ii',1,0)); "
+            "s.close()"
+        )
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "exec", "-i", "--user", "10001:10001", container,
+            "python3", "-c", reset_client, SOCKET, json.dumps(cancelled),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(reviewer.entered.wait(), 10)
+        assert proc.stdin is not None
+        proc.stdin.write(b"x")
+        await proc.stdin.drain()
+        _, reset_error = await asyncio.wait_for(proc.communicate(), 10)
+        assert proc.returncode == 0, reset_error.decode()[:300]
+        reviewer.pause.set()
+        await asyncio.sleep(0.2)
+        later = await _hook(container, frozen.digest, "Bash", {"command": "pwd"})
+        assert later["hookSpecificOutput"]["permissionDecision"] == "allow"
+        assert reviewer.calls == 4
         await bridge.aclose()
         unavailable = await _hook(container, frozen.digest, "apply_patch", {
             "patch": "*** Add File: /work/note.txt\n+harmless",
@@ -122,7 +155,7 @@ async def test_networkless_docker_hook_relay_allows_reviews_and_denies_outage(tm
         assert unavailable["hookSpecificOutput"]["permissionDecision"] == "deny"
         rows = [json.loads(line) for line in (audit_dir / "review.jsonl").read_text().splitlines()]
         assert [row["decision"] for row in rows if row["kind"] == "decision"] == [
-            "approve", "reject", "approve",
+            "approve", "reject", "approve", "approve", "approve",
         ]
     finally:
         await bridge.aclose()
