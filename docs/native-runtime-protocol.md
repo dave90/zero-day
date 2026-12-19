@@ -76,8 +76,10 @@ copy of the host login; the Codex-only normal-denial probes in
 `test_codex_agent_session_kali_live.py` runs the same text-only adapter path in
 the candidate Kali image (`zero-native-browser:candidate`, tested image digest
 `sha256:75f3b9fdd8d46f86b301730c24b046ee3a1d3ae37e49b3cb13ec7a8d9f65970e`).
-It mounts a private temporary copy of the Codex login and removes the copy
-afterward. These smoke tests verify event streaming and actor/turn attribution;
+It bind-mounts this checkout's `src/zero` over the image's older baked package,
+then mounts a private temporary copy of the Codex login and removes the copy
+afterward. The final image must be rebuilt with the adapter after integration.
+These smoke tests verify event streaming and actor/turn attribution;
 they do not execute a native shell, file edit, or browser action through this
 adapter. The adapter currently requests Codex's `read-only` sandbox for new and
 resumed threads.
