@@ -73,6 +73,14 @@ and `turn/interrupt` without running a model. The opt-in
 `test_codex_agent_session_live.py` runs one text-only Codex turn with a private
 copy of the host login; the Codex-only normal-denial probes in
 `test_codex_app_server_live.py` cover shell, edit, and MCP hook calls.
+`test_codex_agent_session_kali_live.py` runs the same text-only adapter path in
+the candidate Kali image (`zero-native-browser:candidate`, tested image digest
+`sha256:75f3b9fdd8d46f86b301730c24b046ee3a1d3ae37e49b3cb13ec7a8d9f65970e`).
+It mounts a private temporary copy of the Codex login and removes the copy
+afterward. These smoke tests verify event streaming and actor/turn attribution;
+they do not execute a native shell, file edit, or browser action through this
+adapter. The adapter currently requests Codex's `read-only` sandbox for new and
+resumed threads.
 
 Real `stream_turn` calls require `experimental_native_turns=True`; the default
 is disabled. The current Codex hook probes show that native shell, edit, and
@@ -81,3 +89,5 @@ conditional app-server approval request into a mandatory review boundary.
 This opt-in is for experimental runs that accept that risk. The existing
 `LLMBackend` remains the production path until a separate, fail-closed
 execution boundary is implemented and tested in the candidate Kali image.
+The test also does not resolve same-UID access to the provider's auth cache
+from an agent-executed command in the container.
