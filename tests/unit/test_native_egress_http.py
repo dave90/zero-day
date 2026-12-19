@@ -135,6 +135,18 @@ def test_authenticated_post_forwards_body_and_end_to_end_headers(proxy):
     assert excluded.visits == []
 
 
+def test_origin_only_route_forwards_canonical_host(proxy):
+    gateway, allowed, excluded = proxy
+    status, _headers, body = _request(
+        gateway, "GET", "http://APP.TEST.:8080/vhost",
+        headers={"Host": "evil.test:9090"},
+    )
+    assert status == 200 and body == b"target ok"
+    forwarded = {name.lower(): value for name, value in allowed.visits[-1][2].items()}
+    assert forwarded["host"] == "app.test:8080"
+    assert excluded.visits == []
+
+
 @pytest.mark.parametrize("method,body", [
     ("HEAD", None), ("PUT", b"put-body"), ("PATCH", b"patch-body"),
     ("DELETE", None), ("OPTIONS", None),

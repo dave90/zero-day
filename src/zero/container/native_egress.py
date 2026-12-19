@@ -144,12 +144,10 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 self.send_error(400, "duplicate forwarded header")
                 return None
             headers[key] = value
-        server: ScopeGateway = self.server
-        # Under a path policy, use the canonical policy authority even when
-        # the actor supplied an equivalent-looking spelling such as a DNS
-        # trailing dot. The pinned route must not reach a different vhost.
-        headers["host"] = (urlsplit(target_origin(self.path).url).netloc
-                           if server.policy.path_allowed else urlsplit(self.path).netloc)
+        # Route authorization canonicalizes the origin, so forward that same
+        # authority. A DNS trailing dot or mixed-case URL may otherwise reach
+        # a different virtual host on the pinned endpoint.
+        headers["host"] = urlsplit(target_origin(self.path).url).netloc
         if self.headers.get_all("Content-Length") or body or self.command in {"POST", "PUT", "PATCH"}:
             headers["content-length"] = str(len(body))
         return headers
