@@ -25,6 +25,7 @@ HOST_KINDS = {
     "command_validator": frozenset({"review_decision"}),
     "operator": frozenset({"operator_decision"}),
     "finding_validator": frozenset({"finding_verdict"}),
+    "hook_observation": frozenset({"action_proposed"}),
 }
 COMMAND_KINDS = frozenset({
     "start_turn", "follow_up_goal", "answer_user", "review_decision",
@@ -114,13 +115,13 @@ class RuntimeEvent:
 
 @dataclass(frozen=True)
 class HostEvent:
-    """A trusted host-side state change; never parsed from the runtime stream."""
+    """A host-committed event; hook proposals remain untrusted observations."""
 
     session_id: str
     run_id: str
     event_id: str
     origin: Literal["supervisor", "scope_guard", "command_validator", "operator",
-                    "finding_validator"]
+                    "finding_validator", "hook_observation"]
     actor_id: str
     kind: str
     payload: dict[str, Any] = field(default_factory=dict)
@@ -144,6 +145,16 @@ class HostEvent:
             _identifier(self.payload.get("proposal_event_id"), "proposal_event_id")
             if not isinstance(self.payload.get("reason"), str):
                 raise ProtocolError(f"{self.kind} requires a reason")
+        if self.kind == "action_proposed":
+            if self.turn_id is None or self.call_id is None:
+                raise ProtocolError("hook action_proposed requires turn_id and call_id")
+            if (set(self.payload) != {"provider", "tool", "arguments", "cwd", "scope_digest"}
+                    or self.payload["provider"] != "codex"
+                    or not isinstance(self.payload["tool"], str) or not self.payload["tool"]
+                    or not isinstance(self.payload["arguments"], dict)
+                    or not isinstance(self.payload["cwd"], str) or not self.payload["cwd"]):
+                raise ProtocolError("hook action_proposed has invalid exact arguments")
+            _identifier(self.payload["scope_digest"], "scope_digest")
         if self.kind == "scope_decision":
             if self.payload.get("decision") not in {"allow", "exclude", "ambiguous"}:
                 raise ProtocolError("scope_decision has an invalid decision")

@@ -114,10 +114,18 @@ received an explicit rejection, and the disposable marker stayed absent. This
 live probe uses a local test socket instead of the Docker relay.
 
 These are component proofs, not native production integration. CLI and Studio
-do not start this review service or hook. The feasibility JSONL is not the
-authoritative `RuntimeJournal` event stream; `action_proposed`, host
-`scope_decision`/`review_decision`, and their `proposal_event_id` still need to
-be wired through the host collector. A real reviewer model session must run in
+do not start this review service or hook. An optional host-only
+`JournalReviewBinding` now records an untrusted hook proposal observation,
+scope decision, reviewer decision, and any operator decision in
+`RuntimeJournal` before the hook reply. It binds session, run, actor, and active
+turn on the host; the socket request cannot choose those identities. Stable
+call IDs link the decisions to the proposal without consuming runtime sequence.
+The private JSONL is a mirror, and a failed journal write denies the hook even
+if the mirror already says approve. Cancellation before a delayed reviewer or
+operator answer blocks that decision. Cancellation after the final journal
+check but before hook delivery remains a transport race. The host collector
+and CLI/Studio supervisor do not yet instantiate this binding. A real reviewer
+model session must run in
 a separate restricted container and no-hook `CODEX_HOME`; the offline tests use
 a scripted session. The top-level URL check cannot interpret scripts, encoded
 targets, redirects, browser state, or child processes. The independent egress

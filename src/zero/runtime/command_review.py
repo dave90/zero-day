@@ -18,6 +18,8 @@ from typing import Any, Awaitable, Callable, Literal
 
 from zero.llm.agent_session import AgentSession
 from zero.orchestrator.frozen_scope import FrozenScope, ScopeError, TargetDecision, parse_scope
+from zero.runtime.journal import RuntimeJournal
+from zero.runtime.protocol import HostEvent
 
 
 MAX_MESSAGE_BYTES = 1024 * 1024
@@ -234,7 +236,7 @@ class CommandValidatorAgent:
 
 
 class ReviewAudit:
-    """Private JSONL; authoritative only when created by the trusted host service."""
+    """Private host JSONL; a mirror when RuntimeJournal is bound."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -267,15 +269,33 @@ class ReviewAudit:
 OperatorReview = Callable[[ActionProposal, ReviewVerdict], Awaitable[bool]]
 
 
+@dataclass(frozen=True, slots=True)
+class JournalReviewBinding:
+    """Trusted host context. The relay proposal cannot choose these identities."""
+
+    journal: RuntimeJournal
+    session_id: str
+    run_id: str
+    actor_id: str
+    active_turn: Callable[[], str | None]
+
+
+def _hook_event_id(kind: str, call_id: str) -> str:
+    # Provider call IDs can be 160 characters; keep journal IDs within that limit.
+    return f"{kind}:{hashlib.sha256(call_id.encode()).hexdigest()}"
+
+
 class CommandReviewService:
     def __init__(self, scope: FrozenScope, reviewer: CommandValidatorAgent,
-                 audit: ReviewAudit, *, operator: OperatorReview | None = None) -> None:
+                 audit: ReviewAudit, *, operator: OperatorReview | None = None,
+                 journal_binding: JournalReviewBinding | None = None) -> None:
         if reviewer.scope.digest != scope.digest:
             raise ReviewError("reviewer and service must use the same frozen scope")
         self.scope = scope
         self.reviewer = reviewer
         self.audit = audit
         self.operator = operator
+        self.journal_binding = journal_binding
         self._seen: set[str] = set()
         self._lock = asyncio.Lock()
 
@@ -285,6 +305,8 @@ class CommandReviewService:
             if proposal.call_id in self._seen:
                 return ReviewVerdict("reject", "duplicate call ID")
             self._seen.add(proposal.call_id)
+        if self.journal_binding is not None:
+            return await self._decide_journal(proposal, self.journal_binding)
         try:
             self.audit.append("proposal", proposal)
             assessment = assess_scope(proposal, self.scope)
@@ -315,6 +337,106 @@ class CommandReviewService:
             return verdict
         except Exception:
             return ReviewVerdict("reject", "review record or service failed")
+
+    async def _decide_journal(self, proposal: ActionProposal,
+                              binding: JournalReviewBinding) -> ReviewVerdict:
+        """Commit a proposal and its decisions on the host before replying.
+
+        Private JSONL is a mirror. An affirmative mirror entry can precede a
+        failed journal write, in which case the hook receives a rejection.
+        """
+        try:
+            turn_id = binding.active_turn()
+            if not isinstance(turn_id, str) or not turn_id or proposal.actor_id != binding.actor_id:
+                raise ReviewError("review proposal has no matching active host actor and turn")
+            proposal_id = _hook_event_id("hook", proposal.call_id)
+
+            def host_event(kind: str, origin: str, decision: str, reason: str) -> HostEvent:
+                payload: dict[str, Any] = {
+                    "proposal_event_id": proposal_id, "decision": decision, "reason": reason,
+                }
+                if kind == "scope_decision":
+                    payload["scope_digest"] = self.scope.digest
+                return HostEvent(
+                    session_id=binding.session_id, run_id=binding.run_id,
+                    event_id=_hook_event_id(origin, proposal.call_id), origin=origin,
+                    actor_id=binding.actor_id, kind=kind, turn_id=turn_id,
+                    call_id=proposal.call_id, payload=payload,
+                )
+
+            binding.journal.append_host(HostEvent(
+                session_id=binding.session_id, run_id=binding.run_id,
+                event_id=proposal_id, origin="hook_observation", actor_id=binding.actor_id,
+                kind="action_proposed", turn_id=turn_id, call_id=proposal.call_id,
+                payload={"provider": proposal.provider, "tool": proposal.tool,
+                         "arguments": proposal.arguments, "cwd": proposal.cwd,
+                         "scope_digest": proposal.scope_digest},
+            ))
+            self.audit.append("proposal", proposal)
+            assessment = assess_scope(proposal, self.scope)
+            self.audit.append("scope_decision", proposal,
+                              decision=assessment.decision, reason=assessment.reason,
+                              targets=assessment.targets)
+            if assessment.decision == "exclude":
+                verdict = ReviewVerdict("reject", assessment.reason)
+                self.audit.append("decision", proposal, scope_decision=assessment.decision,
+                                  decision=verdict.decision, reason=verdict.reason)
+                binding.journal.append_host(host_event(
+                    "scope_decision", "scope_guard", "exclude", assessment.reason,
+                ))
+            else:
+                binding.journal.append_host(host_event(
+                    "scope_decision", "scope_guard", assessment.decision, assessment.reason,
+                ))
+                verdict = await self.reviewer.review(proposal, assessment)
+                self.audit.append("review_decision", proposal,
+                                  decision=verdict.decision, reason=verdict.reason)
+                if verdict.decision == "ask_user":
+                    binding.journal.append_host(host_event(
+                        "review_decision", "command_validator", "ask_user", verdict.reason,
+                    ))
+                    if self.operator is None:
+                        verdict = ReviewVerdict("reject", "operator escalation unavailable")
+                    else:
+                        try:
+                            approved = await asyncio.wait_for(
+                                self.operator(proposal, verdict), 30,
+                            )
+                        except Exception:
+                            approved = False
+                        verdict = ReviewVerdict(
+                            "approve" if approved else "reject", "operator decision",
+                        )
+                    self.audit.append("operator_decision", proposal,
+                                      decision=verdict.decision, reason=verdict.reason)
+                    self.audit.append("decision", proposal, scope_decision=assessment.decision,
+                                      decision=verdict.decision, reason=verdict.reason)
+                    if binding.active_turn() != turn_id:
+                        raise ReviewError("host active turn changed during operator review")
+                    binding.journal.append_host(host_event(
+                        "operator_decision", "operator", verdict.decision, verdict.reason,
+                    ))
+                else:
+                    self.audit.append("decision", proposal, scope_decision=assessment.decision,
+                                      decision=verdict.decision, reason=verdict.reason)
+                    if binding.active_turn() != turn_id:
+                        raise ReviewError("host active turn changed during command review")
+                    binding.journal.append_host(host_event(
+                        "review_decision", "command_validator", verdict.decision,
+                        verdict.reason,
+                    ))
+            if binding.active_turn() != turn_id:
+                raise ReviewError("host active turn changed before hook reply")
+            final = binding.journal.hook_decision(
+                session_id=binding.session_id, run_id=binding.run_id,
+                actor_id=binding.actor_id, turn_id=turn_id, call_id=proposal.call_id,
+                proposal_event_id=proposal_id,
+            )
+            if final != verdict.decision:
+                raise ReviewError("journal has no matching final hook decision")
+            return verdict
+        except Exception:
+            return ReviewVerdict("reject", "review journal or service failed")
 
 
 class DockerExecReviewBridge:

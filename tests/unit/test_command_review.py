@@ -14,6 +14,7 @@ from zero.runtime.command_review import (
     ActionProposal,
     CommandReviewService,
     CommandValidatorAgent,
+    JournalReviewBinding,
     ReviewAudit,
     ReviewError,
     ReviewVerdict,
@@ -21,6 +22,7 @@ from zero.runtime.command_review import (
     frozen_scope_from_snapshot,
 )
 from zero.runtime.codex_review_setup import CodexReviewHookSettings, trust_installed_hook
+from zero.runtime import HostCommand, RuntimeJournal
 
 
 class ScriptedReviewer(AgentSession):
@@ -76,6 +78,20 @@ def service(tmp_path: Path, reviewer: ScriptedReviewer, *, operator=None, timeou
     audit = ReviewAudit(audit_dir / "review.jsonl")
     agent = CommandValidatorAgent(reviewer, frozen, timeout=timeout)
     return CommandReviewService(frozen, agent, audit, operator=operator), audit.path
+
+
+def journal_service(tmp_path: Path, reviewer: ScriptedReviewer, *, operator=None,
+                    audit: ReviewAudit | None = None, turn=None):
+    frozen = scope(tmp_path)
+    journal = RuntimeJournal(tmp_path / "host" / "events.sqlite3")
+    audit_dir = tmp_path / "host-review"
+    audit_dir.mkdir(mode=0o700)
+    mirror = audit or ReviewAudit(audit_dir / "review.jsonl")
+    active = turn or (lambda: "turn-1")
+    binding = JournalReviewBinding(journal, "session-1", "run-1", "pentester-1", active)
+    service = CommandReviewService(frozen, CommandValidatorAgent(reviewer, frozen), mirror,
+                                   operator=operator, journal_binding=binding)
+    return service, journal, mirror
 
 
 def test_literal_exclusions_and_unsupported_tools_reject_before_model(tmp_path: Path):
@@ -180,6 +196,189 @@ async def test_duplicate_call_cannot_reuse_previous_approval(tmp_path: Path):
     assert (await review.decide(action)).decision == "approve"
     assert (await review.decide(action)).decision == "reject"
     assert len(reviewer.prompts) == 1
+
+
+async def test_journal_hook_review_orders_observation_and_authoritative_decisions(tmp_path: Path):
+    reviewer = ScriptedReviewer()
+    review, journal, mirror = journal_service(tmp_path, reviewer)
+    action = proposal(review.scope, "Bash", {"command": "printf harmless"}, "call-1")
+    assert (await review.decide(action)).decision == "approve"
+    events = journal.events_after("session-1")
+    assert [item["event"]["kind"] for item in events] == [
+        "action_proposed", "scope_decision", "review_decision",
+    ]
+    assert [item["origin"] for item in events] == [
+        "hook_observation", "scope_guard", "command_validator",
+    ]
+    first, scope_event, review_event = (item["event"] for item in events)
+    assert first["payload"] == {
+        "provider": "codex", "tool": "Bash", "arguments": {"command": "printf harmless"},
+        "cwd": "/work", "scope_digest": review.scope.digest,
+    }
+    assert {first["actor_id"], scope_event["actor_id"], review_event["actor_id"]} == {
+        "pentester-1",
+    }
+    assert first["turn_id"] == scope_event["turn_id"] == review_event["turn_id"] == "turn-1"
+    assert first["call_id"] == scope_event["call_id"] == review_event["call_id"] == "call-1"
+    assert scope_event["payload"]["proposal_event_id"] == first["event_id"]
+    assert review_event["payload"]["proposal_event_id"] == first["event_id"]
+    assert journal.runtime_ack("session-1") == 0
+    assert journal.hook_decision(session_id="session-1", run_id="run-1",
+                                 actor_id="pentester-1", turn_id="turn-1",
+                                 call_id="call-1", proposal_event_id=first["event_id"]) == "approve"
+    assert [json.loads(line)["kind"] for line in mirror.path.read_text().splitlines()] == [
+        "proposal", "scope_decision", "review_decision", "decision",
+    ]
+    journal.close()
+
+
+async def test_journal_duplicate_call_and_untrusted_actor_cannot_reuse_approval(tmp_path: Path):
+    reviewer = ScriptedReviewer()
+    review, journal, mirror = journal_service(tmp_path, reviewer)
+    action = proposal(review.scope, "Bash", {"command": "true"})
+    assert (await review.decide(action)).decision == "approve"
+    assert (await review.decide(action)).decision == "reject"
+    restarted = CommandReviewService(review.scope, review.reviewer, mirror,
+                                     journal_binding=review.journal_binding)
+    assert (await restarted.decide(action)).decision == "reject"
+    spoofed = ActionProposal("pentester-2", "new-call", "codex", "Bash",
+                             {"command": "true"}, "/work", review.scope.digest)
+    assert (await restarted.decide(spoofed)).decision == "reject"
+    assert len(journal.events_after("session-1")) == 3
+    assert len(reviewer.prompts) == 1
+    journal.close()
+
+
+async def test_journal_excluded_target_rejects_before_reviewer_and_operator(tmp_path: Path):
+    reviewer = ScriptedReviewer()
+    asked = False
+
+    async def operator(*_args):
+        nonlocal asked
+        asked = True
+        return True
+
+    review, journal, _ = journal_service(tmp_path, reviewer, operator=operator)
+    verdict = await review.decide(proposal(review.scope, "Bash", {
+        "command": "curl http://excluded.test:9090/",
+    }))
+    assert verdict.decision == "reject"
+    assert not reviewer.prompts and not asked
+    events = journal.events_after("session-1")
+    assert [item["event"]["kind"] for item in events] == [
+        "action_proposed", "scope_decision",
+    ]
+    assert events[-1]["event"]["payload"]["decision"] == "exclude"
+    journal.close()
+
+
+async def test_journal_cancellation_fences_delayed_reviewer_approval(tmp_path: Path):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class DelayedReviewer(ScriptedReviewer):
+        async def stream_turn(self, prompt: str, *, turn_id: str) -> AsyncIterator[AgentEvent]:
+            entered.set()
+            await release.wait()
+            async for event in super().stream_turn(prompt, turn_id=turn_id):
+                yield event
+
+    reviewer = DelayedReviewer()
+    review, journal, _ = journal_service(tmp_path, reviewer)
+    task = asyncio.create_task(review.decide(proposal(
+        review.scope, "Bash", {"command": "true"},
+    )))
+    await asyncio.wait_for(entered.wait(), 1)
+    journal.submit_command(HostCommand(
+        session_id="session-1", run_id="run-1", command_id="cancel-1",
+        kind="cancel_turn", actor_id="pentester-1", turn_id="turn-1",
+    ))
+    release.set()
+    assert (await task).decision == "reject"
+    assert [item["event"]["kind"] for item in journal.events_after("session-1")] == [
+        "action_proposed", "scope_decision", "turn_cancelled",
+    ]
+    journal.close()
+
+
+async def test_journal_operator_answer_is_bound_and_cancellation_fences_it(tmp_path: Path):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def operator(_action: ActionProposal, _verdict: ReviewVerdict) -> bool:
+        entered.set()
+        await release.wait()
+        return True
+
+    reviewer = ScriptedReviewer('{"decision":"ask_user","reason":"unclear port"}')
+    review, journal, _ = journal_service(tmp_path, reviewer, operator=operator)
+    task = asyncio.create_task(review.decide(proposal(review.scope, "Bash", {
+        "command": "curl http://allowed.test:bad/",
+    })))
+    await asyncio.wait_for(entered.wait(), 1)
+    journal.submit_command(HostCommand(
+        session_id="session-1", run_id="run-1", command_id="cancel-operator",
+        kind="cancel_turn", actor_id="pentester-1", turn_id="turn-1",
+    ))
+    release.set()
+    assert (await task).decision == "reject"
+    assert [item["event"]["kind"] for item in journal.events_after("session-1")] == [
+        "action_proposed", "scope_decision", "review_decision", "turn_cancelled",
+    ]
+    journal.close()
+
+
+async def test_journal_operator_approval_has_matching_final_state(tmp_path: Path):
+    async def operator(_action: ActionProposal, _verdict: ReviewVerdict) -> bool:
+        return True
+
+    reviewer = ScriptedReviewer('{"decision":"ask_user","reason":"unclear port"}')
+    review, journal, _ = journal_service(tmp_path, reviewer, operator=operator)
+    assert (await review.decide(proposal(review.scope, "Bash", {
+        "command": "curl http://allowed.test:bad/",
+    }))).decision == "approve"
+    events = [item["event"] for item in journal.events_after("session-1")]
+    assert [event["kind"] for event in events] == [
+        "action_proposed", "scope_decision", "review_decision", "operator_decision",
+    ]
+    assert events[-1]["payload"]["proposal_event_id"] == events[0]["event_id"]
+    assert events[-1]["payload"]["decision"] == "approve"
+    journal.close()
+
+
+async def test_journal_audit_failure_cannot_return_or_commit_approval(tmp_path: Path):
+    review, journal, mirror = journal_service(tmp_path, ScriptedReviewer())
+    original_append = mirror.append
+
+    def fail_decision(kind: str, action: ActionProposal, **fields):
+        if kind == "decision":
+            raise OSError("synthetic audit disk failure")
+        original_append(kind, action, **fields)
+
+    mirror.append = fail_decision
+    assert (await review.decide(proposal(review.scope, "Bash", {"command": "true"}))).decision \
+        == "reject"
+    assert [item["event"]["kind"] for item in journal.events_after("session-1")] == [
+        "action_proposed", "scope_decision",
+    ]
+    journal.close()
+
+
+async def test_journal_write_failure_denies_even_after_affirmative_mirror(tmp_path: Path):
+    review, journal, mirror = journal_service(tmp_path, ScriptedReviewer())
+    original_append = journal.append_host
+
+    def fail_review(event):
+        if event.kind == "review_decision":
+            raise OSError("synthetic journal disk failure")
+        return original_append(event)
+
+    journal.append_host = fail_review
+    assert (await review.decide(proposal(review.scope, "Bash", {"command": "true"}))).decision \
+        == "reject"
+    assert [item["event"]["kind"] for item in journal.events_after("session-1")] == [
+        "action_proposed", "scope_decision",
+    ]
+    assert json.loads(mirror.path.read_text().splitlines()[-1])["decision"] == "approve"
+    journal.close()
 
 
 def test_snapshot_digest_and_hook_arguments_are_strict(tmp_path: Path):

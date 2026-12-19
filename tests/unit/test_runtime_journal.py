@@ -223,3 +223,49 @@ def test_cancel_and_closed_session_survive_reopen(tmp_path: Path):
         with pytest.raises(ProtocolError, match="session is closed"):
             journal.submit_command(HostCommand(session_id="session-1", run_id="goal-1",
                                                command_id="followup", kind="follow_up_goal"))
+
+
+def hook_proposed(call: str = "call-1", *, turn: str = "turn-1",
+                  payload: dict | None = None) -> HostEvent:
+    return HostEvent(
+        session_id="session-1", run_id="goal-1", event_id=f"hook:{call}",
+        origin="hook_observation", actor_id="pentester-1", kind="action_proposed",
+        turn_id=turn, call_id=call, payload=payload or {
+            "provider": "codex", "tool": "Bash", "arguments": {"command": "true"},
+            "cwd": "/work", "scope_digest": "abc",
+        },
+    )
+
+
+def test_hook_proposal_requires_exact_fields_and_does_not_consume_runtime_sequence(
+    tmp_path: Path,
+):
+    with pytest.raises(ProtocolError, match="turn_id and call_id"):
+        HostEvent(session_id="session-1", run_id="goal-1", event_id="bad",
+                  origin="hook_observation", actor_id="pentester-1",
+                  kind="action_proposed", payload=hook_proposed().payload)
+    with pytest.raises(ProtocolError, match="invalid exact arguments"):
+        hook_proposed(payload={**hook_proposed().payload, "unknown": "field"})
+    with RuntimeJournal(tmp_path / "events.sqlite3") as journal:
+        event = hook_proposed()
+        journal.append_host(event)
+        assert journal.runtime_ack("session-1") == 0
+        with pytest.raises(ProtocolError, match="already belongs"):
+            journal.append_host(event)
+        with pytest.raises(ProtocolError, match="replay differs"):
+            journal.append_host(hook_proposed(call="call-1", turn="turn-2"))
+        assert journal.append_runtime(runtime(1, "actor_started", turn=None, call=None)) == 1
+
+
+def test_cancelled_or_closed_turn_cannot_add_hook_proposal(tmp_path: Path):
+    with RuntimeJournal(tmp_path / "events.sqlite3") as journal:
+        journal.submit_command(HostCommand(
+            session_id="session-1", run_id="goal-1", command_id="cancel-1",
+            kind="cancel_turn", actor_id="pentester-1", turn_id="turn-1",
+        ))
+        with pytest.raises(ProtocolError, match="cancelled turn"):
+            journal.append_host(hook_proposed())
+        journal.append_host(host("session_closed", origin="supervisor", event_id="closed",
+                                 turn=None, call=None))
+        with pytest.raises(ProtocolError, match="session is closed"):
+            journal.append_host(hook_proposed(call="call-2", turn="turn-2"))

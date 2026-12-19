@@ -145,7 +145,7 @@ class RuntimeJournal:
             return event.sequence
 
     def append_host(self, event: HostEvent) -> int:
-        """Commit a trusted event from an in-process host subsystem.
+        """Commit a host-side event, including untrusted hook observations.
 
         This method must not be exposed through the container-facing endpoint.
         The endpoint may call append_runtime only, after transport authentication.
@@ -162,8 +162,18 @@ class RuntimeJournal:
             if old is not None:
                 if old["origin"] != event.origin or old["body"] != body:
                     raise ProtocolError("event_id replay differs from committed event")
+                if event.kind == "action_proposed" and event.origin == "hook_observation":
+                    raise ProtocolError("hook call_id already belongs to a proposal")
                 return int(old["position"])
-            if event.kind in {"scope_decision", "review_decision", "operator_decision"}:
+            if event.kind == "action_proposed":
+                if self._is_closed(event.session_id):
+                    raise ProtocolError("session is closed")
+                if self._is_cancelled(event.session_id, event.turn_id):
+                    raise ProtocolError("cancelled turn cannot propose another action")
+                self._propose(event)
+            elif event.kind in {"scope_decision", "review_decision", "operator_decision"}:
+                if self._is_closed(event.session_id):
+                    raise ProtocolError("session is closed")
                 self._record_call_decision(event)
             elif event.kind == "turn_cancelled":
                 if self._is_cancelled(event.session_id, event.turn_id):
@@ -240,6 +250,24 @@ class RuntimeJournal:
         )
         return [HostCommand(**json.loads(row["body"])) for row in rows]
 
+    def hook_decision(self, *, session_id: str, run_id: str, actor_id: str,
+                      turn_id: str, call_id: str, proposal_event_id: str) -> str | None:
+        """Read the committed decision and cancellation fence before a hook reply.
+
+        The hook transport is outside this transaction; cancellation after this
+        check but before delivery remains a transport-level race.
+        """
+        with self._lock:
+            if self._is_closed(session_id) or self._is_cancelled(session_id, turn_id):
+                raise ProtocolError("closed session or cancelled turn cannot be approved")
+            row = self._call(session_id, call_id)
+            if (row["run_id"], row["actor_id"], row["turn_id"],
+                    row["proposal_event_id"]) != (
+                run_id, actor_id, turn_id, proposal_event_id,
+            ):
+                raise ProtocolError("hook decision belongs to a different proposal")
+            return self._final_decision(row)
+
     def acknowledge_command(self, session_id: str, command_id: str) -> None:
         """Record transport receipt; runtime execution still needs its own event."""
         with self._lock, self._db:
@@ -274,7 +302,7 @@ class RuntimeJournal:
             (session_id, turn_id),
         ).fetchone() is not None
 
-    def _propose(self, event: RuntimeEvent) -> None:
+    def _propose(self, event: RuntimeEvent | HostEvent) -> None:
         payload = event.payload
         if payload.get("provider") not in {"codex", "claude"}:
             raise ProtocolError("action_proposed requires a supported provider")
