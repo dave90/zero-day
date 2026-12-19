@@ -79,6 +79,7 @@ the gateway inspected the target TLS request, and a separate scripted Command
 Validator approved the exact Bash proposal after the scope check. The opt-in
 test passed in 15.04 seconds: the gateway observed the allowed GET, the host
 journal recorded the proposal and decision, and Codex reported `200 OK` with
-the title `Gruyere: Home`. No candidate finding was submitted. This validates
-the Codex-to-Kali-to-HTTPS-target path; it does not establish that a real Codex
+the title `Gruyere: Home`. The same check passed on the rebuilt standard Kali
+image in 21.82 seconds. No candidate finding was submitted. This validates the
+Codex-to-Kali-to-HTTPS-target path; it does not establish that a real Codex
 reviewer will approve target actions or that the actor can find a vulnerability.
