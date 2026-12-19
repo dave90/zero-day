@@ -1,4 +1,4 @@
-import type { Event, SessionState } from "./types";
+import type { Event, NativeActivity, SessionState } from "./types";
 export const emptyState = (): SessionState => ({
   seq: 0,
   lifecycle: "starting",
@@ -6,6 +6,7 @@ export const emptyState = (): SessionState => ({
   messages: [],
   actors: {},
   tools: {},
+  native_activity: [],
   interactions: {},
   effective: {},
   phase: "",
@@ -67,6 +68,17 @@ export function reduceEvent(
       actor_id: event.actor_id,
       state: k,
     };
+  else if (k === "native_review" || k === "native_provider_tool_observation")
+    s.native_activity = [
+      ...(s.native_activity || []),
+      {
+        ...p,
+        id: event.id,
+        kind: k,
+        actor_id: event.actor_id,
+        timestamp: event.timestamp,
+      } as NativeActivity,
+    ].slice(-200);
   else if (k === "actor_snapshot") {
     for (const actor of p.actors) {
       s.actors[actor.id] = { ...s.actors[actor.id], ...actor };

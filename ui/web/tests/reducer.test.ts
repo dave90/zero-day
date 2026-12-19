@@ -98,3 +98,89 @@ it("preserves the active run when an older validator completes, and expires live
   expect(state.actors.validator.state).toBe("closed");
   expect(state.tools.late.state).toBe("tool_interrupted");
 });
+
+it("keeps native host review and untrusted provider telemetry outside approval controls", () => {
+  let state = emptyState();
+  state = reduceEvent(
+    state,
+    event(
+      1,
+      "native_review",
+      {
+        stage: "proposal",
+        authority: "untrusted_observation",
+        actor_id: "lead",
+        turn_id: "turn-1",
+        call_id: "call-1",
+        proposal_event_id: "hook-1",
+        tool: "Bash",
+        arguments: { command: "printf safe" },
+        final: false,
+      },
+      "",
+      "lead",
+    ),
+  );
+  state = reduceEvent(
+    state,
+    event(
+      2,
+      "native_review",
+      {
+        stage: "scope",
+        authority: "host_decision",
+        actor_id: "lead",
+        turn_id: "turn-1",
+        call_id: "call-1",
+        proposal_event_id: "hook-1",
+        decision: "exclude",
+        reason: "excluded target",
+        final: true,
+      },
+      "",
+      "lead",
+    ),
+  );
+  state = reduceEvent(
+    state,
+    event(
+      3,
+      "native_provider_tool_observation",
+      {
+        actor_id: "lead",
+        turn_id: "turn-1",
+        call_id: null,
+        event: "tool_completed",
+        provider_turn_id: "provider-1",
+        item_id: "item-1",
+        item_type: "commandExecution",
+        status: "completed",
+        exit_code: 0,
+      },
+      "",
+      "lead",
+    ),
+  );
+  expect(state.native_activity.map((item) => item.kind)).toEqual([
+    "native_review",
+    "native_review",
+    "native_provider_tool_observation",
+  ]);
+  expect(state.native_activity[1]).toMatchObject({
+    actor_id: "lead",
+    turn_id: "turn-1",
+    call_id: "call-1",
+    final: true,
+  });
+  expect(state.native_activity[2].call_id).toBeNull();
+  expect(state.interactions).toEqual({});
+  expect(state.tools).toEqual({});
+  expect(reduceEvent(state, event(3, "native_provider_tool_observation"))).toBe(
+    state,
+  );
+  state = reduceEvent(
+    state,
+    event(4, "runtime_state", { lifecycle: "closed" }),
+  );
+  expect(state.native_activity).toHaveLength(3);
+});

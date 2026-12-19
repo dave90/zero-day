@@ -69,6 +69,28 @@ export interface Tool {
   args?: Record<string, unknown>;
   risk_level?: string;
 }
+export interface NativeActivity {
+  id: string;
+  timestamp: number;
+  kind: "native_review" | "native_provider_tool_observation";
+  actor_id: string;
+  turn_id: string;
+  call_id: string | null;
+  stage?: string;
+  authority?: "untrusted_observation" | "host_decision";
+  proposal_event_id?: string;
+  tool?: string;
+  arguments?: Record<string, unknown>;
+  decision?: string;
+  reason?: string;
+  final?: boolean;
+  event?: string;
+  provider_turn_id?: string;
+  item_id?: string;
+  item_type?: string;
+  status?: string;
+  exit_code?: number | null;
+}
 export interface SessionState {
   seq: number;
   lifecycle: string;
@@ -76,6 +98,7 @@ export interface SessionState {
   messages: Message[];
   actors: Record<string, Actor>;
   tools: Record<string, Tool>;
+  native_activity: NativeActivity[];
   interactions: Record<string, Interaction>;
   effective: Record<string, unknown>;
   phase: string;

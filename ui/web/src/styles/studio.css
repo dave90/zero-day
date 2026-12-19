@@ -1068,6 +1068,86 @@ kbd {
   font-size: 10px;
   color: var(--secondary);
 }
+.native-activity {
+  margin: 18px 0 25px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.native-activity-heading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 13px 15px;
+  border-bottom: 1px solid var(--border);
+  color: var(--olive);
+}
+.native-activity-heading > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.native-activity-heading strong {
+  font-size: 12px;
+}
+.native-activity-heading small {
+  color: var(--secondary);
+  font-size: 10px;
+}
+.native-activity-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.native-activity-row {
+  padding: 13px 15px;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid transparent;
+  font-size: 11px;
+}
+.native-activity-row:last-child {
+  border-bottom: 0;
+}
+.native-activity-row.denied {
+  border-left-color: var(--red);
+  background: #fffafa;
+}
+.native-activity-top,
+.native-activity-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 9px;
+}
+.native-activity-top strong {
+  font-size: 11px;
+}
+.native-activity-top .badge {
+  margin-left: auto;
+}
+.native-activity-meta {
+  margin-top: 7px;
+  color: var(--secondary);
+  font-size: 10px;
+}
+.native-activity-detail,
+.native-activity-row p,
+.native-activity-row > small {
+  display: block;
+  margin-top: 7px;
+}
+.native-activity-row details {
+  margin-top: 8px;
+}
+.native-activity-row details summary {
+  cursor: pointer;
+  color: var(--olive);
+}
+.native-activity-row pre {
+  margin-top: 8px;
+  max-height: 240px;
+}
 .tool-group {
   margin: 18px 0 25px;
   border: 1px solid var(--border);

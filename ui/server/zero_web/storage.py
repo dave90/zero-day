@@ -23,6 +23,7 @@ def blank_state() -> dict:
         "messages": [],
         "actors": {},
         "tools": {},
+        "native_activity": [],
         "interactions": {},
         "effective": {},
         "phase": "",
@@ -75,6 +76,12 @@ def project(state: dict, event: dict) -> dict:
             "actor_id": event["actor_id"],
             "state": kind,
         }
+    elif kind in {"native_review", "native_provider_tool_observation"}:
+        state.setdefault("native_activity", []).append({
+            **p, "id": event["id"], "kind": kind,
+            "actor_id": event["actor_id"], "timestamp": event["timestamp"],
+        })
+        state["native_activity"] = state["native_activity"][-200:]
     elif kind == "actor_snapshot":
         for actor in p["actors"]:
             aid = actor["id"]

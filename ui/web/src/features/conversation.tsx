@@ -31,6 +31,7 @@ import type {
 import { saveViewState, questionDrafts } from "../api/view-state";
 import { PlanOutline } from "../components/PlanOutline";
 import { RuntimeProgress } from "../components/RuntimeProgress";
+import { NativeActivityGroup } from "../components/NativeActivity";
 import { runtimeStatus } from "../api/runtime-status";
 import {
   Badge,
@@ -556,6 +557,7 @@ export function Conversation({
               ),
             )
           )}
+          <NativeActivityGroup activity={state?.native_activity || []} />
           <ToolActivityGroup tools={Object.values(state?.tools || {})} />
           <div id="pending-decisions">
             {pending.map((p) => (

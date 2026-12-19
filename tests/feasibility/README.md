@@ -169,6 +169,7 @@ deduplicates overlapping journal pages. Hook proposals are labelled untrusted
 observations; scope, reviewer, and operator decisions are separate host
 decisions. Provider tool metadata has no proven hook call ID and appears only
 as untrusted telemetry. The inline UI renderer displays denials and telemetry
-without opening an approval prompt. CLI and Studio workers do not feed this
-projector yet, and Studio's TypeScript frontend does not render the new native
-review and provider telemetry event kinds yet.
+without opening an approval prompt. Studio now renders those two native event
+kinds as recorded activity, retaining actor, turn, and hook call IDs without
+adding routine approval controls. The scripted browser fixture verifies their
+display. CLI and Studio workers do not feed this projector yet.
