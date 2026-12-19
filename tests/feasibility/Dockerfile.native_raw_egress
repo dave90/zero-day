@@ -1,0 +1,7 @@
+# Disposable firewall sidecar for the raw-socket feasibility probe only.
+# The production native supervisor continues to use --network none.
+FROM zero-sandbox:latest
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends iptables \
+    && rm -rf /var/lib/apt/lists/*
