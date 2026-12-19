@@ -66,7 +66,10 @@ export function DecisionCard({
         kind === "approvals"
           ? { decision: choice }
           : kind === "questions"
-            ? { answer: choice }
+            ? {
+                answer: choice,
+                ...(request.call_id && { call_id: request.call_id }),
+              }
             : {
                 decision: choice,
                 feedback: answer,
@@ -144,7 +147,24 @@ export function DecisionCard({
             <PlanOutline plan={request.plan || {}} />
           </>
         ) : (
-          <p>{request.question}</p>
+          <>
+            <p>{request.question}</p>
+            {request.tool && request.args && (
+              <>
+                <div className="row">
+                  <code className="tool-name">{request.tool}</code>
+                  <Badge>Native action</Badge>
+                  <Badge>{request.execution_location}</Badge>
+                </div>
+                {request.reason && <p>{request.reason}</p>}
+                <small>
+                  Call {request.call_id} · {request.cwd} · Scope{" "}
+                  {request.scope_digest}
+                </small>
+                <pre>{JSON.stringify(request.args, null, 2)}</pre>
+              </>
+            )}
+          </>
         )}
         {!approval && (plan || request.free_form) && (
           <textarea

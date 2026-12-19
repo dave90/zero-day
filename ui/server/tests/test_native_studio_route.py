@@ -162,7 +162,7 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
     monkeypatch.setattr(native_worker, "CommandReader", lambda _fd: Reader())
     monkeypatch.setattr(native_worker.sys, "stdin", type("Input", (), {"fileno": lambda _self: 0})())
 
-    async def run(settings):
+    async def run(settings, *, operator=None):
         home = settings.run_root.parent / f"{settings.run_root.name}-host"
         home.mkdir(mode=0o700)
         path = home / f"{settings.run_id}.sqlite3"
@@ -230,7 +230,7 @@ async def test_native_worker_rejects_startup_without_container_event(tmp_path, m
     monkeypatch.setattr(native_worker, "CommandReader", lambda _fd: Reader())
     monkeypatch.setattr(native_worker.sys, "stdin", type("Input", (), {"fileno": lambda _self: 0})())
 
-    async def run(settings):
+    async def run(settings, *, operator=None):
         home = settings.run_root.parent / f"{settings.run_root.name}-host"
         home.mkdir(mode=0o700)
         path = home / f"{settings.run_id}.sqlite3"
@@ -277,7 +277,7 @@ async def test_native_worker_cancel_command_reaches_runner(tmp_path, monkeypatch
     monkeypatch.setattr(native_worker, "CommandReader", lambda _fd: Reader())
     monkeypatch.setattr(native_worker.sys, "stdin", type("Input", (), {"fileno": lambda _self: 0})())
 
-    async def run(settings):
+    async def run(settings, *, operator=None):
         home = settings.run_root.parent / f"{settings.run_root.name}-host"
         home.mkdir(mode=0o700)
         path = home / f"{settings.run_id}.sqlite3"

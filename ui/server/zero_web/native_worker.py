@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import uuid
 from pathlib import Path
 
+from zero.runtime.command_review import ActionProposal, ReviewVerdict
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_cli import NativeRunSettings, run_native_codex
 from zero_web.stdio import CommandReader
@@ -34,6 +36,7 @@ async def main() -> int:
     journal_path: Path | None = None
     actor_sessions: dict[str, str] = {}
     acknowledged = False
+    operator_questions: dict[str, tuple[str, asyncio.Future[bool]]] = {}
 
     async def on_ready(actual_run_id: str, path: Path, actors: dict[str, str]) -> None:
         nonlocal journal_path, actor_sessions
@@ -44,6 +47,36 @@ async def main() -> int:
         send({"type": "native_binding", "run_id": run_id,
               "journal_path": str(path), "actors": actors})
         bound.set()
+
+    async def ask_operator(proposal: ActionProposal, verdict: ReviewVerdict) -> bool:
+        """Bind one ambiguous reviewed call to one short-lived Studio answer."""
+        if cancel.is_set():
+            return False
+        request_id = uuid.uuid4().hex
+        reply: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        operator_questions[request_id] = (proposal.call_id, reply)
+        send({"type": "event", "run_id": run_id, "payload": {
+            "kind": "ask_user", "ask_id": request_id, "actor_id": proposal.actor_id,
+            "question": "The Command Validator could not classify this native action. "
+                        "Approve only the exact action shown below?",
+            "options": ["Deny action", "Approve this action"], "free_form": False,
+            "blocking": True, "tool": proposal.tool, "args": proposal.arguments,
+            "call_id": proposal.call_id, "cwd": proposal.cwd,
+            "scope_digest": proposal.scope_digest, "reason": verdict.reason,
+            "execution_location": "container",
+        }})
+        try:
+            return await reply
+        finally:
+            operator_questions.pop(request_id, None)
+            send({"type": "event", "run_id": run_id, "payload": {
+                "kind": "interaction_resolved", "request_id": request_id,
+            }})
+
+    def deny_pending_questions() -> None:
+        for _call_id, reply in operator_questions.values():
+            if not reply.done():
+                reply.set_result(False)
 
     async def commands() -> None:
         try:
@@ -56,7 +89,22 @@ async def main() -> int:
                     action = req.get("action")
                     if action in {"cancel", "close"}:
                         cancel.set()
+                        deny_pending_questions()
                         result = {"cancelled": True} if action == "cancel" else {}
+                    elif action == "answer":
+                        body = req.get("body")
+                        if not isinstance(body, dict):
+                            raise ValueError("Native operator answer is malformed")
+                        request_id = body.get("request_id")
+                        pending = operator_questions.get(request_id)
+                        if (pending is None or pending[1].done()
+                                or body.get("call_id") != pending[0]
+                                or body.get("answer") not in {
+                                    "Deny action", "Approve this action",
+                                }):
+                            raise ValueError("Native operator question expired or answer is invalid")
+                        pending[1].set_result(body["answer"] == "Approve this action")
+                        result = {"answered": True}
                     elif action == "message":
                         raise ValueError("Native single-agent runs are one-shot; start a new session")
                     else:
@@ -68,6 +116,7 @@ async def main() -> int:
         finally:
             # The service disappeared. Cancel the model and tear down Docker actors.
             cancel.set()
+            deny_pending_questions()
 
     settings = NativeRunSettings(
         engagement_dir=Path.cwd(), run_root=run_root,
@@ -79,7 +128,7 @@ async def main() -> int:
         review_timeout=min(90, cfg["llm_timeout"]),
         run_id=run_id, on_ready=on_ready, cancel_event=cancel,
     )
-    run_task = asyncio.create_task(run_native_codex(settings))
+    run_task = asyncio.create_task(run_native_codex(settings, operator=ask_operator))
     command_task = asyncio.create_task(commands())
     try:
         # A binding only means host setup succeeded. Wait for the lead's
@@ -148,6 +197,7 @@ async def main() -> int:
         return 1
     finally:
         cancel.set()
+        deny_pending_questions()
         command_task.cancel()
         await asyncio.gather(command_task, return_exceptions=True)
         if not run_task.done():

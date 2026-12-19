@@ -1,7 +1,7 @@
 // Scripted Studio display fixture for native review and provider telemetry.
 import { test, expect } from "../../web/test-support";
 
-test("Studio displays native review provenance without approval controls", async ({
+test("Studio displays native review provenance and operator questions", async ({
   page,
 }) => {
   const attack = {
@@ -88,7 +88,24 @@ test("Studio displays native review provenance without approval controls", async
       ],
       actors: {},
       tools: {},
-      interactions: {},
+      interactions: {
+        "operator-1": {
+          id: "operator-1",
+          kind: "ask_user",
+          actor_id: "lead",
+          question: "Approve only the exact action shown below?",
+          options: ["Deny action", "Approve this action"],
+          free_form: false,
+          blocking: true,
+          tool: "Bash",
+          args: { command: "curl https://ambiguous.fixture.example" },
+          call_id: "call-2",
+          cwd: "/work",
+          scope_digest: "a".repeat(64),
+          reason: "Target URL is ambiguous",
+          execution_location: "container",
+        },
+      },
       native_activity: nativeActivity,
       effective: {},
       phase: "",
@@ -96,8 +113,13 @@ test("Studio displays native review provenance without approval controls", async
       findings: {},
     },
   };
+  let answerBody: Record<string, unknown> | undefined;
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === `/api/v1/sessions/${session.id}/questions/operator-1`) {
+      answerBody = route.request().postDataJSON();
+      return route.fulfill({ json: { answered: true } });
+    }
     if (path === "/api/v1/engagements")
       return route.fulfill({ json: [attack] });
     if (path === `/api/v1/engagements/${attack.id}`)
@@ -128,6 +150,26 @@ test("Studio displays native review provenance without approval controls", async
   await expect(page.getByRole("region", { name: "Tool approval" })).toHaveCount(
     0,
   );
+  const question = page.getByRole("region", { name: "Operator question" });
+  await expect(question).toBeVisible();
+  await expect(question).toContainText(
+    "curl https://ambiguous.fixture.example",
+  );
+  await expect(question).toContainText("call-2");
+  await expect(
+    question.getByRole("button", { name: "Approve this action" }),
+  ).toBeVisible();
+  await question.scrollIntoViewIfNeeded();
+  await page.screenshot({
+    path: "test-results/studio-native-operator-question.png",
+  });
+  await question.getByRole("button", { name: "Approve this action" }).click();
+  await expect
+    .poll(() => answerBody)
+    .toMatchObject({
+      answer: "Approve this action",
+      call_id: "call-2",
+    });
   await expect(
     page.getByText(
       "Frozen scope and network routing apply to native actions. Review the recorded decisions and evidence.",

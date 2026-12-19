@@ -36,6 +36,9 @@ export interface Interaction {
   reason?: string;
   session_grant_allowed?: boolean;
   question?: string;
+  call_id?: string;
+  cwd?: string;
+  scope_digest?: string;
   options?: string[];
   free_form?: boolean;
   blocking?: boolean;
