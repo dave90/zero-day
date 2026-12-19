@@ -199,7 +199,7 @@ class Worker:
         for future in self.pending.values():
             if not future.done():
                 future.set_exception(ValueError(f"Worker exited ({code})"))
-        if not self.closing and code:
+        if not self.closing and code and not self.store.session(self.sid)["snapshot"]["error"]:
             self.store.append(
                 self.sid, {"kind": "runtime_error", "error": f"Worker exited unexpectedly ({code})"}
             )

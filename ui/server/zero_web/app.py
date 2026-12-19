@@ -406,9 +406,12 @@ async def begin_session(request, data, *, replay_path=None):
         try:
             await manager.start(session)
         except Exception as exc:
-            store.append(session["id"], {"kind": "runtime_error", "error": str(exc)})
+            prior_error = store.session(session["id"])["snapshot"]["error"]
+            error = prior_error or str(exc)
+            if not prior_error:
+                store.append(session["id"], {"kind": "runtime_error", "error": error})
             store.append(session["id"], {"kind": "runtime_state", "lifecycle": "failed"})
-            raise ValueError(f"Runtime startup failed: {exc}") from None
+            raise ValueError(f"Runtime startup failed: {error}") from None
         result = {"session_id": session["id"], "run_id": session["run_id"]}
         store.remember(key, result)
         return JSONResponse(result, 201)

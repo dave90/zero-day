@@ -1,4 +1,5 @@
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -43,6 +44,30 @@ async def start(client, eid, mode="a", **extra):
     )
     assert r.status_code == 201, r.text
     return r.json()["session_id"]
+
+
+async def test_studio_sandbox_start_failure_stops_before_agent_turn(client, tmp_path, monkeypatch):
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/sh\nexit 17\n")
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+    engagement = await create(client)
+    config = RunConfig().model_dump()
+    config.update(container=True, execution_mode="a", goal="Do not run")
+    response = await client.post(
+        API + f"/engagements/{engagement['id']}/sessions",
+        json={"config": config, "idempotency_key": "failed-sandbox"},
+    )
+    assert response.status_code == 422
+    assert "Runtime startup failed" in response.text
+    store = client._transport.app.state.store
+    sid = store.engagement(engagement["id"])["session_id"]
+    assert sid is not None
+    snapshot = store.session(sid)["snapshot"]
+    assert snapshot["lifecycle"] == "failed"
+    assert "Sandbox startup failed" in snapshot["error"]
+    assert not any(event["kind"] in {"turn_start", "tool_running"}
+                   for event in store.events(sid))
 
 
 async def resolve(client, sid, interaction, decision="yes"):
