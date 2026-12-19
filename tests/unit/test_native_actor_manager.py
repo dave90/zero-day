@@ -8,12 +8,15 @@ from typing import AsyncIterator
 import pytest
 
 from zero.container.native_egress import GatewayEndpoint
+from zero.findings.schema import Finding, Validation
+from zero.findings.store import FindingsStore
 from zero.llm.agent_session import AgentEvent, AgentSession
 from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent
+from zero.runtime.finding_projector import NativeFindingProjector, native_finding_id
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_actor_manager import NativeActorManager, NativeActorManagerError
-from zero.runtime.protocol import HostCommand
+from zero.runtime.protocol import HostCommand, HostEvent, ProtocolError, RuntimeEvent
 
 
 BRIEF = (
@@ -58,7 +61,9 @@ class _FakeSupervisor:
         self.close_calls = 0
         self.fail_closes = 0
         self.active_turn = None
+        self.active_command_id = None
         self.cancelled = False
+        self.next_status = None
         self.wait_gate: asyncio.Event | None = None
         self.wait_entered = asyncio.Event()
         self.instances.append(self)
@@ -68,22 +73,32 @@ class _FakeSupervisor:
 
     async def start_turn(self, prompt, *, turn_id):
         self.active_turn = turn_id
-        return HostCommand(
+        command = HostCommand(
             session_id=self.session_id, run_id=self.run_id,
             command_id=f"start-{self.actor_id}-{turn_id}", kind="start_turn",
             actor_id=self.actor_id, turn_id=turn_id, payload={"prompt": prompt},
         )
+        self.active_command_id = command.command_id
+        return command
 
     async def wait_turn(self, turn_id, *, timeout=30):
         assert self.active_turn == turn_id
         self.wait_entered.set()
         if self.wait_gate is not None:
             await self.wait_gate.wait()
+        status = self.next_status or ("cancelled" if self.cancelled else "completed")
+        terminal = RuntimeEvent(
+            session_id=self.session_id, run_id=self.run_id,
+            event_id=f"finish-{self.actor_id}-{turn_id}",
+            sequence=self.journal.runtime_ack(self.session_id) + 1,
+            actor_id=self.actor_id, turn_id=turn_id, kind="actor_finished",
+            payload={"status": status, "command_id": self.active_command_id},
+        )
+        self.journal.append_runtime(terminal)
         self.active_turn = None
         if self.cancelled:
             await self.close()
-        return {"actor_id": self.actor_id, "turn_id": turn_id,
-                "payload": {"status": "cancelled" if self.cancelled else "completed"}}
+        return terminal.to_dict()
 
     async def cancel_turn(self, turn_id):
         assert self.active_turn == turn_id
@@ -121,6 +136,29 @@ def _manager(tmp_path: Path, *, max_concurrent=3, max_total_actors=0):
         turn_budgets=BUDGETS, supervisor_factory=_FakeSupervisor,
     )
     return manager, journal, engagement
+
+
+def _candidate(journal: RuntimeJournal, manager: NativeActorManager, actor_id: str,
+               turn_id: str, *, event_id: str = "candidate-1") -> RuntimeEvent:
+    handle = manager.actor(actor_id)
+    finding = Finding(
+        title="Cross-account order read", summary="Another account's order was returned",
+        endpoint="/orders/1041", method="GET", cwe="CWE-639",
+        payload_shape="numeric order ID", evidence="Two account responses differ",
+    )
+    event = RuntimeEvent(
+        session_id=handle.session_id, run_id=manager.run_id,
+        event_id=event_id, sequence=journal.runtime_ack(handle.session_id) + 1,
+        actor_id=actor_id, turn_id=turn_id, kind="candidate_finding",
+        payload={"finding": finding.model_dump(mode="json")},
+    )
+    journal.append_runtime(event)
+    return event
+
+
+def _validation(verdict: str = "confirmed") -> Validation:
+    return Validation(verdict=verdict, rationale="Independent account comparison",
+                      reproducer="Repeat with two accounts", cwe="CWE-639")
 
 
 async def test_actors_keep_one_frozen_scope_and_disjoint_identity_roots(tmp_path: Path):
@@ -231,6 +269,175 @@ async def test_only_one_waiter_consumes_an_actor_turn(tmp_path: Path):
         assert (await first)["payload"]["status"] == "completed"
         with pytest.raises(NativeActorManagerError, match="not active"):
             await second
+    finally:
+        await manager.close()
+        journal.close()
+
+
+async def test_host_verdict_requires_completed_manager_validator_and_replays(
+    tmp_path: Path,
+):
+    _FakeSupervisor.instances.clear()
+    manager, journal, engagement = _manager(tmp_path)
+    try:
+        lead = await manager.start_actor("lead", "lead")
+        validator = await manager.start_actor("finding_validator", "validator-1")
+        await manager.start_turn("lead", "Investigate orders", turn_id="lead-1")
+        candidate = _candidate(journal, manager, "lead", "lead-1")
+        await manager.wait_turn("lead", "lead-1")
+        await manager.start_turn("validator-1", "Reproduce the candidate", turn_id="val-1")
+        with pytest.raises(NativeActorManagerError, match="has not completed"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+                validator_actor_id="validator-1", validator_turn_id="val-1",
+                validation=_validation(),
+            )
+        await manager.wait_turn("validator-1", "val-1")
+        event = manager.commit_finding_verdict(
+            candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+            validator_actor_id="validator-1", validator_turn_id="val-1",
+            validation=_validation(),
+        )
+        assert event.origin == "finding_validator" and event.session_id == lead.session_id
+        assert event.payload["validator_session_id"] == validator.session_id
+        assert event.payload["validator_turn_id"] == "val-1"
+        store = FindingsStore(engagement / ".pentest" / "findings")
+        record = store.all_records("confirmed")[0]
+        assert record.source_session_id == lead.session_id
+        assert record.source_event_id == candidate.event_id
+        assert record.source_turn_id == "lead-1"
+        assert record.validated_by == "validator-1"
+        assert record.validator_session_id == validator.session_id
+        assert record.validator_turn_id == "val-1"
+        assert manager.commit_finding_verdict(
+            candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+            validator_actor_id="validator-1", validator_turn_id="val-1",
+            validation=_validation(),
+        ) == event
+        with pytest.raises(ProtocolError, match="replay differs"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+                validator_actor_id="validator-1", validator_turn_id="val-1",
+                validation=_validation("rejected"),
+            )
+        replay = NativeFindingProjector(
+            journal, store, manager._state("lead").supervisor.layout,
+            session_id=lead.session_id, run_id=manager.run_id,
+        ).project()
+        assert len(replay.records) == 1
+        assert len(store.all_records("confirmed")) == 1
+    finally:
+        await manager.close()
+        journal.close()
+
+
+async def test_host_verdict_rejects_unregistered_roles_and_failed_turns(tmp_path: Path):
+    _FakeSupervisor.instances.clear()
+    manager, journal, engagement = _manager(tmp_path)
+    try:
+        await manager.start_actor("lead", "lead")
+        await manager.start_actor("pentester", "pentester-1")
+        await manager.start_actor("finding_validator", "validator-1")
+        await manager.start_turn("lead", "Investigate", turn_id="lead-1")
+        candidate = _candidate(journal, manager, "lead", "lead-1")
+        with pytest.raises(NativeActorManagerError, match="completed manager actor"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+                validator_actor_id="validator-1", validator_turn_id="val-1",
+                validation=_validation(),
+            )
+        await manager.wait_turn("lead", "lead-1")
+        with pytest.raises(NativeActorManagerError, match="unknown native actor"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+                validator_actor_id="invented-validator", validator_turn_id="val-1",
+                validation=_validation(),
+            )
+        with pytest.raises(NativeActorManagerError, match="independent validator"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+                validator_actor_id="pentester-1", validator_turn_id="pentest-1",
+                validation=_validation(),
+            )
+        failed = next(item for item in _FakeSupervisor.instances
+                      if item.actor_id == "validator-1")
+        failed.next_status = "failed"
+        await manager.start_turn("validator-1", "Reproduce", turn_id="val-1")
+        await manager.wait_turn("validator-1", "val-1")
+        with pytest.raises(NativeActorManagerError, match="has not completed"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+                validator_actor_id="validator-1", validator_turn_id="val-1",
+                validation=_validation(),
+            )
+        assert FindingsStore(engagement / ".pentest" / "findings").all_records() == []
+    finally:
+        await manager.close()
+        journal.close()
+
+
+async def test_validator_turn_must_follow_candidate_and_have_journal_proof(tmp_path: Path):
+    _FakeSupervisor.instances.clear()
+    manager, journal, engagement = _manager(tmp_path)
+    try:
+        lead = await manager.start_actor("lead", "lead")
+        validator = await manager.start_actor("finding_validator", "validator-1")
+        await manager.start_turn("validator-1", "Unrelated earlier work", turn_id="val-1")
+        await manager.wait_turn("validator-1", "val-1")
+        await manager.start_turn("lead", "Investigate", turn_id="lead-1")
+        candidate = _candidate(journal, manager, "lead", "lead-1")
+        await manager.wait_turn("lead", "lead-1")
+        with pytest.raises(ValueError, match="completed matching turn"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+                validator_actor_id="validator-1", validator_turn_id="val-1",
+                validation=_validation(),
+            )
+        # A forged host row with provenance that does not follow the candidate
+        # remains inert during replay, even though it names a real actor.
+        journal.append_host(HostEvent(
+            session_id=lead.session_id, run_id=manager.run_id,
+            event_id="forged-early-verdict", origin="finding_validator",
+            actor_id="lead", turn_id="lead-1", kind="finding_verdict",
+            payload={
+                "finding_id": native_finding_id(lead.session_id, candidate.event_id),
+                "candidate_event_id": candidate.event_id,
+                "validator_actor_id": "validator-1",
+                "validator_session_id": validator.session_id,
+                "validator_turn_id": "val-1",
+                "verdict": "confirmed", "validation": _validation().model_dump(mode="json"),
+            },
+        ))
+        store = FindingsStore(engagement / ".pentest" / "findings")
+        NativeFindingProjector(
+            journal, store, manager._state("lead").supervisor.layout,
+            session_id=lead.session_id, run_id=manager.run_id,
+        ).project()
+        assert len(store.all_records("pending")) == 1
+        assert store.all_records("confirmed") == []
+    finally:
+        await manager.close()
+        journal.close()
+
+
+async def test_candidate_emitted_after_its_turn_cannot_receive_verdict(tmp_path: Path):
+    _FakeSupervisor.instances.clear()
+    manager, journal, engagement = _manager(tmp_path)
+    try:
+        await manager.start_actor("lead", "lead")
+        await manager.start_actor("finding_validator", "validator-1")
+        await manager.start_turn("lead", "Investigate", turn_id="lead-1")
+        await manager.wait_turn("lead", "lead-1")
+        candidate = _candidate(journal, manager, "lead", "lead-1")
+        await manager.start_turn("validator-1", "Reproduce", turn_id="val-1")
+        await manager.wait_turn("validator-1", "val-1")
+        with pytest.raises(NativeActorManagerError, match="completed journal turn"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+                validator_actor_id="validator-1", validator_turn_id="val-1",
+                validation=_validation(),
+            )
+        assert FindingsStore(engagement / ".pentest" / "findings").all_records() == []
     finally:
         await manager.close()
         journal.close()

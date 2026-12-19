@@ -60,3 +60,5 @@ class FindingRecord(BaseModel):
     source_event_id: str = ""
     validated_by: str = ""
     validation_event_id: str = ""
+    validator_session_id: str = ""
+    validator_turn_id: str = ""

@@ -41,6 +41,8 @@ class _Candidate:
 class _Verdict:
     event_id: str
     validator_actor_id: str
+    validator_session_id: str
+    validator_turn_id: str
     validation: Validation
 
 
@@ -82,7 +84,9 @@ class NativeFindingProjector:
 
     def commit_validator_verdict(self, candidate_event_id: str,
                                  validator_actor_id: str,
-                                 validation: Validation) -> HostEvent:
+                                 validation: Validation, *,
+                                 validator_session_id: str = "",
+                                 validator_turn_id: str = "") -> HostEvent:
         """Host-only handoff from an independently named Finding Validator.
 
         The caller must run and authenticate that validator session. This
@@ -98,18 +102,29 @@ class NativeFindingProjector:
             raise FindingProjectionError("finding validator needs a distinct actor ID")
         if not isinstance(validation, Validation):
             raise FindingProjectionError("finding validator must return Validation")
+        if bool(validator_session_id) != bool(validator_turn_id):
+            raise FindingProjectionError("validator session and turn must be supplied together")
+        if validator_session_id and not self._completed_validator_turn(
+            validator_session_id, validator_actor_id, validator_turn_id,
+            after=candidate.position,
+        ):
+            raise FindingProjectionError("validator session has no completed matching turn")
+        payload = {
+            "finding_id": candidate.finding_id,
+            "candidate_event_id": candidate.event_id,
+            "validator_actor_id": validator_actor_id,
+            "verdict": validation.verdict,
+            "validation": validation.model_dump(mode="json"),
+        }
+        if validator_session_id:
+            payload["validator_session_id"] = validator_session_id
+            payload["validator_turn_id"] = validator_turn_id
         event = HostEvent(
             session_id=self.session_id, run_id=self.run_id,
             event_id=f"finding-verdict:{candidate.finding_id}",
             origin="finding_validator", actor_id=candidate.actor_id,
             kind="finding_verdict", turn_id=candidate.turn_id,
-            payload={
-                "finding_id": candidate.finding_id,
-                "candidate_event_id": candidate.event_id,
-                "validator_actor_id": validator_actor_id,
-                "verdict": validation.verdict,
-                "validation": validation.model_dump(mode="json"),
-            },
+            payload=payload,
         )
         self.journal.append_host(event)
         return event
@@ -155,6 +170,8 @@ class NativeFindingProjector:
                 source_turn_id=candidate.turn_id, source_event_id=candidate.event_id,
                 validated_by=verdict.validator_actor_id if verdict else "",
                 validation_event_id=verdict.event_id if verdict else "",
+                validator_session_id=verdict.validator_session_id if verdict else "",
+                validator_turn_id=verdict.validator_turn_id if verdict else "",
             )
             bucket: Verdict = verdict.validation.verdict if verdict else "pending"
             desired.append((record, bucket))
@@ -202,10 +219,14 @@ class NativeFindingProjector:
             if row["origin"] != "finding_validator" or event["kind"] != "finding_verdict":
                 continue
             payload = event["payload"]
-            if set(payload) != {
+            base_keys = {
                 "finding_id", "candidate_event_id", "validator_actor_id",
                 "verdict", "validation",
-            }:
+            }
+            has_provenance = set(payload) == (base_keys | {
+                "validator_session_id", "validator_turn_id",
+            })
+            if set(payload) != base_keys and not has_provenance:
                 continue
             candidate_id = payload.get("candidate_event_id")
             if not isinstance(candidate_id, str):
@@ -229,5 +250,31 @@ class NativeFindingProjector:
                 continue
             if validation.verdict != payload.get("verdict"):
                 continue
-            found[candidate_id] = _Verdict(event["event_id"], validator, validation)
+            validator_session = payload.get("validator_session_id", "")
+            validator_turn = payload.get("validator_turn_id", "")
+            if has_provenance and not self._completed_validator_turn(
+                validator_session, validator, validator_turn,
+                after=candidate.position, before=row["position"],
+            ):
+                continue
+            found[candidate_id] = _Verdict(
+                event["event_id"], validator, validator_session, validator_turn, validation,
+            )
         return found
+
+    def _completed_validator_turn(self, session_id: str, actor_id: str,
+                                  turn_id: str, *, after: int | None = None,
+                                  before: int | None = None) -> bool:
+        if not all(_actor_identifier(item) for item in (session_id, actor_id, turn_id)):
+            return False
+        return any(
+            row["origin"] == "runtime"
+            and (after is None or row["position"] > after)
+            and (before is None or row["position"] < before)
+            and row["event"]["kind"] == "actor_finished"
+            and row["event"]["run_id"] == self.run_id
+            and row["event"]["actor_id"] == actor_id
+            and row["event"]["turn_id"] == turn_id
+            and row["event"]["payload"].get("status") == "completed"
+            for row in self.journal.events_after(session_id)
+        )

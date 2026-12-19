@@ -16,12 +16,15 @@ from typing import Callable, Literal, Mapping
 
 from zero.container.native_egress import GatewayEndpoint
 from zero.container.native_layout import NativeLayout, _validate_layout
+from zero.findings.schema import Validation
+from zero.findings.store import FindingsStore
 from zero.orchestrator.frozen_scope import FrozenScope, Origin, ScopeError, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent
+from zero.runtime.finding_projector import NativeFindingProjector
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
 from zero.runtime.native_supervisor import NativeSessionError
-from zero.runtime.protocol import HostCommand, ProtocolError, _identifier
+from zero.runtime.protocol import HostCommand, HostEvent, ProtocolError, _identifier
 
 
 ActorRole = Literal["lead", "pentester", "finding_validator"]
@@ -53,6 +56,8 @@ class _ActorState:
     turns_started: int = 0
     active_turn: str | None = None
     cancelled_turns: set[str] = field(default_factory=set)
+    turn_commands: dict[str, str] = field(default_factory=dict)
+    completed_turns: set[str] = field(default_factory=set)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     wait_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -117,6 +122,7 @@ class NativeActorManager:
         self.turn_budgets = dict(turn_budgets)
         self.supervisor_factory = supervisor_factory
         self.codex_binary = codex_binary
+        self._findings_store: FindingsStore | None = None
         self._actors: dict[str, _ActorState] = {}
         self._total_actors = 0
         self._closing = False
@@ -246,7 +252,14 @@ class NativeActorManager:
                 state.turns_started += 1
                 state.active_turn = turn_id
                 reserved = True
-                return await state.supervisor.start_turn(prompt, turn_id=turn_id)
+                command = await state.supervisor.start_turn(prompt, turn_id=turn_id)
+                if (not isinstance(command, HostCommand) or command.kind != "start_turn"
+                        or command.session_id != state.handle.session_id
+                        or command.run_id != self.run_id
+                        or command.actor_id != actor_id or command.turn_id != turn_id):
+                    raise NativeActorManagerError("native actor returned a mismatched turn")
+                state.turn_commands[turn_id] = command.command_id
+                return command
         except BaseException:
             if reserved:
                 state.active_turn = None
@@ -262,12 +275,94 @@ class NativeActorManager:
                     raise NativeActorManagerError("turn is not active for this actor")
             event = await state.supervisor.wait_turn(turn_id, timeout=timeout)
             async with state.turn_lock:
+                payload = event.get("payload") if isinstance(event, dict) else None
+                if (not isinstance(payload, dict)
+                        or event.get("session_id") != state.handle.session_id
+                        or event.get("run_id") != self.run_id
+                        or event.get("actor_id") != actor_id
+                        or event.get("turn_id") != turn_id
+                        or payload.get("command_id") != state.turn_commands.get(turn_id)
+                        or payload.get("status") not in {"completed", "failed", "cancelled"}):
+                    state.status = "failed"
+                    raise NativeActorManagerError("native actor returned a mismatched terminal")
+                if payload["status"] == "completed":
+                    state.completed_turns.add(turn_id)
                 state.active_turn = None
                 if turn_id in state.cancelled_turns:
                     # NativeCodexSessionSupervisor.wait_turn removes the container
                     # before returning a cancelled terminal event.
                     state.status = "closed"
             return event
+
+    def commit_finding_verdict(self, *, candidate_actor_id: str,
+                               candidate_event_id: str, validator_actor_id: str,
+                               validator_turn_id: str,
+                               validation: Validation) -> HostEvent:
+        """Host-only verdict handoff from a completed, registered validator turn.
+
+        The validation content is supplied by the trusted caller after parsing
+        that actor's output. This method authenticates the actor/turn binding;
+        it does not decide whether the vulnerability was truly reproduced.
+        """
+        try:
+            for name, value in (
+                ("candidate_actor_id", candidate_actor_id),
+                ("candidate_event_id", candidate_event_id),
+                ("validator_actor_id", validator_actor_id),
+                ("validator_turn_id", validator_turn_id),
+            ):
+                _identifier(value, name)
+        except ProtocolError as exc:
+            raise NativeActorManagerError("invalid finding handoff identity") from exc
+        candidate_state = self._state(candidate_actor_id)
+        validator_state = self._state(validator_actor_id)
+        if (candidate_state.handle.role not in {"lead", "pentester"}
+                or validator_state.handle.role != "finding_validator"
+                or candidate_actor_id == validator_actor_id):
+            raise NativeActorManagerError("finding verdict needs an independent validator actor")
+        if not isinstance(validation, Validation):
+            raise NativeActorManagerError("finding validator must return structured Validation")
+        rows = self.journal.events_after(candidate_state.handle.session_id)
+        candidates = [row for row in rows if row["origin"] == "runtime"
+                      and row["event"]["kind"] == "candidate_finding"
+                      and row["event"]["event_id"] == candidate_event_id]
+        if (len(candidates) != 1
+                or candidates[0]["event"]["run_id"] != self.run_id
+                or candidates[0]["event"]["actor_id"] != candidate_actor_id
+                or candidates[0]["event"]["turn_id"] not in candidate_state.completed_turns):
+            raise NativeActorManagerError("candidate is not from a completed manager actor turn")
+        candidate = candidates[0]
+        candidate_turn = candidate["event"]["turn_id"]
+        if not any(
+            row["origin"] == "runtime"
+            and row["position"] > candidate["position"]
+            and row["event"]["kind"] == "actor_finished"
+            and row["event"]["run_id"] == self.run_id
+            and row["event"]["actor_id"] == candidate_actor_id
+            and row["event"]["turn_id"] == candidate_turn
+            and row["event"]["payload"].get("status") == "completed"
+            and row["event"]["payload"].get("command_id")
+                == candidate_state.turn_commands.get(candidate_turn)
+            for row in rows
+        ):
+            raise NativeActorManagerError("candidate has no completed journal turn")
+        if validator_turn_id not in validator_state.completed_turns:
+            raise NativeActorManagerError("finding validator turn has not completed")
+        if self._findings_store is None:
+            self._findings_store = FindingsStore(
+                self.engagement_dir / ".pentest" / "findings",
+            )
+        projector = NativeFindingProjector(
+            self.journal, self._findings_store, candidate_state.supervisor.layout,
+            session_id=candidate_state.handle.session_id, run_id=self.run_id,
+        )
+        event = projector.commit_validator_verdict(
+            candidate_event_id, validator_actor_id, validation,
+            validator_session_id=validator_state.handle.session_id,
+            validator_turn_id=validator_turn_id,
+        )
+        projector.project()
+        return event
 
     async def cancel_turn(self, actor_id: str, turn_id: str) -> HostCommand:
         state = self._state(actor_id)

@@ -20,7 +20,17 @@ The manager allows one active turn per actor. `close_actor()` and `close()`
 wait for Docker teardown; `close()` attempts every actor even if one removal
 fails and can be retried. A cancelled turn is considered closed only after the
 supervisor has removed its container. The returned handle exposes actor and
-session IDs for a future candidate-finding and validator handoff.
+session IDs for a candidate-finding and validator handoff.
+
+`commit_finding_verdict()` is a host-only handoff. It requires the candidate
+event to belong to a completed lead or pentester turn in this manager and the
+validator to be a separately registered `finding_validator` actor with a
+completed turn. The manager derives both session IDs itself; a caller cannot
+name a different session. It writes the host verdict through
+`NativeFindingProjector`, then replays the journal to the host findings store.
+The verdict records the validator actor, session, and turn. Replay checks that
+the validator's completed event followed the candidate and preceded the host
+verdict. Identical retries are idempotent; conflicting retries are rejected.
 
 The no-token Docker test starts lead and pentester concurrently with separate
 fake Codex app-server processes. It checks distinct writable mounts and
@@ -30,8 +40,9 @@ fake provider tests the runtime boundary without claiming model judgment.
 
 This is a pool, not the orchestrated control loop. It does not choose actor
 goals or finding validators, dispatch new actors, resume a run, enforce a
-whole-run time or token budget, commit finding verdicts, or route CLI/Studio
-modes. The finding projector requires a `candidate_finding` runtime event and
-an authenticated, distinct finding-validator turn before a host verdict;
-those steps are not implemented by this manager. Native tool coverage and
-the documented hook and gateway limits still apply to every actor.
+whole-run time or token budget, parse validator model output, or route
+CLI/Studio modes. A trusted host caller must supply a structured `Validation`
+derived from the independently run validator. The candidate-submission path
+must emit `candidate_finding` from the Kali coordinator; it is developed in a
+separate slice. Native tool coverage and the documented hook and gateway
+limits still apply to every actor.
