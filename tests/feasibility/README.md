@@ -57,13 +57,14 @@ trust and warns that some tool paths can skip hooks. The
 how its project-hook bypass flag can be dropped. Both are version-sensitive;
 rerun these probes against the pinned provider version and final container.
 
-## Candidate Kali OS-boundary probe
+## Kali OS-boundary probe
 
-Run `uv run python tests/feasibility/probe_codex_os_boundary.py` with the local
-`zero-native-browser:candidate` image. It makes no model calls and starts each
-Docker probe with `--network none`. On Docker Desktop's LinuxKit 6.12.5 arm64
-kernel, candidate image `sha256:75f3b9fdd8d46f86b301730c24b046ee3a1d3ae37e49b3cb13ec7a8d9f65970e`
-reported:
+Run `uv run python tests/feasibility/probe_codex_os_boundary.py` against the
+standard `zero-sandbox:latest` image. Pass `--image` to inspect another local
+build. It makes no model calls and starts each Docker probe with `--network none`.
+On 2026-12-19, Docker Desktop's LinuxKit 6.12.5 arm64 kernel and candidate
+image `sha256:75f3b9fdd8d46f86b301730c24b046ee3a1d3ae37e49b3cb13ec7a8d9f65970e`
+(`zero-native-browser:candidate`) reported:
 
 | Check | Observed result |
 | --- | --- |
@@ -71,12 +72,16 @@ reported:
 | Start Codex with `LD_PRELOAD` pointing to a missing guard | Exit 0; `codex-cli 0.173.0` still ran |
 | `landlock_create_ruleset(..., LANDLOCK_CREATE_RULESET_VERSION)` | `ENOSYS` (errno 38) |
 
+The rebuilt `zero-sandbox:latest` image produced the same three results on
+2026-12-19. The probe found its pinned Codex binary under
+`/opt/zero-browser/node_modules`.
+
 An `LD_PRELOAD` seccomp constructor blocked synthetic Python shell, file, browser
 launch, and socket probes in a disposable image, but it cannot load into this
 static Codex executable. The Landlock launcher refused to start when the kernel
 returned `ENOSYS`, including with Docker's seccomp filter disabled. Neither is
 an independent action boundary for the candidate Codex runtime on this host.
-No guard from these probes was added to the production runtime or candidate
-image. The experimental native path still relies on the accepted hook behavior;
-these OS probes do not establish fail-closed review, credential isolation, or
-network scope enforcement.
+No guard from these probes was added to the runtime or Kali image. No native
+action path is enabled yet. The accepted Codex hook crash/timeout risk applies
+to a future opt-in native action mode. These OS probes do not establish
+fail-closed review, credential isolation, or network scope enforcement.

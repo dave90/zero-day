@@ -1,4 +1,4 @@
-"""Report whether the candidate Kali image can load a process-local OS guard.
+"""Report whether the Kali image can load a process-local OS guard.
 
 Run with ``uv run python tests/feasibility/probe_codex_os_boundary.py``. This
 uses only local Docker images, no model calls, and no target network.
@@ -19,7 +19,7 @@ def docker(image: str, *command: str, entrypoint: str = "sh") -> subprocess.Comp
 
 
 def probe(image: str) -> dict[str, object]:
-    find = docker(image, "-c", "find /opt/zero-browser/node_modules -type f -path"
+    find = docker(image, "-c", "find /opt -type f -path"
                   " '*/vendor/*/bin/codex' | head -1")
     if find.returncode:
         raise RuntimeError(f"Could not locate Codex in {image}: {find.stderr.strip()}")
@@ -57,6 +57,6 @@ def probe(image: str) -> dict[str, object]:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", default="zero-native-browser:candidate")
+    parser.add_argument("--image", default="zero-sandbox:latest")
     args = parser.parse_args()
     print(json.dumps(probe(args.image), indent=2, sort_keys=True))
