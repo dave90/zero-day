@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from threading import Event
 
 import pytest
 
@@ -150,6 +152,55 @@ def test_native_row_and_cursor_rollback_together_when_projection_write_fails(tmp
     assert store.append_native_row(sid, NATIVE_SID, run_id, ACTOR, 1, [entry]) == []
     assert store.events(sid) == [once]
     assert store.native_binding(sid, NATIVE_SID)["position"] == 1
+
+
+def test_shared_connection_serializes_other_store_reads_and_writes(tmp_path, monkeypatch):
+    store, sid, run_id = studio(tmp_path)
+    engagement_id = store.session(sid)["engagement_id"]
+    native_inserted = Event()
+    release_native = Event()
+    original_append = store._append_native_events
+
+    def pause_after_event_insert(*args, **kwargs):
+        result = original_append(*args, **kwargs)
+        native_inserted.set()
+        assert release_native.wait(2)
+        return result
+
+    monkeypatch.setattr(store, "_append_native_events", pause_after_event_insert)
+    entry = ({"kind": "agent_text_delta", "actor_id": ACTOR, "turn_id": "turn-1",
+              "text": "committed"}, "native-message")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        native = pool.submit(store.append_native_row, sid, NATIVE_SID, run_id, ACTOR, 1, [entry])
+        assert native_inserted.wait(2)
+        reading = Event()
+        writing = Event()
+
+        def read_engagement():
+            reading.set()
+            return store.engagement(engagement_id)
+
+        def remember_command():
+            writing.set()
+            store.remember("concurrent-command", {"ok": True})
+
+        read = pool.submit(read_engagement)
+        write = pool.submit(remember_command)
+        try:
+            assert reading.wait(2) and writing.wait(2)
+            with pytest.raises(FutureTimeout):
+                read.result(timeout=0.1)
+            with pytest.raises(FutureTimeout):
+                write.result(timeout=0.1)
+        finally:
+            release_native.set()
+        assert len(native.result(timeout=2)) == 1
+        assert read.result(timeout=2)["id"] == engagement_id
+        write.result(timeout=2)
+
+    assert store.native_binding(sid, NATIVE_SID)["position"] == 1
+    assert store.command("concurrent-command") == {"ok": True}
+    assert store.session(sid)["snapshot"]["messages"][0]["text"] == "committed"
 
 
 def test_malformed_row_emits_one_failure_and_stops_without_advancing_cursor(tmp_path,

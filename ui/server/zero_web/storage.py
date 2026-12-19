@@ -126,7 +126,10 @@ class Store:
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(self.root / "workspace.sqlite3", check_same_thread=False)
-        self._write_lock = threading.RLock()
+        # One connection serves HTTP handlers and candidate native journal pollers.
+        # Every access must share this lock, including reads, so no thread can
+        # observe another thread's uncommitted transaction on that connection.
+        self._db_lock = threading.RLock()
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
@@ -151,21 +154,27 @@ class Store:
         return self.root / "engagements" / eid / "work"
 
     def engagement(self, eid: str) -> dict:
-        row = self.db.execute("SELECT data FROM engagements WHERE id=?", (eid,)).fetchone()
-        if row is None:
-            raise KeyError("Attack not found")
-        return json.loads(row[0])
+        with self._db_lock:
+            row = self.db.execute("SELECT data FROM engagements WHERE id=?", (eid,)).fetchone()
+            if row is None:
+                raise KeyError("Attack not found")
+            return json.loads(row[0])
 
     def engagements(self) -> list[dict]:
-        return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM engagements")]
+        with self._db_lock:
+            return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM engagements")]
 
     def save_engagement(self, data: dict):
-        with self.db:
+        with self._db_lock, self.db:
             self.db.execute(
                 "INSERT OR REPLACE INTO engagements VALUES (?,?)", (data["id"], json.dumps(data))
             )
 
     def create(self, name: str, target: str, context: str, *, config=None, draft="") -> dict:
+        with self._db_lock:
+            return self._create(name, target, context, config=config, draft=draft)
+
+    def _create(self, name: str, target: str, context: str, *, config, draft: str) -> dict:
         data = {
             "id": identity(),
             "name": name,
@@ -187,8 +196,8 @@ class Store:
 
     def delete_engagement(self, eid: str):
         """Remove the journal and idempotency responses together, after worker teardown."""
-        prefixes = [eid + ":", *(s["id"] + ":" for s in self.sessions(eid))]
-        with self._write_lock, self.db:
+        with self._db_lock, self.db:
+            prefixes = [eid + ":", *(s["id"] + ":" for s in self.sessions(eid))]
             self.db.execute(
                 "DELETE FROM events WHERE session_id IN "
                 "(SELECT id FROM sessions WHERE engagement_id=?)", (eid,)
@@ -203,39 +212,48 @@ class Store:
             self.db.execute("DELETE FROM engagements WHERE id=?", (eid,))
 
     def templates(self) -> list[dict]:
-        return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM templates ORDER BY rowid DESC")]
+        with self._db_lock:
+            return [json.loads(r[0]) for r in self.db.execute(
+                "SELECT data FROM templates ORDER BY rowid DESC"
+            )]
 
     def template(self, tid: str) -> dict:
-        row = self.db.execute("SELECT data FROM templates WHERE id=?", (tid,)).fetchone()
-        if row is None:
-            raise KeyError("Template not found")
-        return json.loads(row[0])
+        with self._db_lock:
+            row = self.db.execute("SELECT data FROM templates WHERE id=?", (tid,)).fetchone()
+            if row is None:
+                raise KeyError("Template not found")
+            return json.loads(row[0])
 
     def save_template(self, data: dict):
-        with self.db:
+        with self._db_lock, self.db:
             self.db.execute("INSERT INTO templates VALUES (?,?)", (data["id"], json.dumps(data)))
 
     def delete_template(self, tid: str):
-        self.template(tid)
-        with self.db:
+        with self._db_lock, self.db:
+            self.template(tid)
             self.db.execute("DELETE FROM templates WHERE id=?", (tid,))
 
     def session(self, sid: str) -> dict:
-        with self._write_lock:
+        with self._db_lock:
             row = self.db.execute("SELECT data,state FROM sessions WHERE id=?", (sid,)).fetchone()
             if row is None:
                 raise KeyError("Session not found")
             return {**json.loads(row[0]), "snapshot": json.loads(row[1])}
 
     def sessions(self, eid: str) -> list[dict]:
-        return [
-            self.session(r[0])
-            for r in self.db.execute(
-                "SELECT id FROM sessions WHERE engagement_id=? ORDER BY rowid DESC", (eid,)
-            )
-        ]
+        with self._db_lock:
+            return [
+                self.session(r[0])
+                for r in self.db.execute(
+                    "SELECT id FROM sessions WHERE engagement_id=? ORDER BY rowid DESC", (eid,)
+                )
+            ]
 
     def create_session(self, eid: str, config: dict) -> dict:
+        with self._db_lock:
+            return self._create_session(eid, config)
+
+    def _create_session(self, eid: str, config: dict) -> dict:
         data = {
             "id": identity(),
             "engagement_id": eid,
@@ -267,7 +285,7 @@ class Store:
         return self.session(data["id"])
 
     def append(self, sid: str, payload: dict, *, message_id: str = "", run_id: str = "") -> dict:
-        with self._write_lock:
+        with self._db_lock:
             return self._append(sid, payload, message_id=message_id, run_id=run_id)
 
     def _append(self, sid: str, payload: dict, *, message_id: str, run_id: str) -> dict:
@@ -311,7 +329,7 @@ class Store:
         return event
 
     def native_binding(self, studio_sid: str, native_sid: str) -> dict | None:
-        with self._write_lock:
+        with self._db_lock:
             row = self.db.execute(
                 "SELECT run_id,actor_id,position,failure FROM native_cursors "
                 "WHERE studio_session_id=? AND native_session_id=?", (studio_sid, native_sid),
@@ -373,7 +391,7 @@ class Store:
         """Commit a journal row's Studio events and cursor in one transaction."""
         if type(position) is not int or position < 1:
             raise ValueError("native journal position must be positive")
-        with self._write_lock, self.db:
+        with self._db_lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             session, state = self._native_session(studio_sid, native_sid, run_id, actor_id)
             binding = self.native_binding(studio_sid, native_sid)
@@ -394,7 +412,7 @@ class Store:
     def fail_native_projection(self, studio_sid: str, native_sid: str, run_id: str,
                                actor_id: str, position: int) -> list[dict]:
         """Surface one terminal failure while retaining the last good source cursor."""
-        with self._write_lock, self.db:
+        with self._db_lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             session, state = self._native_session(studio_sid, native_sid, run_id, actor_id)
             if self.native_binding(studio_sid, native_sid)["failure"]:
@@ -413,7 +431,7 @@ class Store:
             return output
 
     def events(self, sid: str, after: int = 0, limit: int = 500) -> list[dict]:
-        with self._write_lock:
+        with self._db_lock:
             return [
                 json.loads(r[0])
                 for r in self.db.execute(
@@ -423,23 +441,24 @@ class Store:
             ]
 
     def command(self, key: str):
-        row = self.db.execute("SELECT data FROM commands WHERE key=?", (key,)).fetchone()
-        return json.loads(row[0]) if row else None
+        with self._db_lock:
+            row = self.db.execute("SELECT data FROM commands WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def remember(self, key: str, data: dict):
-        with self.db:
+        with self._db_lock, self.db:
             self.db.execute("INSERT INTO commands VALUES (?,?)", (key, json.dumps(data)))
 
     def annotate_session(self, sid: str, metadata: dict):
-        session = self.session(sid)
-        session.pop("snapshot")
-        session.update(metadata)
-        with self.db:
+        with self._db_lock, self.db:
+            session = self.session(sid)
+            session.pop("snapshot")
+            session.update(metadata)
             self.db.execute("UPDATE sessions SET data=? WHERE id=?", (json.dumps(session), sid))
 
     def seal_path(self, sid: str, relative: str):
-        session = self.session(sid)
-        session.pop("snapshot")
-        session["history_path"] = relative
-        with self.db:
+        with self._db_lock, self.db:
+            session = self.session(sid)
+            session.pop("snapshot")
+            session["history_path"] = relative
             self.db.execute("UPDATE sessions SET data=? WHERE id=?", (json.dumps(session), sid))
