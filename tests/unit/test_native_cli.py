@@ -15,6 +15,7 @@ from zero.runtime.native_cli import (
     NativeCLIError, NativeRunReport, NativeRunSettings, parse_target_routes,
     run_native_codex,
 )
+from zero.runtime.native_orchestrated_flow import NativeOrchestratedResult, NativePentesterTurn
 from zero.runtime.native_single_flow import NativeSingleFlowResult
 
 
@@ -169,6 +170,81 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
     assert not captured["review_cwd"].exists()
 
 
+async def test_orchestrated_command_wires_bounded_actors_and_studio_readiness(
+    tmp_path, monkeypatch,
+):
+    captured: dict = {}
+    closed: list[str] = []
+
+    async def on_ready(run_id, journal_path, actor_sessions):
+        assert journal_path.exists()
+        captured["ready"] = (run_id, actor_sessions)
+
+    cancel_event = asyncio.Event()
+    cancel_event.set()
+    settings = replace(
+        _settings(tmp_path), execution_mode="c", max_pentesters=2, max_concurrent=2,
+        max_validations=1, run_id="studio-orchestrated-01", on_ready=on_ready,
+        cancel_event=cancel_event,
+    )
+
+    class Transport:
+        @classmethod
+        async def start(cls, _cwd):
+            return object()
+
+    class Session:
+        def __init__(self, _transport, **kwargs):
+            self.actor_id = kwargs["actor_id"]
+
+        async def aclose(self):
+            closed.append("reviewer")
+
+    class Manager:
+        def __init__(self, _journal, _engagement, _run_root, **kwargs):
+            captured["manager"] = kwargs
+
+        def planned_session_id(self, actor_id):
+            return "native-fixture-" + actor_id
+
+        async def close(self):
+            closed.append("manager")
+
+    class Flow:
+        def __init__(self, _manager, **kwargs):
+            captured["flow"] = kwargs
+
+        def request_cancel(self):
+            captured["cancelled"] = True
+
+        async def run(self, goal):
+            captured["goal"] = goal
+            return NativeOrchestratedResult("no_candidates", "completed")
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport", Transport)
+    monkeypatch.setattr("zero.runtime.native_cli.CodexAppServerSession", Session)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeActorManager", Manager)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeOrchestratedFlow", Flow)
+    monkeypatch.setattr("zero.runtime.native_cli.shutil.which", lambda _name: "/fixture/bin")
+
+    report = await run_native_codex(settings)
+    assert report.result.outcome == "no_candidates"
+    assert captured["manager"]["max_concurrent"] == 2
+    assert captured["manager"]["max_total_actors"] == 4
+    assert captured["flow"]["max_pentesters"] == 2
+    assert captured["flow"]["max_validations"] == 1
+    assert captured["ready"] == (
+        "studio-orchestrated-01",
+        {"lead": "native-fixture-lead",
+         "pentester-1": "native-fixture-pentester-1",
+         "pentester-2": "native-fixture-pentester-2",
+         "finding-validator-1": "native-fixture-finding-validator-1"},
+    )
+    assert captured["goal"] == settings.goal
+    assert captured["cancelled"] is True
+    assert closed == ["manager", "reviewer"]
+
+
 async def test_native_command_closes_manager_and_reviewer_after_flow_error(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     closed: list[str] = []
@@ -230,6 +306,24 @@ async def test_native_preflight_rejects_auth_in_engagement_before_model(tmp_path
         await run_native_codex(settings)
 
 
+async def test_orchestrated_preflight_rejects_invalid_mode_and_limits_before_model(
+    tmp_path, monkeypatch,
+):
+    settings = _settings(tmp_path)
+
+    async def fail_start(_cwd):
+        raise AssertionError("model started before mode preflight")
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport.start", fail_start)
+    for invalid, reason in (
+        (replace(settings, execution_mode="unknown"), "execution mode"),
+        (replace(settings, execution_mode="c", max_pentesters=-1), "counts"),
+        (replace(settings, execution_mode="c", max_concurrent=0), "counts"),
+    ):
+        with pytest.raises(NativeCLIError, match=reason):
+            await run_native_codex(invalid)
+
+
 async def test_native_preflight_rejects_unsafe_run_id_and_journal_symlink(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     monkeypatch.setattr("zero.runtime.native_cli.shutil.which", lambda _name: "/fixture/bin")
@@ -267,3 +361,34 @@ def test_native_cli_reports_a_failed_flow_without_claiming_findings(tmp_path, mo
     assert "Outcome: failed" in result.output
     assert "Docker startup failed" in result.output
     assert "Finding:" not in result.output
+
+
+def test_native_cli_explicit_mode_c_reports_pentester_status(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    captured = {}
+
+    async def fake_run(value, *, operator):
+        captured["settings"] = value
+        assert operator is not None
+        return NativeRunReport(
+            "native-test", tmp_path / "journal.sqlite3", "a" * 64,
+            NativeOrchestratedResult(
+                "no_candidates", "completed",
+                pentesters=(NativePentesterTurn("pentester-1", "completed"),),
+            ),
+        )
+
+    monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
+    result = CliRunner().invoke(main, [
+        "native-run", "--execution-mode", "c", "--max-pentesters", "2",
+        "--max-concurrent", "2", "--goal", settings.goal,
+        "--engagement-dir", str(settings.engagement_dir),
+        "--run-root", str(settings.run_root),
+        "--target-route", settings.target_routes[0],
+    ])
+    assert result.exit_code == 0, result.output
+    assert captured["settings"].execution_mode == "c"
+    assert captured["settings"].max_pentesters == 2
+    assert captured["settings"].max_concurrent == 2
+    assert "Execution mode: c" in result.output
+    assert "Pentester: pentester-1 completed" in result.output

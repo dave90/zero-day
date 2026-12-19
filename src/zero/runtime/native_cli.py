@@ -1,4 +1,4 @@
-"""Host setup for the Codex-only native single-agent CLI path.
+"""Host setup for the Codex-only native CLI control loops.
 
 The command requires explicit pinned target routes. The manager freezes scope,
 starts networkless Kali actors, and owns the finding handoff. This entry point
@@ -15,7 +15,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Literal
 from urllib.parse import urlsplit
 
 from zero.container.native_egress import GatewayEndpoint
@@ -24,6 +24,7 @@ from zero.orchestrator.frozen_scope import FrozenScope, Origin, freeze_pentest_m
 from zero.runtime.command_review import CommandValidatorAgent, OperatorReview
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_actor_manager import NativeActorManager
+from zero.runtime.native_orchestrated_flow import NativeOrchestratedFlow, NativeOrchestratedResult
 from zero.runtime.native_single_flow import NativeSingleAgentFlow, NativeSingleFlowResult
 
 
@@ -38,6 +39,7 @@ class NativeCLIError(ValueError):
 
 
 ReadyCallback = Callable[[str, Path, dict[str, str]], Awaitable[None]]
+NativeExecutionMode = Literal["a", "c"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +50,9 @@ class NativeRunSettings:
     image: str
     goal: str
     target_routes: tuple[str, ...]
+    execution_mode: NativeExecutionMode = "a"
+    max_pentesters: int = 3
+    max_concurrent: int = 3
     max_validations: int = 3
     actor_timeout: float = 60
     turn_timeout: float = 900
@@ -62,7 +67,7 @@ class NativeRunReport:
     run_id: str
     journal_path: Path
     scope_digest: str
-    result: NativeSingleFlowResult
+    result: NativeSingleFlowResult | NativeOrchestratedResult
 
 
 def _route(spec: str) -> tuple[Origin, GatewayEndpoint]:
@@ -113,10 +118,15 @@ def parse_target_routes(scope: FrozenScope, specs: tuple[str, ...]
 
 async def run_native_codex(settings: NativeRunSettings, *,
                            operator: OperatorReview | None = None) -> NativeRunReport:
-    """Run one Codex lead and its independent validators with durable host state."""
+    """Run one Codex lead, optional pentesters, and independent validators."""
     if not settings.goal.strip():
         raise NativeCLIError("native goal must be nonempty")
-    if (settings.max_validations < 1 or settings.actor_timeout <= 0
+    if settings.execution_mode not in {"a", "c"}:
+        raise NativeCLIError("native execution mode must be a or c")
+    if (type(settings.max_pentesters) is not int or settings.max_pentesters < 0
+            or type(settings.max_concurrent) is not int or settings.max_concurrent < 1
+            or type(settings.max_validations) is not int or settings.max_validations < 1
+            or settings.actor_timeout <= 0
             or settings.turn_timeout <= 0 or settings.review_timeout <= 0):
         raise NativeCLIError("native actor counts and timeouts must be positive")
     engagement = settings.engagement_dir.resolve(strict=True)
@@ -160,14 +170,25 @@ async def run_native_codex(settings: NativeRunSettings, *,
                     journal, engagement, run_root, image=settings.image, run_id=run_id,
                     reviewer=reviewer, auth_source=auth,
                     target_routes=routes, provider_routes=_PROVIDER_ROUTES,
-                    max_concurrent=1, max_total_actors=settings.max_validations + 1,
+                    max_concurrent=(1 if settings.execution_mode == "a"
+                                    else settings.max_concurrent),
+                    max_total_actors=(1 + settings.max_validations
+                                      + (settings.max_pentesters
+                                         if settings.execution_mode == "c" else 0)),
                     turn_budgets={"lead": 1, "pentester": 1, "finding_validator": 1},
                     operator=operator,
                 )
-                flow = NativeSingleAgentFlow(
-                    manager, max_validations=settings.max_validations,
-                    actor_timeout=settings.actor_timeout, turn_timeout=settings.turn_timeout,
-                )
+                if settings.execution_mode == "a":
+                    flow = NativeSingleAgentFlow(
+                        manager, max_validations=settings.max_validations,
+                        actor_timeout=settings.actor_timeout, turn_timeout=settings.turn_timeout,
+                    )
+                else:
+                    flow = NativeOrchestratedFlow(
+                        manager, max_pentesters=settings.max_pentesters,
+                        max_validations=settings.max_validations,
+                        actor_timeout=settings.actor_timeout, turn_timeout=settings.turn_timeout,
+                    )
                 cancel_task: asyncio.Task | None = None
                 try:
                     if settings.cancel_event is not None:
@@ -180,6 +201,10 @@ async def run_native_codex(settings: NativeRunSettings, *,
                             flow.request_cancel()
                     if settings.on_ready is not None:
                         actor_sessions = {"lead": manager.planned_session_id("lead")}
+                        if settings.execution_mode == "c":
+                            for index in range(1, settings.max_pentesters + 1):
+                                actor_id = f"pentester-{index}"
+                                actor_sessions[actor_id] = manager.planned_session_id(actor_id)
                         for index in range(1, settings.max_validations + 1):
                             actor_id = f"finding-validator-{index}"
                             actor_sessions[actor_id] = manager.planned_session_id(actor_id)

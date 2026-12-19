@@ -2,7 +2,8 @@
 
 The lead returns a bounded JSON dispatch plan. Findings come only from native
 candidate events, and verdicts come only from distinct completed Finding
-Validator turns. Production CLI and Studio do not select this host API yet.
+Validator turns. The dedicated native CLI selects it with execution mode c;
+the legacy interactive run and Studio do not select it yet.
 """
 from __future__ import annotations
 

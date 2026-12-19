@@ -1,11 +1,13 @@
 # Codex native single-goal command
 
-`zero native-run` connects the candidate native control loop to a user-facing
-command. It starts one Codex lead in Kali, accepts candidate findings through
-the reviewed MCP tool, and starts an independent Finding Validator for each
-candidate up to `--max-validations`. A separate host Codex session acts as the
-Command Validator. The host keeps the journal in a private 0700 directory next
-to the run root (`<run-root>-host/`) and findings in
+`zero native-run` connects the native control loops to a user-facing command.
+The default `--execution-mode a` starts one Codex lead in Kali. Explicit
+`--execution-mode c` starts a lead that can dispatch up to `--max-pentesters`
+concurrent investigation actors, bounded by `--max-concurrent`. Both modes
+accept candidate findings through the reviewed MCP tool and start independent
+Finding Validators for candidates up to `--max-validations`. A separate host
+Codex session acts as the Command Validator. The host keeps the journal in a
+private 0700 directory next to the run root (`<run-root>-host/`) and findings in
 `<engagement>/.pentest/findings/`.
 
 The engagement's `pentest.md` needs one `zero-scope` block. For a local HTTP
@@ -28,6 +30,12 @@ uv run zero native-run \
   --goal 'Inspect the scoped instance'
 ```
 
+For an orchestrated pass, add `--execution-mode c --max-pentesters 3
+--max-concurrent 3`. The lead's final message must be one JSON object with
+`pentester_goals`, an array of delegated goals. An empty array is a valid
+no-dispatch result. Findings are submitted through the MCP control tool, not
+in that final JSON. Each actor uses a separate Kali container and frozen scope.
+
 The run root must be new, private, and outside the engagement. The target route
 pins every allowed origin to a host-reachable IP and port; routes are checked
 before Codex starts. The Kali actors have no direct network and the host gateway
@@ -35,10 +43,11 @@ enforces the frozen scope. HTTPS path prefixes fail at preflight because an
 opaque CONNECT tunnel cannot reveal the request path. An HTTP alias or relay
 can change origin semantics, so it requires separate scope review before use.
 
-`native-run` reports the run ID, scope digest, journal path, outcome, and any
-host findings. It does not replace the existing interactive `zero run`, Studio,
-Swarm, or Ralph entry points. Raw-socket target tools, provider conversation
-resume, and full mode parity remain outstanding. Codex hook crash and timeout
+`native-run` reports the run ID, scope digest, journal path, mode, pentester
+statuses, outcome, and any host findings. It does not replace the existing
+interactive `zero run`, Studio, Swarm, or Ralph entry points. Raw-socket target
+tools, provider conversation resume, and full mode parity remain outstanding.
+Codex hook crash and timeout
 behavior remains the accepted fail-open case; a working hook denies missing or
 malformed Command Validator decisions.
 
@@ -46,13 +55,24 @@ The reusable `run_native_codex(NativeRunSettings(...))` host helper accepts an
 optional caller run ID, an `on_ready(run_id, journal_path, actor_sessions)`
 callback, and an `asyncio.Event` cancellation signal. It calls `on_ready` after
 the private journal and actor manager exist and before the lead turn begins.
-`actor_sessions` contains the lead and every possible Finding Validator stream,
-including validators that may never start. The callback lets Studio attach its
-journal projector without missing the first event.
+`actor_sessions` contains the lead, every possible Finding Validator stream,
+and, in mode c, each planned pentester stream. Some actors may never start.
+The callback lets Studio attach its journal projector without missing the
+first event.
 
 An integrated Codex-only smoke run on the Kali image completed in 15 seconds.
 The host journal recorded `printf hello` as a Bash proposal, a frozen-scope
 allowance, a separate real Codex Command Validator approval, and a completed
-tool action with exit code 0. The CLI reported `no_findings` at that revision;
-the current label is `no_candidates`. No native actor container remained. This
-checks the CLI connection and cleanup, not vulnerability detection.
+tool action with exit code 0. That revision printed `no_findings`; the current
+label is `no_candidates` because zero submissions do not prove the target is
+clean. No native actor container remained. This checks the CLI connection and
+cleanup, not vulnerability detection.
+
+An orchestrated Codex-only control-flow smoke ran with
+`--execution-mode c --max-pentesters 0` in a fresh engagement. The lead returned
+exactly `{"pentester_goals":[]}` in 8.44 seconds; the CLI reported
+`no_candidates`. The host journal recorded the lead and session closure, with
+no tool proposal, target request, or finding. No native actor container
+remained. The scratch evidence is at
+`/private/tmp/zero-native-c-smoke.kGOujR`. This checks mode-c startup, plan
+parsing, and cleanup; it does not check pentester dispatch or target work.

@@ -427,6 +427,8 @@ def run(
 
 @main.command("native-run")
 @click.option("--goal", required=True, help="One Codex lead goal for the native Kali run.")
+@click.option("--execution-mode", type=click.Choice(["a", "c"]), default="a",
+              show_default=True, help="Single agent or orchestrated native run.")
 @click.option(
     "--engagement-dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
     default=".", show_default=True, help="Directory containing the scoped pentest.md.",
@@ -445,15 +447,20 @@ def run(
     help="Existing Codex login file on the host.",
 )
 @click.option("--image", default="zero-sandbox:latest", show_default=True)
+@click.option("--max-pentesters", type=click.IntRange(min=0), default=3, show_default=True,
+              help="Maximum lead-dispatched pentesters in mode c.")
+@click.option("--max-concurrent", type=click.IntRange(min=1), default=3, show_default=True,
+              help="Maximum concurrent native actors in mode c.")
 @click.option("--max-validations", type=click.IntRange(min=1), default=3, show_default=True)
 @click.option("--actor-timeout", type=click.FloatRange(min=1), default=60, show_default=True)
 @click.option("--turn-timeout", type=click.FloatRange(min=1), default=900, show_default=True)
 @click.option("--review-timeout", type=click.FloatRange(min=1), default=90, show_default=True)
-def native_run(goal: str, engagement_dir: Path, run_root: Path,
+def native_run(goal: str, execution_mode: str, engagement_dir: Path, run_root: Path,
                target_route: tuple[str, ...], auth_source: Path, image: str,
-               max_validations: int, actor_timeout: float, turn_timeout: float,
+               max_pentesters: int, max_concurrent: int, max_validations: int,
+               actor_timeout: float, turn_timeout: float,
                review_timeout: float) -> None:
-    """Run a Codex lead and independent finding validators inside Kali.
+    """Run Codex lead, pentesters, and independent validators inside Kali.
 
     Scope uses a zero-scope block in pentest.md. Target routes must pin every
     allowed origin to a host-reachable IP and port. This one-goal path is
@@ -471,6 +478,8 @@ def native_run(goal: str, engagement_dir: Path, run_root: Path,
     settings = NativeRunSettings(
         engagement_dir=engagement_dir, run_root=run_root, auth_source=auth_source,
         image=image, goal=goal, target_routes=target_route,
+        execution_mode=execution_mode, max_pentesters=max_pentesters,
+        max_concurrent=max_concurrent,
         max_validations=max_validations, actor_timeout=actor_timeout,
         turn_timeout=turn_timeout, review_timeout=review_timeout,
     )
@@ -481,7 +490,10 @@ def native_run(goal: str, engagement_dir: Path, run_root: Path,
     click.echo(f"Run: {report.run_id}")
     click.echo(f"Scope SHA-256: {report.scope_digest}")
     click.echo(f"Host journal: {report.journal_path}")
+    click.echo(f"Execution mode: {execution_mode}")
     click.echo(f"Outcome: {report.result.outcome}")
+    for turn in getattr(report.result, "pentesters", ()):
+        click.echo(f"Pentester: {turn.actor_id} {turn.status}")
     for record in report.result.records:
         verdict = record.validation.verdict if record.validation is not None else "pending"
         click.echo(f"Finding: {record.id} {verdict} {record.finding.title}")
