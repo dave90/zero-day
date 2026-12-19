@@ -45,7 +45,18 @@ scoped GET. Both outcomes are retained as validation evidence.
 
 The earlier legacy `tests/e2e/test_live_gruyere.py` attempt also produced no
 tool calls or findings after multiple refusals. The new test avoids that
-legacy path's advisory path scope. Production CLI and Studio still do not
-route through the native supervisor. A real Codex Command Validator has not
+legacy path's advisory path scope. The interactive `zero run` and Studio do
+not yet route through the native supervisor. A real Codex Command Validator has not
 approved an in-scope target action, and the actor has not submitted a real
 Gruyere finding. These remain capability and release gaps.
+
+The newly integrated `zero native-run` single-agent flow was then exercised
+against the same supplied instance through the path-scoped HTTP alias and
+GET-only relay. It used a real separate Codex Command Validator. Codex ended
+the turn with a refusal to perform the requested read-only reconnaissance;
+the journal has zero tool proposals and zero reviewer decisions, and the relay
+has zero GETs. The runner reported `no_findings`, persisted its host journal,
+and removed its actor container. This is a model refusal before the review
+gate, so it does not validate real-reviewer target approval or finding ability.
+The scratch run is retained at
+`/private/tmp/zero-gruyere-native-cli-3utj90yq`.
