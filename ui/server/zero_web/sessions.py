@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -123,6 +124,7 @@ class Worker:
             package_root + os.pathsep + str(Path(__file__).resolve().parents[3] / "src")
         )
         if self.native:
+            env["ZERO_STUDIO_PARENT_PID"] = str(os.getpid())
             native_parent = self.native_run_root().parent
             native_parent.mkdir(mode=0o700, exist_ok=True)
             if (native_parent.is_symlink() or
@@ -356,10 +358,28 @@ class Worker:
     async def recover_native_files(self) -> None:
         """Mirror the stopped actors and seal exactly this Studio session."""
         session = self.store.session(self.sid)
+        max_validations = min(3, session["config"].get("max_total_subagents") or 3)
+        actors = ("lead", *(f"finding-validator-{i}"
+                             for i in range(1, max_validations + 1)))
+        journal_path = (self.native_run_root().parent / f"{self.sid}-host"
+                        / f"{session['run_id']}.sqlite3")
+        if journal_path.is_symlink():
+            raise ValueError("Native host journal is redirected")
+        if journal_path.is_file():
+            with RuntimeJournal(journal_path) as journal:
+                for actor_id in actors:
+                    native_sid = "native-" + hashlib.sha256(
+                        f"{session['run_id']}:{actor_id}".encode(),
+                    ).hexdigest()[:24]
+                    bridge = NativeJournalStudioBridge(
+                        journal=journal, store=self.store, studio_session_id=self.sid,
+                        native_session_id=native_sid, run_id=session["run_id"], actor_id=actor_id,
+                    )
+                    await asyncio.to_thread(bridge.poll)
+                    binding = self.store.native_binding(self.sid, native_sid)
+                    if binding and binding["failure"]:
+                        raise RuntimeError("Native journal projection could not be verified")
         if self.native_evidence is None:
-            max_validations = min(3, session["config"].get("max_total_subagents") or 3)
-            actors = ("lead", *(f"finding-validator-{i}"
-                                 for i in range(1, max_validations + 1)))
             self.native_evidence = NativeEvidenceMirror(
                 run_root=self.native_run_root(),
                 work_root=self.store.work(session["engagement_id"]),
@@ -413,8 +433,13 @@ class Worker:
                                              "error": "Native Docker cleanup could not be verified"})
             # A terminal state would let Studio replace/delete a run whose
             # actor or artifacts are not yet accounted for.
+            prior = (self.native_terminal_payload or {}).get("lifecycle")
+            if prior not in TERMINAL:
+                prior = self.store.session(self.sid)["snapshot"]["lifecycle"]
             self.store.append(self.sid, {"kind": "runtime_state", "lifecycle": "stopping",
-                                         "activity": "idle", "cleanup_verified": native_clean})
+                                         "activity": "idle", "cleanup_verified": native_clean,
+                                         **({"recovery_prior_lifecycle": prior}
+                                            if prior in TERMINAL else {})})
         elif (self.native_terminal_payload is not None
               and self.store.session(self.sid)["snapshot"]["lifecycle"] not in TERMINAL):
             self.store.append(self.sid, {**self.native_terminal_payload,
@@ -510,9 +535,13 @@ class Manager:
                         and (snapshot["effective"].get("cleanup_verified") is not True
                              or not session["history_path"])):
                     self.recover_native.append(session["id"])
+                    prior = snapshot["effective"].get("recovery_prior_lifecycle")
+                    if prior not in TERMINAL and snapshot["lifecycle"] in TERMINAL:
+                        prior = snapshot["lifecycle"]
                     store.append(session["id"], {
                         "kind": "runtime_state", "lifecycle": "stopping", "activity": "idle",
                         "cleanup_verified": snapshot["effective"].get("cleanup_verified") is True,
+                        **({"recovery_prior_lifecycle": prior} if prior in TERMINAL else {}),
                     })
                 elif snapshot["lifecycle"] not in TERMINAL:
                     store.append(session["id"], {
@@ -534,17 +563,37 @@ class Manager:
         current = self.store.session(sid)
         snapshot = current["snapshot"]
         cleanup_verified = snapshot["effective"].get("cleanup_verified") is True
-        if cleanup_verified and current["history_path"]:
-            return True
         worker = self.workers.get(sid)
         if worker and worker.process and worker.process.returncode is None:
             return False
+        if worker and len(worker.tasks) > 2 and not worker.tasks[2].done():
+            # Process exit precedes its journal drain, Docker cleanup and
+            # artifact seal. Do not race a second recovery against watch().
+            try:
+                await asyncio.wait_for(asyncio.shield(worker.tasks[2]), timeout=120)
+            except Exception as exc:
+                self.store.append(sid, {"kind": "runtime_error",
+                                        "error": f"Native teardown did not finish: {exc}"})
+                return False
+            current = self.store.session(sid)
+            snapshot = current["snapshot"]
+            cleanup_verified = snapshot["effective"].get("cleanup_verified") is True
+        if cleanup_verified and current["history_path"]:
+            return True
         recovery = Worker(self.store, sid, self.scripted)
         owner_dir = self.store.root / "native-runs" / f"{sid}-owner"
         try:
             # An orphaned worker holds this lock until its model and Docker
             # actors exit. Never declare cleanup while it could start a new one.
             with WorkspaceOwnership(owner_dir):
+                fence = owner_dir / "fenced"
+                try:
+                    fd = os.open(fence, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    os.close(fd)
                 clean = cleanup_verified or await recovery.cleanup_native_containers()
                 if not clean:
                     raise RuntimeError("Native Docker cleanup could not be verified")
@@ -559,7 +608,9 @@ class Manager:
             return False
         self.store.append(sid, {
             "kind": "runtime_state", "activity": "idle", "cleanup_verified": True,
-            "lifecycle": (snapshot["lifecycle"] if snapshot["lifecycle"] in TERMINAL
+            "lifecycle": (snapshot["effective"].get("recovery_prior_lifecycle")
+                          if snapshot["effective"].get("recovery_prior_lifecycle") in TERMINAL
+                          else snapshot["lifecycle"] if snapshot["lifecycle"] in TERMINAL
                           else "interrupted"),
         })
         return True

@@ -8,6 +8,7 @@ import shutil
 import pytest
 
 from zero.orchestrator.ownership import WorkspaceOwnership
+from zero.runtime import RuntimeEvent
 from zero.runtime.journal import RuntimeJournal
 from zero_web.artifacts import artifact, inventory
 from zero_web.native_evidence import NativeEvidenceMirror
@@ -169,6 +170,18 @@ async def test_restart_recovers_final_actor_file_before_marking_run_stopped(tmp_
     worker = Worker(store, session["id"], scripted=False)
     actor = _actor_source(worker.native_run_root())
     (actor / "evidence" / "final.txt").write_text("last trace")
+    journal_path = (worker.native_run_root().parent / f"{session['id']}-host"
+                    / f"{session['run_id']}.sqlite3")
+    journal_path.parent.mkdir(parents=True)
+    native_sid = "native-" + hashlib.sha256(
+        f"{session['run_id']}:lead".encode(),
+    ).hexdigest()[:24]
+    with RuntimeJournal(journal_path) as journal:
+        journal.append_runtime(RuntimeEvent(
+            session_id=native_sid, run_id=session["run_id"], event_id="last-text",
+            sequence=1, actor_id="lead", turn_id="turn-1", kind="agent_text_delta",
+            payload={"text": "Last committed result"},
+        ))
     manager = Manager(store)
 
     async def docker(*_args):
@@ -180,6 +193,9 @@ async def test_restart_recovers_final_actor_file_before_marking_run_stopped(tmp_
     assert snapshot["snapshot"]["lifecycle"] == "interrupted"
     assert snapshot["snapshot"]["effective"]["cleanup_verified"] is True
     assert snapshot["history_path"]
+    assert [msg["text"] for msg in snapshot["snapshot"]["messages"]] == [
+        "Last committed result",
+    ]
     files = inventory(store, engagement["id"], session["id"])
     assert any(item["path"].endswith("/lead/evidence/final.txt") and item["sealed"]
                for item in files)
@@ -201,4 +217,32 @@ async def test_restart_waits_for_orphaned_native_worker_lock(tmp_path, monkeypat
     assert not calls
     assert store.session(session["id"])["snapshot"]["lifecycle"] == "stopping"
     assert await manager.ensure_native_cleanup(store.session(session["id"]))
+    assert calls
+
+
+async def test_recovery_waits_for_owned_worker_watch_to_finish(tmp_path, monkeypatch):
+    store, _engagement, session = _studio(tmp_path)
+    manager = Manager(store)
+    watch_done = asyncio.get_running_loop().create_future()
+
+    class ExitedProcess:
+        returncode = 0
+
+    class ExitingWorker:
+        process = ExitedProcess()
+        tasks = [None, None, watch_done]
+
+    manager.workers[session["id"]] = ExitingWorker()
+    calls = []
+
+    async def docker(*args):
+        calls.append(args)
+        return 0, ""
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    recovering = asyncio.create_task(manager.ensure_native_cleanup(store.session(session["id"])))
+    await asyncio.sleep(0)
+    assert not calls and not recovering.done()
+    watch_done.set_result(None)
+    assert await recovering
     assert calls

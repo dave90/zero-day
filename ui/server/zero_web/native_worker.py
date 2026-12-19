@@ -33,7 +33,9 @@ async def main() -> int:
     run_id = first["run_id"]
     run_root = Path(first["native_run_root"])
     run_root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    parent_pid = os.getppid()
+    parent_pid = int(os.environ.get("ZERO_STUDIO_PARENT_PID", str(os.getppid())))
+    if os.getppid() != parent_pid:
+        raise RuntimeError("Native Studio supervisor exited before worker startup")
     cancel = asyncio.Event()
     bound = asyncio.Event()
     journal_path: Path | None = None
@@ -141,6 +143,10 @@ async def main() -> int:
     )
     owner = WorkspaceOwnership(run_root.parent / f"{run_root.name}-owner")
     owner.__enter__()
+    fence = owner.path.parent / "fenced"
+    if fence.exists() or fence.is_symlink() or os.getppid() != parent_pid:
+        owner.__exit__(None, None, None)
+        raise RuntimeError("Native Studio run was fenced during startup")
     run_task = asyncio.create_task(run_native_codex(settings, operator=ask_operator))
     command_task = asyncio.create_task(commands())
     parent_task = asyncio.create_task(watch_parent())

@@ -378,7 +378,9 @@ async def test_service_restart_reconciles_stale_native_actor_before_serving(
     monkeypatch.setattr("zero_web.sessions._docker_output", docker)
     await manager.reconcile_native()
     assert calls[1] == ("rm", "-f", name)
-    assert store.session(sid)["snapshot"]["lifecycle"] == "interrupted"
+    assert store.session(sid)["snapshot"]["lifecycle"] == (
+        "failed" if prior_lifecycle == "failed" else "interrupted"
+    )
 
 
 async def test_unverified_native_cleanup_blocks_new_run_and_deletion(tmp_path, monkeypatch):
@@ -429,6 +431,33 @@ async def test_unverified_native_cleanup_blocks_new_run_and_deletion(tmp_path, m
             })
             assert started.status_code == 201, started.text
             assert store.session(sid)["snapshot"]["effective"]["cleanup_verified"] is True
+
+
+async def test_fenced_native_worker_cannot_start_after_recovery(tmp_path, monkeypatch):
+    run_root = tmp_path / "native-runs" / "session-1"
+    owner = run_root.parent / "session-1-owner"
+    owner.mkdir(parents=True)
+    (owner / "fenced").touch()
+    first = {
+        "version": 1, "action": "init", "command_id": "init-1", "run_id": "run-1",
+        "native_run_root": str(run_root), "target_routes": ["route"],
+        "config": {"container_image": "unused", "goal": "Read fixture",
+                   "llm_timeout": 10, "max_total_subagents": 0},
+    }
+
+    class Reader:
+        async def readline(self):
+            return json.dumps(first)
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("fenced worker started a native actor")
+
+    monkeypatch.setattr(native_worker, "PROTOCOL", io.StringIO())
+    monkeypatch.setattr(native_worker, "CommandReader", lambda _fd: Reader())
+    monkeypatch.setattr(native_worker.sys, "stdin", type("Input", (), {"fileno": lambda _self: 0})())
+    monkeypatch.setattr(native_worker, "run_native_codex", forbidden)
+    with pytest.raises(RuntimeError, match="fenced"):
+        await native_worker.main()
 
 
 async def test_native_worker_ack_follows_journaled_container_start(tmp_path, monkeypatch):
