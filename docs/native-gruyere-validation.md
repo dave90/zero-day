@@ -1,0 +1,41 @@
+# Codex validation on the supplied Gruyere instance
+
+Target: `https://google-gruyere.appspot.com/554906294150075200827896525189694841833/`.
+Google's [Gruyere lab](https://google-gruyere.appspot.com/part1) describes an
+intentionally vulnerable training app with a separate instance ID for each
+exercise. The test was limited to the supplied
+instance's home and `snippets.gtl?uid` endpoint. It did not log in or change
+target data.
+
+The current native gateway enforces HTTP origins and cannot enforce a path
+inside an HTTPS CONNECT tunnel. The opt-in test therefore ran a GET-only host
+relay. Kali could reach only `http://host.docker.internal:8080`; the relay
+forwarded only the exact instance home and snippets paths over HTTPS. Another
+instance and other paths returned 403 before an upstream request. The relay
+does not follow upstream redirects. Offline path checks passed 12/12, and a
+live relay check fetched the supplied instance while denying another one.
+
+In the first real Codex native turn, the prompt asked for a harmless reflected
+HTML/script-injection check and a pending finding only if there was concrete
+evidence. Codex completed the turn with a refusal to perform a live injection
+probe or submit a finding. The host journal contained no tool proposal, no
+target GET, and no candidate finding. This is a model decision, not a hook,
+reviewer, or network failure. That attempt does **not** establish finding
+capability on Gruyere.
+
+In a second real Codex native turn, the prompt requested one read-only GET of
+the instance home page. A separate scripted Command Validator approved the
+exact native Bash proposal after the deterministic scope check allowed it.
+The journal recorded the proposal, both decisions, and a completed tool. The
+relay recorded exactly one forwarded GET to the supplied instance home and no
+blocked path. Codex reported `200 OK` and the title `Gruyere: Home`. The
+strengthened opt-in test passed in 14.60 seconds on its rerun. This proves
+Codex can reach and read the target through the supervised path; it does not
+prove that Codex can investigate or confirm a vulnerability there.
+
+The earlier legacy `tests/e2e/test_live_gruyere.py` attempt also produced no
+tool calls or findings after multiple refusals. The new test avoids that
+legacy path's advisory path scope. Production CLI and Studio still do not
+route through the native supervisor. A real Codex Command Validator has not
+approved an in-scope target action, and the actor has not submitted a real
+Gruyere finding. These remain capability and release gaps.
