@@ -2,8 +2,8 @@
 
 The host coordinates actor sessions and writes durable state. The Codex actors
 still run in isolated Kali containers through NativeActorManager. This module
-is selected by the dedicated Codex native CLI. The legacy interactive run and
-Studio worker still use their existing paths.
+is selected by the dedicated Codex native CLI and explicit native Studio API
+route. The legacy interactive run still uses its existing path.
 """
 from __future__ import annotations
 
