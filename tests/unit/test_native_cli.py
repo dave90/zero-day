@@ -59,8 +59,9 @@ def test_target_routes_require_exact_pinned_coverage(tmp_path):
             parse_target_routes(scope, (invalid,))
 
 
-def test_path_scoped_https_fails_before_actor_start(tmp_path):
-    scope = _scope(tmp_path, version=2, scheme="https")
+@pytest.mark.parametrize("version", [1, 2])
+def test_https_target_scope_fails_before_actor_start(tmp_path, version):
+    scope = _scope(tmp_path, version=version, scheme="https")
     with pytest.raises(NativeCLIError, match="opaque CONNECT"):
         parse_target_routes(scope, ("https://fixture.test:8080=127.0.0.1:8080",))
 

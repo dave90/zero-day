@@ -125,7 +125,6 @@ async def test_path_scoped_gateway_curl_and_chromium_deny_sibling_instance(tmp_p
             "version": 2,
             "allow": [
                 {"origin": ALLOWED, "path_prefix": "/instance/"},
-                {"origin": "https://host.docker.internal:443", "path_prefix": "/instance/"},
             ],
             "exclude": [],
         }) + "\n```\n"
@@ -139,8 +138,6 @@ async def test_path_scoped_gateway_curl_and_chromium_deny_sibling_instance(tmp_p
             {
                 Origin("http", "host.docker.internal", 8080):
                     GatewayEndpoint("127.0.0.1", 8080),
-                Origin("https", "host.docker.internal", 443):
-                    GatewayEndpoint("127.0.0.1", 8443),
             },
             observer=lambda method, target_url, accepted:
                 decisions.append((method, target_url, accepted)),

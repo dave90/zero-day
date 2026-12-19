@@ -308,6 +308,10 @@ class ScopeGateway(ThreadingHTTPServer):
             raise ScopeError("provider CONNECT route conflicts with scope")
         if set(providers) & set(target_routes):
             raise ScopeError("provider route must not override a scoped target route")
+        if any(origin.scheme == "https" for origin in target_routes):
+            # CONNECT exposes only the requested proxy authority. TLS SNI and
+            # HTTP Host can name another vhost on the same pinned endpoint.
+            raise ScopeError("HTTPS target routes need trusted TLS inspection")
         self.policy = scope.policy
         self.target_routes = dict(target_routes)
         self.provider_routes = providers
@@ -378,12 +382,12 @@ class ScopeGateway(ThreadingHTTPServer):
         except (ScopeError, ValueError):
             return None
         origin = target_origin(url)
-        # CONNECT hides every HTTP request path inside TLS. A path-scoped
-        # target needs trusted TLS inspection; an origin-only tunnel would
-        # silently turn an instance prefix into the whole hostname.
-        if any(rule.origin == origin for rule in self.policy.path_allowed):
+        # No target CONNECT is safe under URL-origin scope: the actor controls
+        # encrypted SNI and Host after the tunnel opens. Provider routes are a
+        # distinct trusted-service exception needed for Codex continuity.
+        if origin in self.target_routes:
             return None
-        return self.target_routes.get(origin) or self.provider_routes.get(origin)
+        return self.provider_routes.get(origin)
 
     def start(self) -> ScopeGateway:
         if self._thread is not None:

@@ -120,9 +120,18 @@ def test_path_scoped_http_gateway_forwards_only_instance_and_rechecks_redirect(t
         thread.join(timeout=5)
 
 
-def test_path_scoped_https_gateway_refuses_opaque_connect(tmp_path):
-    frozen = _path_frozen(tmp_path, origin="https://allowed.test:443", prefix="/id/")
+@pytest.mark.parametrize("path_prefix", [None, "/id/"])
+def test_https_target_gateway_refuses_opaque_connect_at_startup(tmp_path, path_prefix):
+    frozen = (_path_frozen(tmp_path, origin="https://allowed.test:443", prefix=path_prefix)
+              if path_prefix else _frozen(tmp_path, allow="https://allowed.test:443"))
     origin = Origin("https", "allowed.test", 443)
+    with pytest.raises(ScopeError, match="trusted TLS inspection"):
+        ScopeGateway(frozen, {origin: GatewayEndpoint("127.0.0.1", 8443)})
+
+
+def test_http_target_gateway_denies_opaque_connect_before_dial(tmp_path):
+    frozen = _frozen(tmp_path)
+    origin = Origin("http", "allowed.test", 8080)
     gateway = ScopeGateway(frozen, {origin: GatewayEndpoint("127.0.0.1", 8443)}).start()
     try:
         assert gateway.connect_route("allowed.test:443") is None

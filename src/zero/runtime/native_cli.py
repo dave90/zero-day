@@ -99,9 +99,10 @@ def _route(spec: str) -> tuple[Origin, GatewayEndpoint]:
 def parse_target_routes(scope: FrozenScope, specs: tuple[str, ...]
                         ) -> dict[Origin, GatewayEndpoint]:
     """Require one pinned route per allowed origin before starting any model."""
-    if any(rule.origin.scheme == "https" for rule in scope.policy.path_allowed):
+    expected = set(scope.policy.allowed) - set(scope.policy.excluded)
+    if any(origin.scheme == "https" for origin in expected):
         raise NativeCLIError(
-            "HTTPS path scope cannot run through opaque CONNECT; use a trusted path-aware route"
+            "HTTPS target scope cannot run through opaque CONNECT; use a trusted TLS-aware route"
         )
     routes: dict[Origin, GatewayEndpoint] = {}
     for spec in specs:
@@ -109,7 +110,6 @@ def parse_target_routes(scope: FrozenScope, specs: tuple[str, ...]
         if origin in routes:
             raise NativeCLIError("duplicate target route origin")
         routes[origin] = endpoint
-    expected = set(scope.policy.allowed) - set(scope.policy.excluded)
     if set(routes) != expected:
         raise NativeCLIError("target routes must exactly cover allowed non-excluded origins")
     if set(routes) & set(_PROVIDER_ROUTES):
