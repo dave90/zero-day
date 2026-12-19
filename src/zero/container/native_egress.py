@@ -93,7 +93,14 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             self.send_error(502, "scoped upstream unavailable")
             return
         try:
-            server.register_tunnel(self.connection, upstream)
+            if not server.register_tunnel(self.connection, upstream):
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                self.connection.close()
+                return
             self.send_response(200, "Connection Established")
             self.end_headers()
             self.wfile.flush()
@@ -169,6 +176,7 @@ class ScopeGateway(ThreadingHTTPServer):
         self._thread: threading.Thread | None = None
         self._tunnels: set[socket.socket] = set()
         self._tunnels_lock = threading.Lock()
+        self._closing = False
         super().__init__(("127.0.0.1", 0), _GatewayHandler)
 
     @property
@@ -179,9 +187,12 @@ class ScopeGateway(ThreadingHTTPServer):
         if self.observer is not None:
             self.observer(method, target, allowed)
 
-    def register_tunnel(self, client: socket.socket, upstream: socket.socket) -> None:
+    def register_tunnel(self, client: socket.socket, upstream: socket.socket) -> bool:
         with self._tunnels_lock:
+            if self._closing:
+                return False
             self._tunnels.update((client, upstream))
+            return True
 
     def unregister_tunnel(self, client: socket.socket, upstream: socket.socket) -> None:
         with self._tunnels_lock:
@@ -220,6 +231,7 @@ class ScopeGateway(ThreadingHTTPServer):
 
     def close(self) -> None:
         with self._tunnels_lock:
+            self._closing = True
             tunnels = tuple(self._tunnels)
             self._tunnels.clear()
         for connection in tunnels:

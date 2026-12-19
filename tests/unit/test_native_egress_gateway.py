@@ -133,3 +133,54 @@ def test_coalesced_connect_payload_survives_and_gateway_close_ends_tunnel(tmp_pa
         gateway.close()
         listener.close()
         thread.join(timeout=5)
+
+
+def test_close_rejects_connect_registered_after_shutdown(tmp_path):
+    frozen = _frozen(tmp_path)
+    route = {Origin("http", "allowed.test", 8080): GatewayEndpoint("127.0.0.1", 8080)}
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    registration_waiting = threading.Event()
+    release_registration = threading.Event()
+    provider_done = threading.Event()
+    received: list[bytes] = []
+
+    class PausedGateway(ScopeGateway):
+        def register_tunnel(self, client, upstream):
+            registration_waiting.set()
+            assert release_registration.wait(3)
+            return super().register_tunnel(client, upstream)
+
+    def provider() -> None:
+        connection, _address = listener.accept()
+        with connection:
+            connection.settimeout(3)
+            received.append(connection.recv(4))
+            provider_done.set()
+
+    thread = threading.Thread(target=provider, daemon=True)
+    thread.start()
+    gateway = PausedGateway(
+        frozen, route,
+        {Origin("https", "provider.test", 443):
+         GatewayEndpoint("127.0.0.1", listener.getsockname()[1])},
+    ).start()
+    client = socket.create_connection(("127.0.0.1", gateway.port), timeout=3)
+    try:
+        client.settimeout(3)
+        client.sendall(b"CONNECT provider.test:443 HTTP/1.1\r\n"
+                       b"Host: provider.test:443\r\n\r\nPING")
+        assert registration_waiting.wait(3)
+        gateway.close()
+        release_registration.set()
+        assert client.recv(4096) == b""
+        assert provider_done.wait(3)
+        assert received == [b""]
+        assert gateway._tunnels == set()
+    finally:
+        release_registration.set()
+        client.close()
+        gateway.close()
+        listener.close()
+        thread.join(timeout=5)

@@ -62,6 +62,9 @@ relay ends remove closed stream sockets. Before starting, the host relay
 inspects Docker state and refuses a container with another network mode, a
 writable root, retained capabilities, privilege, or missing
 `no-new-privileges`.
+The gateway also refuses an upstream CONNECT that finishes dialing after
+shutdown begins; a paused-registration regression checks that no `200 CONNECT`
+or tunneled bytes appear after `close()` returns.
 
 The candidate image `zero-native-egress-runtime:candidate`
 (`sha256:6dd7ceabde2b966447b8800fc8c248d1714afca3507a15f9e1b03dd97dba0c9a`,
