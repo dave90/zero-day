@@ -28,6 +28,13 @@ hook transport, or journal failure. The scripted reviewer Docker test proves
 the candidate transport and egress path separately; it does not replace this
 missing live approval evidence.
 
+An additional opt-in smoke test ran a harmless `printf hello` action through the
+same native supervisor with a separate real Codex Command Validator. The host
+journal recorded the exact proposal, scope allowance, reviewer approval, and
+completed tool action in that order. This proves the combined path can approve
+and execute a benign action; it does not establish approval of in-scope target
+work or finding capability.
+
 No intentionally failing live pytest was added to the default suite. The CLI
 and Studio remain on their existing paths. The accepted Codex hook crash and
 timeout fail-open behavior remains a separate limit.
