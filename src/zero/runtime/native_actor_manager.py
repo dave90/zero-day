@@ -20,7 +20,7 @@ from zero.findings.schema import Validation
 from zero.findings.store import FindingsStore
 from zero.orchestrator.frozen_scope import FrozenScope, Origin, ScopeError, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent
-from zero.runtime.finding_projector import NativeFindingProjector
+from zero.runtime.finding_projector import FindingProjection, NativeFindingProjector
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
 from zero.runtime.native_supervisor import NativeSessionError
@@ -348,14 +348,7 @@ class NativeActorManager:
             raise NativeActorManagerError("candidate has no completed journal turn")
         if validator_turn_id not in validator_state.completed_turns:
             raise NativeActorManagerError("finding validator turn has not completed")
-        if self._findings_store is None:
-            self._findings_store = FindingsStore(
-                self.engagement_dir / ".pentest" / "findings",
-            )
-        projector = NativeFindingProjector(
-            self.journal, self._findings_store, candidate_state.supervisor.layout,
-            session_id=candidate_state.handle.session_id, run_id=self.run_id,
-        )
+        projector = self._finding_projector(candidate_state)
         event = projector.commit_validator_verdict(
             candidate_event_id, validator_actor_id, validation,
             validator_session_id=validator_state.handle.session_id,
@@ -363,6 +356,23 @@ class NativeActorManager:
         )
         projector.project()
         return event
+
+    def project_candidate_findings(self, actor_id: str) -> FindingProjection:
+        """Materialize untrusted pending candidates in the host findings store."""
+        state = self._state(actor_id)
+        if state.handle.role not in {"lead", "pentester"}:
+            raise NativeActorManagerError("only investigating actors submit candidates")
+        return self._finding_projector(state).project()
+
+    def _finding_projector(self, state: _ActorState) -> NativeFindingProjector:
+        if self._findings_store is None:
+            self._findings_store = FindingsStore(
+                self.engagement_dir / ".pentest" / "findings",
+            )
+        return NativeFindingProjector(
+            self.journal, self._findings_store, state.supervisor.layout,
+            session_id=state.handle.session_id, run_id=self.run_id,
+        )
 
     async def cancel_turn(self, actor_id: str, turn_id: str) -> HostCommand:
         state = self._state(actor_id)
