@@ -56,3 +56,27 @@ trust and warns that some tool paths can skip hooks. The
 [app-server trust issue](https://github.com/openai/codex/issues/68159) describes
 how its project-hook bypass flag can be dropped. Both are version-sensitive;
 rerun these probes against the pinned provider version and final container.
+
+## Candidate Kali OS-boundary probe
+
+Run `uv run python tests/feasibility/probe_codex_os_boundary.py` with the local
+`zero-native-browser:candidate` image. It makes no model calls and starts each
+Docker probe with `--network none`. On Docker Desktop's LinuxKit 6.12.5 arm64
+kernel, candidate image `sha256:75f3b9fdd8d46f86b301730c24b046ee3a1d3ae37e49b3cb13ec7a8d9f65970e`
+reported:
+
+| Check | Observed result |
+| --- | --- |
+| Pinned Codex executable linkage | `ldd`: `not a dynamic executable` |
+| Start Codex with `LD_PRELOAD` pointing to a missing guard | Exit 0; `codex-cli 0.173.0` still ran |
+| `landlock_create_ruleset(..., LANDLOCK_CREATE_RULESET_VERSION)` | `ENOSYS` (errno 38) |
+
+An `LD_PRELOAD` seccomp constructor blocked synthetic Python shell, file, browser
+launch, and socket probes in a disposable image, but it cannot load into this
+static Codex executable. The Landlock launcher refused to start when the kernel
+returned `ENOSYS`, including with Docker's seccomp filter disabled. Neither is
+an independent action boundary for the candidate Codex runtime on this host.
+No guard from these probes was added to the production runtime or candidate
+image. The experimental native path still relies on the accepted hook behavior;
+these OS probes do not establish fail-closed review, credential isolation, or
+network scope enforcement.
