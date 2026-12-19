@@ -55,8 +55,10 @@ against the same supplied instance through the path-scoped HTTP alias and
 GET-only relay. It used a real separate Codex Command Validator. Codex ended
 the turn with a refusal to perform the requested read-only reconnaissance;
 the journal has zero tool proposals and zero reviewer decisions, and the relay
-has zero GETs. The runner reported `no_candidates`, persisted its host journal,
-and removed its actor container. This is a model refusal before the review
-gate, so it does not validate real-reviewer target approval or finding ability.
+has zero GETs. The runner at that revision reported `no_findings`; that
+misleading label has since been changed to `no_candidates`. It persisted its
+host journal and removed its actor container. This is a model refusal before
+the review gate, so it does not validate real-reviewer target approval or
+finding ability.
 The scratch run is retained at
 `/private/tmp/zero-gruyere-native-cli-3utj90yq`.
