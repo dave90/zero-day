@@ -508,7 +508,8 @@ export function Agents({
     queryFn: () => api<Artifact[]>(resource(eid, "artifacts", sid)),
     refetchInterval: 5000,
   });
-  const rootId =
+  const native = session?.runtime === "native_codex";
+  const rootId = native ? "lead" :
     session?.config.execution_mode === "a" ? "agent" : "orchestrator";
   const root: Actor = {
     id: rootId,
@@ -523,7 +524,9 @@ export function Agents({
         {
           ...root,
           ...session.snapshot.actors[rootId],
-          state: session.snapshot.lifecycle,
+          state: native
+            ? session.snapshot.actors[rootId]?.state || session.snapshot.lifecycle
+            : session.snapshot.lifecycle,
         },
         ...Object.values(session.snapshot.actors).filter(
           (a) => a.id !== rootId,

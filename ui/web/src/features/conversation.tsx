@@ -387,7 +387,8 @@ export function Conversation({
           "analyzer",
           "analyzer_validator",
           "swarm_summarizer",
-        ].includes(m.actor) || m.role === "user",
+        ].includes(m.actor) || m.role === "user" ||
+        (nativeSession && /^(pentester|finding-validator)-[1-3]$/.test(m.actor)),
     );
   const live = active(state?.lifecycle),
     working = live && state?.lifecycle !== "idle",

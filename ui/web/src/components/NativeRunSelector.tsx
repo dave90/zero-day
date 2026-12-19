@@ -14,6 +14,9 @@ export function nativeRunError(config: Config, routes: string): string {
   }
   const parsed = pinnedRoutes(routes);
   if (!parsed.length) return "Add a pinned route for every allowed target origin.";
+  if (parsed.some((route) => /^https:\/\//i.test(route))) {
+    return "HTTPS target routes require trusted TLS inspection and are unavailable.";
+  }
   if (parsed.length > 32 || parsed.some((route) => route.length > 500)) {
     return "Use at most 32 pinned routes, each under 500 characters.";
   }
@@ -60,6 +63,10 @@ export function NativeRunSelector({
             session accepts one goal{config.execution_mode === "c"
               ? " and dispatches up to three pentesters with independent finding validators."
               : "."}
+          </p>
+          <p className="field-help">
+            Native actors use one Codex turn each. The turn budget controls in
+            Configure apply to the current Zero runtime.
           </p>
           <label htmlFor={`${id}-routes`}>
             Pinned target routes · one ORIGIN=IP:PORT per line

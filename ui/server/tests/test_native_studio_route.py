@@ -195,6 +195,38 @@ async def test_service_polls_lead_and_validator_after_lead_closes(tmp_path):
             assert app.state.store.native_binding(sid, "native-validator")["position"] == 3
 
 
+def test_native_bridge_projects_actor_lifecycle_for_studio_agents(tmp_path):
+    store = Store(tmp_path / "studio")
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {
+        "execution_mode": "c", "files_root": "zero_files",
+    })
+    sid, run_id = session["id"], session["run_id"]
+    store.annotate_session(sid, {"runtime": "native_codex"})
+    with RuntimeJournal(tmp_path / "native-journal.sqlite3") as journal:
+        bridge = NativeJournalStudioBridge(
+            journal=journal, store=store, studio_session_id=sid,
+            native_session_id="native-pentester", run_id=run_id, actor_id="pentester-1",
+        )
+        journal.append_host(HostEvent(
+            session_id="native-pentester", run_id=run_id, event_id="started",
+            origin="supervisor", actor_id="pentester-1", kind="session_started", payload={},
+        ))
+        bridge.poll()
+        assert store.session(sid)["snapshot"]["actors"]["pentester-1"] == {
+            "id": "pentester-1", "subkind": "pentester", "state": "running", "turn": 0,
+        }
+        journal.append_host(HostEvent(
+            session_id="native-pentester", run_id=run_id, event_id="closed",
+            origin="supervisor", actor_id="pentester-1", kind="session_closed", payload={},
+        ))
+        bridge.poll()
+        assert store.session(sid)["snapshot"]["actors"]["pentester-1"]["state"] == "done"
+        assert len([event for event in store.events(sid)
+                    if event["kind"] == "actor_snapshot"]) == 2
+        assert bridge.poll() == []
+
+
 async def test_native_projection_failure_requests_worker_shutdown(tmp_path, monkeypatch):
     store = Store(tmp_path / "studio")
     attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")

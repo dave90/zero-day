@@ -11,7 +11,7 @@ from pathlib import Path
 
 TERMINAL = {"closed", "failed", "interrupted"}
 NATIVE_EVENT_KINDS = {
-    "activity_line", "agent_text_delta", "agent_text_end", "native_review",
+    "activity_line", "actor_snapshot", "agent_text_delta", "agent_text_end", "native_review",
     "native_provider_tool_observation", "runtime_error", "turn_cancelled",
     "session_end", "runtime_state",
 }

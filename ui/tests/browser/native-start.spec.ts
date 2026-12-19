@@ -20,10 +20,26 @@ async function closedNativeFixture(page: Page, executionMode: "a" | "c" = "a") {
     context: "# Frozen scope", history_path: "engagements/native-start-fixture/history/prior-native-session",
     snapshot: {
       seq: 2, lifecycle: "closed", activity: "idle", run_id: "run-1",
-      messages: [{ id: "lead-answer", role: "assistant", actor: "lead",
-                   text: "The first native goal finished.", complete: true,
-                   timestamp: 1, run_id: "run-1" }],
-      actors: {}, tools: {}, interactions: {}, native_activity: [],
+      messages: [
+        { id: "lead-answer", role: "assistant", actor: "lead",
+          text: "The first native goal finished.", complete: true,
+          timestamp: 1, run_id: "run-1" },
+        ...(executionMode === "c" ? [
+          { id: "pentester-answer", role: "assistant", actor: "pentester-1",
+            text: "Pentester evidence is visible.", complete: true,
+            timestamp: 2, run_id: "run-1" },
+          { id: "validator-answer", role: "assistant", actor: "finding-validator-1",
+            text: "Validator rationale is visible.", complete: true,
+            timestamp: 3, run_id: "run-1" },
+        ] : []),
+      ],
+      actors: executionMode === "c" ? {
+        lead: { id: "lead", subkind: "orchestrator", state: "done", turn: 1 },
+        "pentester-1": { id: "pentester-1", subkind: "pentester", state: "done", turn: 1 },
+        "finding-validator-1": { id: "finding-validator-1", subkind: "validator",
+                                 state: "done", turn: 1 },
+      } : {},
+      tools: {}, interactions: {}, native_activity: [],
       effective: { runtime: "native_codex", cleanup_verified: true },
       phase: "", error: "", findings: {},
     },
@@ -83,6 +99,12 @@ test("switching a closed native session to the current runtime is explicit", asy
 
 test("an orchestrated native session retains bounded mode for its next run", async ({ page }) => {
   const startBody = await closedNativeFixture(page, "c");
+  await expect(page.getByText("Pentester evidence is visible.")).toBeVisible();
+  await expect(page.getByText("Validator rationale is visible.")).toBeVisible();
+  await page.getByRole("button", { name: "Agents", exact: true }).click();
+  await expect(page.getByText("pentester-1").first()).toBeVisible();
+  await expect(page.getByText("finding-validator-1").first()).toBeVisible();
+  await page.getByRole("button", { name: "Conversation", exact: true }).click();
   await expect(page.getByRole("combobox", { name: "Runtime for next session" }))
     .toHaveValue("native_codex");
   await expect(page.getByRole("combobox", { name: "Runtime for next session" }))

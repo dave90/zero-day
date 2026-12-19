@@ -642,6 +642,13 @@ describe("default first goal and creation actions", () => {
     );
     expect(screen.getByRole("button", { name: "Create attack and run" })).toBeDisabled();
     fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
+      target: { value: "https://app.example:443=127.0.0.1:443" },
+    });
+    expect(screen.getByText(
+      "HTTPS target routes require trusted TLS inspection and are unavailable.",
+    )).toBeVisible();
+    expect(screen.getByRole("button", { name: "Create attack and run" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
       target: { value: " http://app.example:8080=127.0.0.1:8080 \n" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create attack and run" }));

@@ -83,9 +83,10 @@ def test_committed_native_rows_reach_studio_with_actor_and_review_authority(tmp_
         emitted = bridge(journal, store, sid, run_id, lifecycle_owner=True).poll()
         assert store.events(sid) == emitted
         assert [event["kind"] for event in emitted] == [
-            "runtime_state", "activity_line", "activity_line", "agent_text_delta",
+            "runtime_state", "activity_line", "actor_snapshot", "activity_line", "agent_text_delta",
             "agent_text_delta", "agent_text_end", "native_review", "native_review",
             "native_review", "native_provider_tool_observation", "session_end", "runtime_state",
+            "actor_snapshot",
         ]
         assert all(event["actor_id"] == ACTOR for event in emitted)
         assert all(event["run_id"] == run_id for event in emitted)
@@ -97,13 +98,16 @@ def test_committed_native_rows_reach_studio_with_actor_and_review_authority(tmp_
                 if event["kind"] == "native_review"] == ["proposal", "scope", "reviewer"]
         assert {event["payload"]["call_id"] for event in emitted
                 if event["kind"] == "native_review"} == {"call-1"}
-        assert emitted[-3]["payload"]["provider_turn_id"] == "provider-1"
+        assert next(event for event in emitted
+                    if event["kind"] == "native_provider_tool_observation")["payload"][
+                        "provider_turn_id"] == "provider-1"
         assert store.native_binding(sid, NATIVE_SID)["position"] == 9
         snapshot = store.session(sid)["snapshot"]
         assert snapshot["lifecycle"] == "closed"
         assert snapshot["messages"][0]["text"] == "Hello world"
         assert snapshot["messages"][0]["complete"]
         assert snapshot["messages"][0]["actor"] == ACTOR
+        assert snapshot["actors"][ACTOR]["state"] == "done"
         assert snapshot["interactions"] == {} and snapshot["tools"] == {}
         assert [item["kind"] for item in snapshot["native_activity"]] == [
             "native_review", "native_review", "native_review",
@@ -252,7 +256,9 @@ def test_actor_close_does_not_end_shared_studio_run(tmp_path):
                         actor_id="pentester-2")
         journal.append_host(host(run_id, "start", "session_started", "supervisor"))
         journal.append_host(host(run_id, "close", "session_closed", "supervisor"))
-        assert [event["kind"] for event in first.poll()] == ["activity_line", "session_end"]
+        assert [event["kind"] for event in first.poll()] == [
+            "activity_line", "actor_snapshot", "session_end", "actor_snapshot",
+        ]
         assert store.session(sid)["snapshot"]["lifecycle"] != "closed"
 
         journal.append_runtime(runtime(run_id, 1, "agent_text_delta",
@@ -273,6 +279,7 @@ async def test_stream_drains_closed_session_and_stops(tmp_path):
             asyncio.Event(), interval=0.001,
         )]
         assert [event["kind"] for event in emitted] == [
-            "runtime_state", "activity_line", "session_end", "runtime_state",
+            "runtime_state", "activity_line", "actor_snapshot", "session_end",
+            "runtime_state", "actor_snapshot",
         ]
         assert store.session(sid)["snapshot"]["lifecycle"] == "closed"

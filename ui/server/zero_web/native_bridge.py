@@ -116,6 +116,22 @@ class NativeJournalStudioBridge:
                         "backend": "codex", "execution_location": "container",
                         "actor_id": self.actor_id,
                     }, ""))
+                if (row["origin"] == "supervisor"
+                        and event["kind"] in {"session_started", "session_closed"}):
+                    config = self.store.session(self.studio_session_id)["config"]
+                    subkind = ("validator" if self.actor_id.startswith("finding-validator-")
+                               else "pentester" if self.actor_id.startswith("pentester-")
+                               else "orchestrator" if config.get("execution_mode") == "c"
+                               else "pentest")
+                    started = event["kind"] == "session_started"
+                    entries.append(({
+                        "kind": "actor_snapshot", "actor_id": self.actor_id,
+                        "actors": [{
+                            "id": self.actor_id, "subkind": subkind,
+                            "state": "running" if started else "done",
+                            "turn": 0 if started else 1,
+                        }],
+                    }, ""))
             except (ProjectionError, KeyError, TypeError, ValueError):
                 return output + self.store.fail_native_projection(
                     self.studio_session_id, self.native_session_id, self.run_id,

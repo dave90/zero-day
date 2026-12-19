@@ -791,7 +791,9 @@ export default function App() {
                                 () =>
                                   parameter(
                                     "actor",
-                                    session?.config.execution_mode === "a"
+                                    session?.runtime === "native_codex"
+                                      ? "lead"
+                                      : session?.config.execution_mode === "a"
                                       ? "agent"
                                       : "orchestrator",
                                   ),
