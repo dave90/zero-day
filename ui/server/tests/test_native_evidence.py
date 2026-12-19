@@ -7,10 +7,11 @@ import shutil
 
 import pytest
 
+from zero.orchestrator.ownership import WorkspaceOwnership
 from zero.runtime.journal import RuntimeJournal
 from zero_web.artifacts import artifact, inventory
 from zero_web.native_evidence import NativeEvidenceMirror
-from zero_web.sessions import Worker
+from zero_web.sessions import Manager, Worker
 from zero_web.storage import Store
 
 
@@ -161,3 +162,43 @@ async def test_native_worker_pump_mirrors_new_actor_evidence_while_running(tmp_p
     worker.native_stop.set()
     await worker.native_pump
     worker.native_journal.close()
+
+
+async def test_restart_recovers_final_actor_file_before_marking_run_stopped(tmp_path, monkeypatch):
+    store, engagement, session = _studio(tmp_path)
+    worker = Worker(store, session["id"], scripted=False)
+    actor = _actor_source(worker.native_run_root())
+    (actor / "evidence" / "final.txt").write_text("last trace")
+    manager = Manager(store)
+
+    async def docker(*_args):
+        return 0, ""
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    await manager.reconcile_native()
+    snapshot = store.session(session["id"])
+    assert snapshot["snapshot"]["lifecycle"] == "interrupted"
+    assert snapshot["snapshot"]["effective"]["cleanup_verified"] is True
+    assert snapshot["history_path"]
+    files = inventory(store, engagement["id"], session["id"])
+    assert any(item["path"].endswith("/lead/evidence/final.txt") and item["sealed"]
+               for item in files)
+
+
+async def test_restart_waits_for_orphaned_native_worker_lock(tmp_path, monkeypatch):
+    store, _engagement, session = _studio(tmp_path)
+    manager = Manager(store)
+    calls = []
+
+    async def docker(*args):
+        calls.append(args)
+        return 0, ""
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    owner_dir = store.root / "native-runs" / f"{session['id']}-owner"
+    with WorkspaceOwnership(owner_dir):
+        await manager.reconcile_native()
+    assert not calls
+    assert store.session(session["id"])["snapshot"]["lifecycle"] == "stopping"
+    assert await manager.ensure_native_cleanup(store.session(session["id"]))
+    assert calls

@@ -229,6 +229,8 @@ async def delete_engagement(request):
                     await worker.close()
                 elif worker.tasks:
                     await asyncio.gather(*worker.tasks, return_exceptions=True)
+            if not await manager.ensure_native_cleanup(session):
+                return JSONResponse({"error": "Native Docker cleanup could not be verified"}, 409)
         from zero.orchestrator.ownership import WorkspaceOwnership
 
         parent = store.root / "engagements"
@@ -237,7 +239,7 @@ async def delete_engagement(request):
         native_paths = [
             native_parent / name
             for session in sessions if session.get("runtime") == "native_codex"
-            for name in (session["id"], f"{session['id']}-host")
+            for name in (session["id"], f"{session['id']}-host", f"{session['id']}-owner")
         ]
         if native_parent.is_symlink() or any(item.is_symlink() for item in native_paths):
             return JSONResponse({"error": "Native run path is a symlink"}, 409)
@@ -377,6 +379,9 @@ async def begin_session(request, data, *, replay_path=None):
             return JSONResponse(prior)
         row = store.engagement(eid)
         if row["session_id"]:
+            old = store.session(row["session_id"])
+            if old.get("runtime") == "native_codex" and not await manager.ensure_native_cleanup(old):
+                return JSONResponse({"error": "Native Docker cleanup could not be verified"}, 409)
             old = store.session(row["session_id"])
             if old["snapshot"]["lifecycle"] not in TERMINAL:
                 return JSONResponse(

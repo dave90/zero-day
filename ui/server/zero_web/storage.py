@@ -70,7 +70,10 @@ def project(state: dict, event: dict) -> dict:
             if msg["id"] == event["message_id"]:
                 msg["complete"] = True
     elif kind in {"approval_prompt", "ask_user", "plan_checkpoint"}:
-        rid = p.get("call_id") or p.get("ask_id") or p.get("request_id")
+        # Native operator questions carry both IDs: ask_id routes the reply,
+        # while call_id binds it to the exact reviewed action.
+        rid = (p.get("ask_id") or p.get("request_id") or p.get("call_id")) if kind == "ask_user" \
+            else (p.get("call_id") or p.get("ask_id") or p.get("request_id"))
         state["interactions"][rid] = {**p, "id": rid, "kind": kind, "actor_id": event["actor_id"]}
     elif kind == "interaction_resolved":
         state["interactions"].pop(p["request_id"], None)

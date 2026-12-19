@@ -19,6 +19,46 @@ from zero_web.sessions import Manager, Worker
 from zero_web.storage import Store
 
 
+async def test_native_operator_reply_uses_question_id_with_exact_call(tmp_path, monkeypatch):
+    app = create_app(tmp_path / "studio", scripted=True)
+    store = app.state.store
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {"files_root": "zero_files"})
+    sid = session["id"]
+    store.annotate_session(sid, {"runtime": "native_codex"})
+    store.append(sid, {
+        "kind": "ask_user", "ask_id": "question-1", "call_id": "call-1",
+        "question": "Approve this action?", "options": ["Deny action", "Approve this action"],
+        "free_form": False,
+    })
+    assert "question-1" in store.session(sid)["snapshot"]["interactions"]
+    assert "call-1" not in store.session(sid)["snapshot"]["interactions"]
+
+    calls = []
+
+    class FakeWorker:
+        async def command(self, action, body):
+            calls.append((action, body))
+            return {"answered": True}
+
+    monkeypatch.setattr(app.state.manager, "worker", lambda _sid: FakeWorker())
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:4318",
+        ) as client:
+            health = (await client.get("/api/v1/health")).json()
+            client.headers["X-Zero-CSRF"] = health["csrf_token"]
+            reply = await client.post(
+                f"/api/v1/sessions/{sid}/questions/question-1",
+                json={"answer": "Approve this action", "call_id": "call-1",
+                      "idempotency_key": "answer-1"},
+            )
+            assert reply.status_code == 200, reply.text
+            assert not store.session(sid)["snapshot"]["interactions"]
+    assert calls == [("answer", {"answer": "Approve this action", "call_id": "call-1",
+                                  "idempotency_key": "answer-1", "request_id": "question-1"})]
+
+
 async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch):
     app = create_app(tmp_path / "studio", scripted=False)
 
@@ -65,6 +105,7 @@ async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch):
             assert session["target_routes"] == ["http://fixture.test:8080=127.0.0.1:8080"]
             app.state.store.append(session["id"], {
                 "kind": "runtime_state", "lifecycle": "closed", "activity": "idle",
+                "cleanup_verified": True,
             })
             downgrade = await client.post(url, json={
                 "config": cfg, "idempotency_key": "implicit-followup",
@@ -133,7 +174,9 @@ async def test_service_polls_lead_and_validator_after_lead_closes(tmp_path):
     worker.native_stop.set()
     await worker.native_pump
     worker.native_journal.close()
-    store.append(sid, {"kind": "runtime_state", "lifecycle": "closed", "activity": "idle"})
+    store.append(sid, {"kind": "runtime_state", "lifecycle": "closed", "activity": "idle",
+                       "cleanup_verified": True})
+    store.seal_path(sid, worker.seal_files(attack["id"], session["context"]))
     store.db.close()
     app = create_app(tmp_path / "studio", scripted=True)
     async with app.router.lifespan_context(app):
@@ -228,7 +271,8 @@ async def test_native_terminal_waits_for_verified_docker_cleanup(
         "--format", "{{.Names}}",
     )
     snapshot = store.session(sid)["snapshot"]
-    assert snapshot["lifecycle"] == ("closed" if cleanup_ok else "failed")
+    assert snapshot["lifecycle"] == ("closed" if cleanup_ok else "stopping")
+    assert snapshot["effective"]["cleanup_verified"] is cleanup_ok
     if cleanup_ok:
         assert snapshot["effective"]["scope_digest"] == "a" * 64
     else:
@@ -309,12 +353,17 @@ async def test_malformed_native_binding_still_cleans_run_labeled_actor(tmp_path,
     assert store.session(sid)["snapshot"]["lifecycle"] == "failed"
 
 
-async def test_service_restart_reconciles_stale_native_actor_before_serving(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prior_lifecycle", ["starting", "failed"])
+async def test_service_restart_reconciles_stale_native_actor_before_serving(
+    tmp_path, monkeypatch, prior_lifecycle,
+):
     store = Store(tmp_path / "studio")
     attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
     session = store.create_session(attack["id"], {"files_root": "zero_files"})
     sid = session["id"]
     store.annotate_session(sid, {"runtime": "native_codex"})
+    store.append(sid, {"kind": "runtime_state", "lifecycle": prior_lifecycle,
+                       "cleanup_verified": False})
     manager = Manager(store)
     assert store.session(sid)["snapshot"]["lifecycle"] == "stopping"
     name = "zero-native-012345abcdef"
@@ -330,6 +379,56 @@ async def test_service_restart_reconciles_stale_native_actor_before_serving(tmp_
     await manager.reconcile_native()
     assert calls[1] == ("rm", "-f", name)
     assert store.session(sid)["snapshot"]["lifecycle"] == "interrupted"
+
+
+async def test_unverified_native_cleanup_blocks_new_run_and_deletion(tmp_path, monkeypatch):
+    app = create_app(tmp_path / "studio", scripted=True)
+    store = app.state.store
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {"files_root": "zero_files"})
+    sid = session["id"]
+    store.annotate_session(sid, {"runtime": "native_codex"})
+    store.append(sid, {"kind": "runtime_state", "lifecycle": "failed",
+                       "cleanup_verified": False})
+    clean = False
+
+    async def docker(*_args):
+        return (0, "") if clean else (1, "")
+
+    async def preflight(_cfg, _scripted):
+        pass
+
+    async def start(_session):
+        pass
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    monkeypatch.setattr("zero_web.app.preflight", preflight)
+    monkeypatch.setattr(app.state.manager, "start", start)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:4318",
+        ) as client:
+            health = (await client.get("/api/v1/health")).json()
+            client.headers["X-Zero-CSRF"] = health["csrf_token"]
+            cfg = (await client.get("/api/v1/config-schema")).json()["defaults"]
+            cfg.update({"goal": "Read fixture", "backend": "codex"})
+            url = f"/api/v1/engagements/{attack['id']}"
+            start_url = url + "/sessions"
+            blocked_run = await client.post(start_url, json={
+                "config": cfg, "runtime": "legacy", "idempotency_key": "first",
+            })
+            assert blocked_run.status_code == 409
+            blocked_delete = await client.request("DELETE", url, json={
+                "confirm_name": "Fixture", "close_session": True,
+            })
+            assert blocked_delete.status_code == 409
+            assert store.session(sid)["snapshot"]["lifecycle"] == "stopping"
+            clean = True
+            started = await client.post(start_url, json={
+                "config": cfg, "runtime": "legacy", "idempotency_key": "second",
+            })
+            assert started.status_code == 201, started.text
+            assert store.session(sid)["snapshot"]["effective"]["cleanup_verified"] is True
 
 
 async def test_native_worker_ack_follows_journaled_container_start(tmp_path, monkeypatch):

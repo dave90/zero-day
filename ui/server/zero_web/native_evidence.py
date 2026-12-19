@@ -26,8 +26,9 @@ MAX_FILE_BYTES = 128 * 1024 * 1024
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
 SCAN_INTERVAL_SECONDS = 1.0
 _ACTOR_ID = re.compile(r"[A-Za-z0-9_-]{1,80}\Z")
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_SECURE_FD_SCAN = all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,8 @@ class NativeEvidenceMirror:
 
     def __init__(self, *, run_root: Path, work_root: Path, session_id: str,
                  actor_ids: tuple[str, ...]):
+        if not _SECURE_FD_SCAN or os.name == "nt":
+            raise ValueError("Native evidence needs no-follow directory descriptors")
         if not _ACTOR_ID.fullmatch(session_id):
             raise ValueError("native evidence needs a path-safe session ID")
         if not actor_ids or len(set(actor_ids)) != len(actor_ids) or any(

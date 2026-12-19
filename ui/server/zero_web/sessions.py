@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from zero.orchestrator.ownership import WorkspaceOwnership
 from zero.runtime.journal import RuntimeJournal
 from zero_web.native_bridge import NativeJournalStudioBridge
 from zero_web.native_evidence import NativeEvidenceMirror
@@ -352,6 +353,32 @@ class Worker:
                 self.native_evidence_error_reported = True
             return None
 
+    async def recover_native_files(self) -> None:
+        """Mirror the stopped actors and seal exactly this Studio session."""
+        session = self.store.session(self.sid)
+        if self.native_evidence is None:
+            max_validations = min(3, session["config"].get("max_total_subagents") or 3)
+            actors = ("lead", *(f"finding-validator-{i}"
+                                 for i in range(1, max_validations + 1)))
+            self.native_evidence = NativeEvidenceMirror(
+                run_root=self.native_run_root(),
+                work_root=self.store.work(session["engagement_id"]),
+                session_id=self.sid, actor_ids=actors,
+            )
+        summary = await self.sync_native_evidence(force=True)
+        if self.native_evidence_error_reported:
+            raise RuntimeError("Native evidence copy could not be verified")
+        if summary is not None and summary.skipped:
+            self.store.append(self.sid, {
+                "kind": "activity_line", "text":
+                f"Skipped {summary.skipped} unsafe or oversized native artifact(s)",
+            })
+        relative = await asyncio.to_thread(
+            self.seal_files, session["engagement_id"], session["context"],
+            session["config"]["files_root"],
+        )
+        self.store.seal_path(self.sid, relative)
+
     async def errors(self):
         while chunk := await self.process.stderr.read(4096):
             # Keep bounded diagnostics in memory, never duplicate raw model logs.
@@ -371,21 +398,27 @@ class Worker:
             finally:
                 assert self.native_journal is not None
                 self.native_journal.close()
-        summary = await self.sync_native_evidence(force=True)
-        if summary is not None and summary.skipped:
-            self.store.append(self.sid, {
-                "kind": "activity_line", "text":
-                f"Skipped {summary.skipped} unsafe or oversized native artifact(s)",
-            })
         native_clean = await self.cleanup_native_containers()
-        if not native_clean:
-            self.store.append(self.sid, {"kind": "runtime_error",
-                                         "error": "Native Docker cleanup could not be verified"})
-            self.store.append(self.sid, {"kind": "runtime_state", "lifecycle": "failed",
-                                         "activity": "idle"})
+        native_ready = native_clean
+        if native_clean and self.native:
+            try:
+                await self.recover_native_files()
+            except Exception as exc:
+                native_ready = False
+                self.store.append(self.sid, {"kind": "runtime_error",
+                                             "error": f"Native recovery failed: {exc}"})
+        if not native_ready:
+            if not native_clean:
+                self.store.append(self.sid, {"kind": "runtime_error",
+                                             "error": "Native Docker cleanup could not be verified"})
+            # A terminal state would let Studio replace/delete a run whose
+            # actor or artifacts are not yet accounted for.
+            self.store.append(self.sid, {"kind": "runtime_state", "lifecycle": "stopping",
+                                         "activity": "idle", "cleanup_verified": native_clean})
         elif (self.native_terminal_payload is not None
               and self.store.session(self.sid)["snapshot"]["lifecycle"] not in TERMINAL):
-            self.store.append(self.sid, self.native_terminal_payload)
+            self.store.append(self.sid, {**self.native_terminal_payload,
+                                         "cleanup_verified": True})
         for future in self.pending.values():
             if not future.done():
                 future.set_exception(ValueError(f"Worker exited ({code})"))
@@ -394,26 +427,28 @@ class Worker:
                 self.sid, {"kind": "runtime_error", "error": f"Worker exited unexpectedly ({code})"}
             )
         failed_at_startup = not self.ready and code != 0
-        if self.store.session(self.sid)["snapshot"]["lifecycle"] not in TERMINAL:
+        if native_ready and self.store.session(self.sid)["snapshot"]["lifecycle"] not in TERMINAL:
             self.store.append(
                 self.sid,
                 {
                     "kind": "runtime_state",
                     "activity": "idle",
+                    **({"cleanup_verified": True} if self.native else {}),
                     "lifecycle": (
-                        "failed" if failed_at_startup or not native_clean else
+                        "failed" if failed_at_startup else
                         "closed" if self.closing or code == 0 else "interrupted"
                     ),
                 },
             )
-        session = self.store.session(self.sid)
-        relative = await asyncio.to_thread(
-            self.seal_files,
-            session["engagement_id"],
-            session["context"],
-            session["config"]["files_root"],
-        )
-        self.store.seal_path(self.sid, relative)
+        if not self.native:
+            session = self.store.session(self.sid)
+            relative = await asyncio.to_thread(
+                self.seal_files,
+                session["engagement_id"],
+                session["context"],
+                session["config"]["files_root"],
+            )
+            self.store.seal_path(self.sid, relative)
 
     def seal_files(self, eid, context, files_root="zero_files", goal_id=None):
         # Only file copying leaves the event loop; SQLite stays on its owner thread.
@@ -470,30 +505,64 @@ class Manager:
         self.recover_native: list[str] = []
         for engagement in store.engagements():
             for session in store.sessions(engagement["id"]):
-                if session["snapshot"]["lifecycle"] not in TERMINAL:
-                    if session.get("runtime") == "native_codex":
-                        self.recover_native.append(session["id"])
-                        store.append(session["id"], {
-                            "kind": "runtime_state", "lifecycle": "stopping", "activity": "idle",
-                        })
-                    else:
-                        store.append(session["id"], {
-                            "kind": "runtime_state", "lifecycle": "interrupted",
-                            "activity": "idle",
-                        })
+                snapshot = session["snapshot"]
+                if (session.get("runtime") == "native_codex"
+                        and (snapshot["effective"].get("cleanup_verified") is not True
+                             or not session["history_path"])):
+                    self.recover_native.append(session["id"])
+                    store.append(session["id"], {
+                        "kind": "runtime_state", "lifecycle": "stopping", "activity": "idle",
+                        "cleanup_verified": snapshot["effective"].get("cleanup_verified") is True,
+                    })
+                elif snapshot["lifecycle"] not in TERMINAL:
+                    store.append(session["id"], {
+                        "kind": "runtime_state", "lifecycle": "interrupted",
+                        "activity": "idle",
+                    })
 
     async def reconcile_native(self) -> None:
         """Fence stale native runs before the restarted service accepts requests."""
         for sid in self.recover_native:
-            clean = await Worker(self.store, sid, self.scripted).cleanup_native_containers()
-            if not clean:
-                self.store.append(sid, {"kind": "runtime_error",
-                                        "error": "Native Docker cleanup could not be verified"})
-            self.store.append(sid, {
-                "kind": "runtime_state", "lifecycle": "interrupted" if clean else "failed",
-                "activity": "idle",
-            })
+            await self.ensure_native_cleanup(self.store.session(sid))
         self.recover_native.clear()
+
+    async def ensure_native_cleanup(self, session: dict) -> bool:
+        """Retry an unverified native teardown before replacing or deleting its run."""
+        if session.get("runtime") != "native_codex":
+            return True
+        sid = session["id"]
+        current = self.store.session(sid)
+        snapshot = current["snapshot"]
+        cleanup_verified = snapshot["effective"].get("cleanup_verified") is True
+        if cleanup_verified and current["history_path"]:
+            return True
+        worker = self.workers.get(sid)
+        if worker and worker.process and worker.process.returncode is None:
+            return False
+        recovery = Worker(self.store, sid, self.scripted)
+        owner_dir = self.store.root / "native-runs" / f"{sid}-owner"
+        try:
+            # An orphaned worker holds this lock until its model and Docker
+            # actors exit. Never declare cleanup while it could start a new one.
+            with WorkspaceOwnership(owner_dir):
+                clean = cleanup_verified or await recovery.cleanup_native_containers()
+                if not clean:
+                    raise RuntimeError("Native Docker cleanup could not be verified")
+                await recovery.recover_native_files()
+        except Exception as exc:
+            self.store.append(sid, {"kind": "runtime_error",
+                                    "error": f"Native recovery failed: {exc}"})
+            self.store.append(sid, {
+                "kind": "runtime_state", "lifecycle": "stopping", "activity": "idle",
+                "cleanup_verified": cleanup_verified,
+            })
+            return False
+        self.store.append(sid, {
+            "kind": "runtime_state", "activity": "idle", "cleanup_verified": True,
+            "lifecycle": (snapshot["lifecycle"] if snapshot["lifecycle"] in TERMINAL
+                          else "interrupted"),
+        })
+        return True
 
     def lock(self, eid: str):
         return self.locks.setdefault(eid, asyncio.Lock())

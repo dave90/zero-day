@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import uuid
 from pathlib import Path
 
+from zero.orchestrator.ownership import WorkspaceOwnership
 from zero.runtime.command_review import ActionProposal, ReviewVerdict
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_cli import NativeRunSettings, run_native_codex
@@ -31,6 +33,7 @@ async def main() -> int:
     run_id = first["run_id"]
     run_root = Path(first["native_run_root"])
     run_root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent_pid = os.getppid()
     cancel = asyncio.Event()
     bound = asyncio.Event()
     journal_path: Path | None = None
@@ -77,6 +80,14 @@ async def main() -> int:
         for _call_id, reply in operator_questions.values():
             if not reply.done():
                 reply.set_result(False)
+
+    async def watch_parent() -> None:
+        while not cancel.is_set():
+            if os.getppid() != parent_pid:
+                cancel.set()
+                deny_pending_questions()
+                return
+            await asyncio.sleep(0.25)
 
     async def commands() -> None:
         try:
@@ -128,8 +139,11 @@ async def main() -> int:
         review_timeout=min(90, cfg["llm_timeout"]),
         run_id=run_id, on_ready=on_ready, cancel_event=cancel,
     )
+    owner = WorkspaceOwnership(run_root.parent / f"{run_root.name}-owner")
+    owner.__enter__()
     run_task = asyncio.create_task(run_native_codex(settings, operator=ask_operator))
     command_task = asyncio.create_task(commands())
+    parent_task = asyncio.create_task(watch_parent())
     try:
         # A binding only means host setup succeeded. Wait for the lead's
         # journaled container start before acknowledging Studio startup.
@@ -202,6 +216,9 @@ async def main() -> int:
         await asyncio.gather(command_task, return_exceptions=True)
         if not run_task.done():
             await asyncio.gather(run_task, return_exceptions=True)
+        parent_task.cancel()
+        await asyncio.gather(parent_task, return_exceptions=True)
+        owner.__exit__(None, None, None)
 
 
 if __name__ == "__main__":
