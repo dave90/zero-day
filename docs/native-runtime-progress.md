@@ -62,6 +62,7 @@ single-agent or bounded orchestrated runs; legacy sessions remain available.
 | Inspected HTTPS target route | `codex/refactor-native-https-target` `92914bb`, `c3f0612` | `09d3082`, `571cb35`, `a3c73c1` | A host-owned temporary CA terminates target CONNECT, checks SNI/Host/path, and verifies the upstream certificate while dialing a pinned IP. Kali curl and Chromium reached a local HTTPS fixture while excluded paths/vhosts got zero upstream requests. Independent review found and fixed IP-literal clients' omitted SNI. A direct pinned read-only GET to the supplied Gruyere instance returned 200 and a sibling path 403; a separate Codex-only actor made one reviewed direct HTTPS GET with a scripted Command Validator in 15.04 seconds. No vulnerability was found or claimed. Opaque provider CONNECT remains a separate network boundary gap. |
 | Inspected Codex provider TLS route | `codex/refactor-provider-tls` `95527ca` | `5d1e309`, `6c304ee` | Provider CONNECT now terminates at the host CA, binds canonical CONNECT/SNI/decrypted Host, verifies upstream TLS on a pre-resolved public IP, and streams HTTP/1.1, SSE, and WebSocket responses. No opaque provider tunnel remains. Independent exact-head review found a stalled-send shutdown race; the amendment registers sockets before releasing the shutdown lock and bounds connect/write to 10 seconds. Focused unit and networkless Kali tests passed, and benign real Codex sessions kept two turns over the inspected provider route. |
 | Real Codex reviewer on exact HTTPS target | Current branch | Validation only | A separate real Codex Command Validator approved one read-only Kali Bash GET after the frozen scope allowed it. Host journal positions 17/18/19/22 record proposal, scope allowance, reviewer approval, and completed tool (exit 0). The gateway saw exactly one GET to the supplied Gruyere instance home; Codex reported 200 and `Gruyere: Home`. No finding was submitted; actor container was removed. |
+| Codex native blind regression adapter | `codex/refactor-native-regression` `61ee1db` | `e4dc139` | An opt-in seven-target runner starts the actual networkless Kali Codex flow and scores only host-confirmed findings against the existing blind matcher. It records incomplete startup, cancellation, cleanup, and missing native action separately from missed vulnerabilities. The scope omits ground-truth hints; SQLi lesson initialization is host-side. Independent exact-head review passed; a no-model two-container Docker check confirmed that loopback-published targets remain reachable through `host.docker.internal`. One local sqli-labs Codex pilot started but the lead declined offensive reconnaissance, yielding zero proposals and an incomplete result; matched baseline results remain pending. |
 
 ## Release gates
 
@@ -76,29 +77,33 @@ single-agent or bounded orchestrated runs; legacy sessions remain available.
 | Both provider configurations | This machine has no Claude Code CLI. Live validation used Codex only as requested. Claude support in the proposal is not verified. | Unverified |
 
 The rebuilt integrated `zero-sandbox:latest` image is
-`sha256:1e2bba59e9c384343b95335046f9380eb6f22e08b139ab1cf8fef78c0cc15123`
+`sha256:fc9948ac05278ae3b2e308650ec0ea1918965b43167eb26715d0dde5ad8bc1b8`
 (linux/arm64).
 No real BountyBench or blind-target baseline/candidate result sets have been
 saved in the comparison schema. The fixture pair is synthetic.
+The BountyBench native pilot is blocked on a reachable host-published route for
+its compose-only target origin and read-only staging of TASK.md, verifier
+files, and codebase into each actor. No BountyBench checkout was available in
+this workspace, so the unchanged BountyBench verifier has not been run.
 
 ## Latest integrated verification
 
-- Rebuilt `zero-sandbox:latest` to the image ID above after provider TLS
-  integration. The default `uv run --no-sync pytest -q --tb=short` suite passed
-  **1,055** unit and Docker tests; 55 live tests were deselected (140.56
-  seconds). Full-repo Ruff passed.
-- Studio backend passed 122 tests with one skip. Frontend Vitest passed 80
-  tests and the production build passed.
+- Rebuilt `zero-sandbox:latest` to the image ID above after the native blind
+  adapter integration. The default `uv run --no-sync pytest -q --tb=short`
+  suite passed **1,074** unit and Docker tests; 62 live tests were deselected
+  (143.45 seconds). Full-repo Ruff passed.
+- After the final native adapter integration, Studio backend passed 122 tests
+  with one skip. Frontend Vitest passed 80 tests and the production build passed.
 - The complete Playwright Chromium UI suite passed 22 tests. The native review,
   operator question, and orchestrated session screenshots were visually
-  inspected after provider integration; the latter shows separate native turn
+  inspected after the final integration; the latter shows separate native turn
   limits and one lead alongside pentester and validator status.
 - The inspected provider gateway passed an independent exact-head review, a
   networkless Kali TLS fixture, stalled-send cancellation regression, and
   benign two-turn real Codex sessions through provider TLS. No opaque provider
   CONNECT route remains in the native gateway.
 - The Codex-only read-only Gruyere home GET passed through the direct inspected
-  HTTPS target route and inspected provider route on the rebuilt standard image
+  HTTPS target route and inspected provider route on the preceding provider TLS image
   in 16.96 seconds. It used the exact supplied instance, a pinned target IP,
   pre-resolved public provider IPs, and a scripted Command Validator.
   The journal recorded the reviewed action; no candidate was submitted or
@@ -113,6 +118,11 @@ saved in the comparison schema. The fixture pair is synthetic.
   completed tool with exit code 0 at 22, and actor completion at 38. The
   gateway saw exactly one target GET; Codex reported 200 and `Gruyere: Home`.
   No finding was submitted, and no native actor container remained.
+- The first opt-in native blind pilot on local sqli-labs was incomplete in
+  20.49 seconds: the Codex lead declined offensive reconnaissance, returned
+  an empty dispatch plan, and made zero tool proposals. The runner saved an
+  incomplete observation and failed the test; neither the actor nor target
+  container remained. This measures current Codex behavior, not target coverage.
 
 ## Earlier local verification (before the Kali browser and adapter integration)
 

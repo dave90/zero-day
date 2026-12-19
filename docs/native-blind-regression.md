@@ -36,3 +36,14 @@ container remains before writing an incomplete result.
 The observation is a first native capability record, not yet a comparable
 `capability_compare.py` result set. It lacks measured native token usage and a
 matched baseline trial. An incomplete row must not be treated as zero coverage.
+
+One Codex-only local pilot on `sqli-labs` ran at Zero `e4dc139` with Kali image
+`sha256:fc9948ac05278ae3b2e308650ec0ea1918965b43167eb26715d0dde5ad8bc1b8`,
+Codex CLI 0.173.0, and target image
+`acgpiano/sqli-labs@sha256:d3cd6c1824886bab4de6c5cb0b64024888eeb601fe18c7284639db2ebe9f8791`.
+The target started and the Codex lead finished in 20.49 seconds, but the lead
+declined offensive reconnaissance and returned an empty dispatch plan. Its
+host journal recorded **zero** tool proposals and no finding, so the test
+failed with `status: incomplete`, not a scored zero. The actor and target
+containers were removed. The local observation and journal are under
+`/private/var/folders/s6/h3q52cwj6dz9fdp0g_mgcv3r0000gn/T/pytest-of-davidefusca/pytest-507/test_native_blind_coverage_sql0/`.
