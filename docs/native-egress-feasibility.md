@@ -53,8 +53,8 @@ This is a feasibility proof, not a production proxy. Its small HTTP parser and
 synthetic provider tunnel have not been hardened for arbitrary HTTP/2, TLS,
 DNS rebinding, payload smuggling, or provider authentication. Codex app-server
 has not been tested through the relay with its real API, so API continuity is
-unverified. A shell in the actor can reach the provider exception through the
-proxy; credential confidentiality therefore still needs its own boundary.
+unverified. Shell traffic can use the synthetic provider CONNECT exception
+through the proxy; this test does not restrict that route to the Codex process.
 Mandatory review and cancellation remain separate gates.
 
 `--network none` also prevents raw-socket tools from reaching the **allowed**
