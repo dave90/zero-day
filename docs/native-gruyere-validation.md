@@ -48,9 +48,9 @@ The earlier legacy `tests/e2e/test_live_gruyere.py` attempt also produced no
 tool calls or findings after multiple refusals. The new test avoids that
 legacy path's advisory path scope. Interactive `zero run` still does not route
 through the native supervisor; the dedicated `zero native-run` command and
-explicit native Studio sessions do. A real Codex Command Validator has not
-approved an in-scope target action, and the actor has not submitted a real
-Gruyere finding. These remain capability and release gaps.
+explicit native Studio sessions do. At that point a real Codex Command
+Validator had not approved an in-scope target action, and the actor had not
+submitted a real Gruyere finding.
 
 The newly integrated `zero native-run` single-agent flow was then exercised
 against the same supplied instance through the path-scoped HTTP alias and
@@ -90,3 +90,15 @@ Validator for that same read-only direct HTTPS goal. The actor completed with
 sent no tool proposal, so the reviewer made no decision and the gateway saw
 zero target GETs. This refusal occurred before the hook/reviewer path; it does
 not change the successful scripted-reviewer reachability result.
+
+After provider TLS inspection was integrated, a new Codex-only read-only turn
+used the exact HTTPS instance and a **separate real Codex Command Validator**.
+The host journal recorded one Bash proposal at position 17, deterministic
+scope allowance at 18, reviewer approval at 19, and completed native tool
+execution with exit code 0 at 22; the actor finished at 38. The gateway saw
+exactly one target GET to the supplied instance home and no other target path.
+Codex reported HTTP 200 and the title `Gruyere: Home`. The native actor
+container was removed. This demonstrates an in-scope target action through a
+working real reviewer; it submitted no finding and did not test a vulnerability.
+The private scratch journal is at
+`/private/tmp/zero-gruyere-real-review-5i_r40p5`.
