@@ -187,12 +187,16 @@ def test_snapshot_digest_and_hook_arguments_are_strict(tmp_path: Path):
     assert frozen_scope_from_snapshot(frozen.snapshot_path, frozen.digest).digest == frozen.digest
     with pytest.raises(ReviewError, match="digest changed"):
         frozen_scope_from_snapshot(frozen.snapshot_path, "wrong")
-    raw = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+    raw = {"hook_event_name": "PreToolUse", "tool_use_id": "tool-1", "tool_name": "Bash",
            "tool_input": {"command": "pwd"}}
     assert ActionProposal.from_hook(raw, actor_id="lead", cwd="/work",
                                     scope_digest=frozen.digest).tool == "Bash"
     with pytest.raises(ReviewError, match="arguments"):
         ActionProposal.from_hook({**raw, "tool_input": None}, actor_id="lead",
+                                 cwd="/work", scope_digest=frozen.digest)
+    with pytest.raises(ReviewError, match="tool_use_id"):
+        ActionProposal.from_hook({key: value for key, value in raw.items()
+                                  if key != "tool_use_id"}, actor_id="lead",
                                  cwd="/work", scope_digest=frozen.digest)
 
 

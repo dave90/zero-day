@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import uuid
@@ -20,7 +21,7 @@ from zero.runtime.command_review import (
 
 
 pytestmark = pytest.mark.docker
-IMAGE = "zero-sandbox:latest"
+IMAGE = os.environ.get("ZERO_REVIEW_TEST_IMAGE", "zero-sandbox:latest")
 SOCKET = "/tmp/zero-review/review.sock"
 
 
@@ -28,9 +29,14 @@ class AllowReviewer:
     def __init__(self, scope):
         self.scope = scope
         self.calls = 0
+        self.entered = asyncio.Event()
+        self.pause: asyncio.Event | None = None
 
     async def review(self, _proposal, _assessment):
         self.calls += 1
+        if self.pause is not None:
+            self.entered.set()
+            await self.pause.wait()
         return ReviewVerdict("approve", "synthetic in-scope review")
 
 
@@ -58,7 +64,7 @@ async def test_networkless_docker_hook_relay_allows_reviews_and_denies_outage(tm
     if not shutil.which("docker") or subprocess.run(
         ["docker", "image", "inspect", IMAGE], capture_output=True, check=False,
     ).returncode:
-        pytest.skip("build zero-sandbox:latest to run Docker review relay proof")
+        pytest.skip(f"build {IMAGE} to run Docker review relay proof")
     engagement = tmp_path / "engagement"
     engagement.mkdir()
     (engagement / "pentest.md").write_text(
@@ -77,11 +83,9 @@ async def test_networkless_docker_hook_relay_allows_reviews_and_denies_outage(tm
     reviewer = AllowReviewer(frozen)
     service = CommandReviewService(frozen, reviewer, ReviewAudit(audit_dir / "review.jsonl"))
     container = f"zero-review-probe-{uuid.uuid4().hex[:12]}"
-    source = Path(__file__).resolve().parents[2] / "src" / "zero"
     created = subprocess.run([
         "docker", "run", "-d", "--rm", "--name", container,
         "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=32m",
-        "--mount", f"type=bind,src={source},dst=/opt/zero/zero,readonly",
         "--mount", f"type=bind,src={visible},dst=/scope,readonly",
         "--entrypoint", "sleep", IMAGE, "120",
     ], capture_output=True, text=True, check=False)
@@ -99,6 +103,18 @@ async def test_networkless_docker_hook_relay_allows_reviews_and_denies_outage(tm
         assert allowed["hookSpecificOutput"]["permissionDecision"] == "allow"
         assert excluded["hookSpecificOutput"]["permissionDecision"] == "deny"
         assert reviewer.calls == 1
+        reviewer.pause = asyncio.Event()
+        pending = asyncio.create_task(_hook(container, frozen.digest, "Bash", {
+            "command": "pwd",
+        }))
+        await asyncio.wait_for(reviewer.entered.wait(), 10)
+        busy = await _hook(container, frozen.digest, "apply_patch", {
+            "patch": "*** Add File: /work/other.txt\n+harmless",
+        })
+        assert busy["hookSpecificOutput"]["permissionDecision"] == "deny"
+        reviewer.pause.set()
+        assert (await pending)["hookSpecificOutput"]["permissionDecision"] == "allow"
+        assert reviewer.calls == 2
         await bridge.aclose()
         unavailable = await _hook(container, frozen.digest, "apply_patch", {
             "patch": "*** Add File: /work/note.txt\n+harmless",
@@ -106,7 +122,7 @@ async def test_networkless_docker_hook_relay_allows_reviews_and_denies_outage(tm
         assert unavailable["hookSpecificOutput"]["permissionDecision"] == "deny"
         rows = [json.loads(line) for line in (audit_dir / "review.jsonl").read_text().splitlines()]
         assert [row["decision"] for row in rows if row["kind"] == "decision"] == [
-            "approve", "reject",
+            "approve", "reject", "approve",
         ]
     finally:
         await bridge.aclose()

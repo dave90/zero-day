@@ -209,6 +209,48 @@ async def test_review_hook_preflight_runs_before_thread_start(tmp_path: Path):
     ]
 
 
+async def test_failed_review_hook_preflight_stops_before_thread_start(tmp_path: Path):
+    transport = ScriptedTransport()
+
+    async def preflight(_current):
+        raise ValueError("review hook is not trusted")
+
+    session = CodexAppServerSession(transport, actor_id="lead", cwd=tmp_path,
+                                    hook_preflight=preflight)
+    events = [event async for event in session.stream_turn("Check", turn_id="zero-1")]
+    assert len(events) == 1 and events[0].kind == "turn_failed"
+    assert "review hook is not trusted" in events[0].payload["error"]
+    assert [method for method, _ in transport.calls] == ["initialize"]
+
+
+async def test_reviewed_stdio_start_enables_codex_hooks(tmp_path: Path, monkeypatch):
+    seen = []
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_eof()
+            self.stdin = self
+            self.returncode = 0
+
+        def close(self):
+            pass
+
+        async def wait(self):
+            return 0
+
+    async def fake_spawn(*argv, **kwargs):
+        seen.append((argv, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    transport = await CodexStdioTransport.start(tmp_path, enable_hooks=True)
+    await transport.aclose()
+    assert seen[0][0] == (
+        "codex", "app-server", "--listen", "stdio://", "--enable", "hooks",
+    )
+
+
 def test_decoder_drops_other_turns_and_fails_unknown_terminal_status():
     kwargs = {"actor_id": "lead", "turn_id": "zero-1", "provider_turn_id": "codex-1",
               "thread_id": "thread-1"}

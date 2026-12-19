@@ -9,6 +9,7 @@ from __future__ import annotations
 import socket
 import stat
 import sys
+import threading
 from pathlib import Path
 
 from zero.runtime.command_review import MAX_MESSAGE_BYTES
@@ -18,7 +19,8 @@ def _prepare_socket(path: Path) -> None:
     parent = path.parent
     if parent.exists():
         info = parent.stat()
-        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o711:
+        if (parent.is_symlink() or info.st_uid != 0
+                or stat.S_IMODE(info.st_mode) != 0o711):
             raise RuntimeError("review socket directory is not root-owned and private")
     else:
         parent.mkdir(mode=0o711)
@@ -28,28 +30,51 @@ def _prepare_socket(path: Path) -> None:
 
 def run(path: Path) -> None:
     _prepare_socket(path)
+    busy = threading.Lock()
+    stopped = threading.Event()
+
+    def forward(conn: socket.socket) -> None:
+        try:
+            with conn:
+                conn.settimeout(5)
+                request = conn.makefile("rb").readline(MAX_MESSAGE_BYTES + 1)
+                if not request or len(request) > MAX_MESSAGE_BYTES or not request.endswith(b"\n"):
+                    conn.sendall(b'{"decision":"reject","reason":"invalid proposal"}\n')
+                    return
+                sys.stdout.buffer.write(request)
+                sys.stdout.buffer.flush()
+                answer = sys.stdin.buffer.readline(MAX_MESSAGE_BYTES + 1)
+                if not answer or len(answer) > MAX_MESSAGE_BYTES or not answer.endswith(b"\n"):
+                    conn.sendall(b'{"decision":"reject","reason":"host review unavailable"}\n')
+                    stopped.set()
+                    return
+                conn.sendall(answer)
+        except (OSError, ValueError):
+            stopped.set()
+        finally:
+            busy.release()
+
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(str(path))
         path.chmod(0o666)  # The actor can connect, not replace the root-owned socket.
         listener.listen(16)
+        listener.settimeout(0.5)
         sys.stdout.buffer.write(b'{"kind":"ready"}\n')
         sys.stdout.buffer.flush()
         try:
-            while True:
-                conn, _ = listener.accept()
-                with conn:
-                    conn.settimeout(5)
-                    request = conn.makefile("rb").readline(MAX_MESSAGE_BYTES + 1)
-                    if not request or len(request) > MAX_MESSAGE_BYTES or not request.endswith(b"\n"):
-                        conn.sendall(b'{"decision":"reject","reason":"invalid proposal"}\n')
-                        continue
-                    sys.stdout.buffer.write(request)
-                    sys.stdout.buffer.flush()
-                    answer = sys.stdin.buffer.readline(MAX_MESSAGE_BYTES + 1)
-                    if not answer or len(answer) > MAX_MESSAGE_BYTES or not answer.endswith(b"\n"):
-                        conn.sendall(b'{"decision":"reject","reason":"host review unavailable"}\n')
-                        return
-                    conn.sendall(answer)
+            while not stopped.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except socket.timeout:
+                    continue
+                if not busy.acquire(blocking=False):
+                    with conn:
+                        try:
+                            conn.sendall(b'{"decision":"reject","reason":"review busy"}\n')
+                        except OSError:
+                            pass
+                    continue
+                threading.Thread(target=forward, args=(conn,), daemon=True).start()
         finally:
             path.unlink(missing_ok=True)
 

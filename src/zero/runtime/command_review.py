@@ -12,7 +12,6 @@ import json
 import os
 import re
 import stat
-import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
@@ -59,7 +58,7 @@ class ActionProposal:
             raise ReviewError("expected Codex PreToolUse")
         call_id = raw.get("tool_use_id")
         if not isinstance(call_id, str) or not call_id:
-            call_id = uuid.uuid4().hex
+            raise ReviewError("Codex tool_use_id is missing")
         value = cls(actor_id, call_id, "codex", raw.get("tool_name"),
                     raw.get("tool_input"), cwd, scope_digest)
         value.validate()
@@ -254,7 +253,12 @@ class ReviewAudit:
         data = (json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n").encode()
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, data)
+            remaining = memoryview(data)
+            while remaining:
+                written = os.write(fd, remaining)
+                if written <= 0:
+                    raise OSError("review audit write was incomplete")
+                remaining = remaining[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -334,7 +338,7 @@ class DockerExecReviewBridge:
             "docker", "exec", "-i", "--user", "0", self.container,
             "python3", "-m", "zero.runtime.codex_review_relay", self.socket_path,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL, limit=MAX_MESSAGE_BYTES + 1,
         )
         assert self.process.stdout is not None
         try:
@@ -378,4 +382,9 @@ class DockerExecReviewBridge:
                 self.process.kill()
                 await self.process.wait()
         if self._task is not None:
-            await self._task
+            if not self._task.done():
+                self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass

@@ -308,7 +308,7 @@ class CodexAppServerSession(AgentSession):
                 yield mapped
                 if mapped.kind in _TERMINAL:
                     return
-        except (AppServerError, OSError, TimeoutError) as exc:
+        except (AppServerError, OSError, TimeoutError, ValueError) as exc:
             yield AgentEvent("turn_failed", self.actor_id, turn_id, provider_turn_id,
                              self.thread_id or "", payload={"error": str(exc)})
         finally:

@@ -77,10 +77,10 @@ The rebuilt `zero-sandbox:latest` image produced the same three results on
 The probe found a statically linked Codex executable, observed that a missing
 `LD_PRELOAD` library did not stop it, and received `ENOSYS` from Landlock. It
 does not demonstrate an independent action boundary for Codex on this host.
-No guard from these probes was added to the runtime or Kali image. No native
-action path is enabled yet. The accepted Codex hook crash/timeout risk applies
-to a future opt-in native action mode. These OS probes do not establish
-fail-closed review, credential isolation, or network scope enforcement.
+No guard from these probes was added to the runtime or Kali image. CLI and
+Studio do not launch native actions yet. The accepted Codex hook crash/timeout
+risk will apply when the native action path is wired. These OS probes do not
+establish fail-closed review, credential isolation, or network scope enforcement.
 
 ## Normal-path command review, 2026-12-19
 
@@ -91,6 +91,8 @@ out-of-scope origins and unsupported native tools before model review. Valid
 model decisions are exactly `approve`, `reject`, or `ask_user`; only a proposal
 with an ambiguous parsed URL can ask the operator. Missing, malformed, or failed
 service decisions return an explicit denial while the hook is still running.
+The hook requires Codex's `tool_use_id` for per-call correlation; the live probe
+confirmed that the pinned app-server supplies it.
 The host review log records proposal digests, scope decisions, reviewer
 decisions, and final decisions, without raw arguments.
 
@@ -99,7 +101,17 @@ relay sends its request over host-controlled `docker exec -i` stdio to the host
 review service. This path works with `--network none`; a mounted host Unix socket
 failed on Docker Desktop (`ENOTSUP`). The no-model Docker test uses a synthetic
 reviewer and confirms allow, excluded-target deny, and service-outage deny in
-`zero-sandbox:latest` with this branch's source mounted read-only.
+the rebuilt `zero-hook-review:candidate` Kali image
+(`sha256:ecdd3de67a927db7c984f1c2224d91560d6e32edb6593e1c6350456f220643cc`).
+While one review occupies the stdio channel, the relay denies
+another proposal promptly instead of queuing it toward the provider hook
+timeout. This concurrent-denial case also passed the no-model Docker test;
+throughput beyond one pending review per relay has not been exercised.
+
+An opt-in host-side Codex 0.173.0 app-server run passed with `--enable hooks`:
+the trusted normal hook sent a `Bash` proposal to a local synthetic reviewer,
+received an explicit rejection, and the disposable marker stayed absent. This
+live probe uses a local test socket instead of the Docker relay.
 
 These are component proofs, not native production integration. CLI and Studio
 do not start this review service or hook. The feasibility JSONL is not the
