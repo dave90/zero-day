@@ -160,6 +160,8 @@ export interface Event {
 export interface Artifact {
   id: string;
   path: string;
+  actor_id?: string;
+  actor_source?: "work" | "evidence";
   size: number;
   modified_at: number;
   sealed: boolean;

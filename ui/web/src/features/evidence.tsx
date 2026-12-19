@@ -962,6 +962,7 @@ export function Workspace({
     idx === 7
       ? a.path.startsWith(".ralph_logs/") ||
         a.path.startsWith(".recordings/") ||
+        a.path.startsWith(".native_artifacts/") ||
         a.path.startsWith("goals/")
       : idx === 1
         ? a.path.startsWith(
@@ -1201,8 +1202,10 @@ export function Workspace({
                 <span>
                   <code>{a.path}</code>
                   <small>
-                    {a.sealed ? "Sealed historical artifact" : "Live artifact"}{" "}
-                    · {new Date(a.modified_at * 1000).toLocaleString()}
+                    {a.sealed ? "Sealed historical artifact" : "Live artifact"}
+                    {a.actor_id && ` · ${a.actor_id} /${a.actor_source}`}
+                    {" · "}
+                    {new Date(a.modified_at * 1000).toLocaleString()}
                   </small>
                 </span>
                 <span>{bytes(a.size)}</span>

@@ -52,6 +52,7 @@ def inventory(store: Store, eid: str, sid: str | None = None) -> list[dict]:
         ".ralph",
         ".ralph_logs",
         ".recordings",
+        ".native_artifacts",
         "goals",
         files_root,
     ):
@@ -70,16 +71,24 @@ def inventory(store: Store, eid: str, sid: str | None = None) -> list[dict]:
                     continue
                 rel = p.relative_to(root).as_posix()
                 stat = safe.stat()
-                out.append(
-                    {
-                        "id": hashlib.sha256(rel.encode()).hexdigest()[:24],
-                        "path": rel,
-                        "size": stat.st_size,
-                        "modified_at": stat.st_mtime,
-                        "sealed": root != store.work(eid),
-                        "session_id": sid,
-                    }
-                )
+                item = {
+                    "id": hashlib.sha256(rel.encode()).hexdigest()[:24],
+                    "path": rel,
+                    "size": stat.st_size,
+                    "modified_at": stat.st_mtime,
+                    "sealed": root != store.work(eid),
+                    "session_id": sid,
+                }
+                if rel.startswith(".native_artifacts/"):
+                    parts = rel.split("/", 4)
+                    if len(parts) != 5 or parts[3] not in {"work", "evidence"}:
+                        continue
+                    if sid and parts[1] != sid:
+                        continue
+                    item["session_id"] = parts[1]
+                    item["actor_id"] = parts[2]
+                    item["actor_source"] = parts[3]
+                out.append(item)
             except (OSError, ValueError):
                 continue
     return sorted(out, key=lambda a: a["path"])

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from zero.runtime.journal import RuntimeJournal
 from zero_web.native_bridge import NativeJournalStudioBridge
+from zero_web.native_evidence import NativeEvidenceMirror
 from zero_web.storage import Store, TERMINAL, identity
 
 
@@ -92,6 +93,8 @@ class Worker:
         self.native_shutdown_task: asyncio.Task | None = None
         self.native_terminal_payload: dict | None = None
         self.close_timeout = 120 if self.native else 18
+        self.native_evidence: NativeEvidenceMirror | None = None
+        self.native_evidence_error_reported = False
 
     def native_run_root(self) -> Path:
         return self.store.root / "native-runs" / self.sid
@@ -206,6 +209,7 @@ class Worker:
                     ):
                         session = self.store.session(self.sid)
                         run_id = data.get("run_id") or session["snapshot"]["run_id"]
+                        await self.sync_native_evidence(force=True)
                         relative = await asyncio.to_thread(
                             self.seal_files,
                             session["engagement_id"],
@@ -266,11 +270,18 @@ class Worker:
                 journal=journal, store=self.store, studio_session_id=self.sid,
                 native_session_id=native_sid, run_id=run_id, actor_id=actor_id,
             ) for actor_id, native_sid in actors.items()]
+            evidence = NativeEvidenceMirror(
+                run_root=self.native_run_root(),
+                work_root=self.store.work(session["engagement_id"]),
+                session_id=self.sid,
+                actor_ids=tuple(actors),
+            )
         except BaseException:
             journal.close()
             raise
         self.native_journal = journal
         self.native_bridges = bridges
+        self.native_evidence = evidence
         self.native_pump = asyncio.create_task(self.poll_native())
 
     async def poll_native(self) -> None:
@@ -289,6 +300,7 @@ class Worker:
                         if self.native_shutdown_task is None:
                             self.native_shutdown_task = asyncio.create_task(self.close())
                         return
+                await self.sync_native_evidence()
                 try:
                     await asyncio.wait_for(self.native_stop.wait(), timeout=0.2)
                 except TimeoutError:
@@ -327,6 +339,19 @@ class Worker:
         except OSError:
             return False
 
+    async def sync_native_evidence(self, *, force: bool = False):
+        if self.native_evidence is None:
+            return None
+        try:
+            return await asyncio.to_thread(self.native_evidence.sync, force=force)
+        except Exception as exc:
+            if not self.native_evidence_error_reported:
+                self.store.append(self.sid, {
+                    "kind": "runtime_error", "error": f"Native evidence copy failed: {exc}",
+                })
+                self.native_evidence_error_reported = True
+            return None
+
     async def errors(self):
         while chunk := await self.process.stderr.read(4096):
             # Keep bounded diagnostics in memory, never duplicate raw model logs.
@@ -346,6 +371,12 @@ class Worker:
             finally:
                 assert self.native_journal is not None
                 self.native_journal.close()
+        summary = await self.sync_native_evidence(force=True)
+        if summary is not None and summary.skipped:
+            self.store.append(self.sid, {
+                "kind": "activity_line", "text":
+                f"Skipped {summary.skipped} unsafe or oversized native artifact(s)",
+            })
         native_clean = await self.cleanup_native_containers()
         if not native_clean:
             self.store.append(self.sid, {"kind": "runtime_error",
@@ -391,7 +422,8 @@ class Worker:
         if goal_id:
             destination = destination / "goals" / goal_id
         destination.mkdir(parents=True, exist_ok=True)
-        for name in (".pentest", ".ralph", ".ralph_logs", ".recordings", "pentest.md", files_root):
+        for name in (".pentest", ".ralph", ".ralph_logs", ".recordings", "pentest.md",
+                     files_root):
             source = work / name
             if source.is_symlink() or not source.exists():
                 continue
@@ -399,6 +431,11 @@ class Worker:
                 shutil.copytree(source, destination / name, symlinks=True, dirs_exist_ok=True)
             else:
                 shutil.copy2(source, destination / name)
+        if self.store.session(self.sid).get("runtime") == "native_codex":
+            source = work / ".native_artifacts" / self.sid
+            if source.is_dir() and not source.is_symlink():
+                shutil.copytree(source, destination / ".native_artifacts" / self.sid,
+                                symlinks=True, dirs_exist_ok=True)
         override = os.environ.get("ZERO_LLM_LOG_DIR")
         if override:
             log_root = Path(override).expanduser().resolve() / "zero-studio" / eid / self.sid
