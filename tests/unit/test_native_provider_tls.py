@@ -218,6 +218,38 @@ def test_provider_upstream_tls_certificate_must_validate(proxy):
     assert server.visits == []
 
 
+def test_shutdown_interrupts_provider_send_without_waiting_for_write(proxy, monkeypatch):
+    gateway, server, _decisions = proxy
+    entered = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    original = http.client.HTTPSConnection.request
+
+    def paused_request(connection, *args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(connection, *args, **kwargs)
+
+    monkeypatch.setattr("zero.container.native_egress._PinnedHTTPSConnection.request",
+                        paused_request)
+    with _connect(gateway) as client:
+        client.sendall(b"GET /cancel HTTP/1.1\r\nHost: provider.test\r\n\r\n")
+        assert entered.wait(3)
+
+        def close_gateway():
+            gateway.close()
+            closed.set()
+
+        thread = threading.Thread(target=close_gateway, daemon=True)
+        thread.start()
+        try:
+            assert closed.wait(2), "shutdown waited for the stalled provider write"
+        finally:
+            release.set()
+            thread.join(timeout=5)
+    assert server.visits == []
+
+
 @pytest.mark.parametrize("path", ["/stream", "/stream-chunked"])
 def test_provider_sse_reaches_client_before_upstream_finishes(proxy, path):
     gateway, server, _decisions = proxy

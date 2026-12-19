@@ -234,8 +234,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         upstream_socket: socket.socket | None = None
         try:
             # Connect first; closing the gateway may win while this dial waits.
-            # Registration and the HTTP write share the shutdown lock, so a
-            # handler that registers late cannot reconnect and send afterward.
+            # Registration prevents a late dial from sending after shutdown.
             upstream.connect()
             upstream_socket = upstream.sock
             if upstream_socket is None:
@@ -324,9 +323,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
-        upstream = _PinnedHTTPSConnection(
-            origin, endpoint, server.upstream_tls_context, timeout=300,
-        )
+        upstream = _PinnedHTTPSConnection(origin, endpoint, server.upstream_tls_context)
         upstream_socket: socket.socket | None = None
         try:
             upstream.connect()
@@ -337,6 +334,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 self.connection, upstream, self.command, path, body, headers,
             ):
                 return
+            upstream_socket.settimeout(300)
             if websocket:
                 self._stream_provider_websocket(upstream_socket, server)
             else:
@@ -684,7 +682,7 @@ class ScopeGateway(ThreadingHTTPServer):
         self, client: socket.socket, upstream: http.client.HTTPConnection,
         method: str, path: str, body: bytes, headers: dict[str, str],
     ) -> bool:
-        """Register both sockets and send only before shutdown takes the lock."""
+        """Register both sockets before sending, so shutdown can interrupt a write."""
         upstream_socket = upstream.sock
         if upstream_socket is None:
             raise OSError("upstream socket is not connected")
@@ -692,8 +690,10 @@ class ScopeGateway(ThreadingHTTPServer):
             if self._closing:
                 return False
             self._tunnels.update((client, upstream_socket))
-            upstream.request(method, path, body=body or None, headers=headers)
-            return True
+        # A write can stall. Closing the registered socket interrupts it;
+        # retaining the closed socket in upstream prevents a late reconnect.
+        upstream.request(method, path, body=body or None, headers=headers)
+        return True
 
     def is_closing(self) -> bool:
         with self._tunnels_lock:
