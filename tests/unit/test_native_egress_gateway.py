@@ -1,0 +1,112 @@
+"""Frozen routing and CONNECT shutdown checks for the candidate host gateway."""
+from __future__ import annotations
+
+import socket
+import threading
+
+import pytest
+
+from zero.container.egress_relay import _Relay
+from zero.container.native_egress import GatewayEndpoint, ScopeGateway
+from zero.orchestrator.frozen_scope import Origin, ScopeError, freeze_pentest_md
+
+
+def _frozen(tmp_path, *, allow: str = "http://allowed.test:8080"):
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        '# Scope\n```zero-scope\n{"version":1,"allow":["' + allow +
+        '"],"exclude":[]}\n```\n'
+    )
+    return freeze_pentest_md(engagement, tmp_path / "snapshot")
+
+
+def test_gateway_uses_canonical_scope_origin_and_rejects_snapshot_edit(tmp_path):
+    frozen = _frozen(tmp_path)
+    route = {Origin("http", "allowed.test", 8080): GatewayEndpoint("127.0.0.1", 8080)}
+    gateway = ScopeGateway(frozen, route)
+    try:
+        assert gateway.http_route("http://ALLOWED.TEST:8080/path") == route[
+            Origin("http", "allowed.test", 8080)
+        ]
+        assert gateway.http_route("http://allowed.test:9090/path") is None
+        assert gateway.http_route("http://127.0.0.1:8080/path") is None
+    finally:
+        gateway.close()
+    frozen.snapshot_path.chmod(0o600)
+    frozen.snapshot_path.write_text("changed")
+    with pytest.raises(ScopeError, match="snapshot"):
+        ScopeGateway(frozen, route)
+
+
+def test_provider_route_cannot_override_a_scoped_target(tmp_path):
+    frozen = _frozen(tmp_path, allow="https://provider.test:443")
+    origin = Origin("https", "provider.test", 443)
+    with pytest.raises(ScopeError, match="override"):
+        ScopeGateway(
+            frozen, {origin: GatewayEndpoint("127.0.0.1", 443)},
+            {origin: GatewayEndpoint("127.0.0.1", 8443)},
+        )
+    with pytest.raises(ScopeError, match="pinned IP"):
+        ScopeGateway(frozen, {origin: GatewayEndpoint("provider.test", 443)})
+
+
+def test_container_relay_releases_socket_after_both_directions_close():
+    relay = _Relay(18080)
+    client, peer = socket.socketpair()
+    try:
+        relay.clients[7] = client
+        relay._mark_closed(7, from_host=False)
+        assert 7 in relay.clients
+        relay._mark_closed(7, from_host=True)
+        assert relay.clients == {}
+        peer.settimeout(1)
+        assert peer.recv(1) == b""
+    finally:
+        client.close()
+        peer.close()
+
+
+def test_coalesced_connect_payload_survives_and_gateway_close_ends_tunnel(tmp_path):
+    frozen = _frozen(tmp_path)
+    route = {Origin("http", "allowed.test", 8080): GatewayEndpoint("127.0.0.1", 8080)}
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    received: list[bytes] = []
+    ended = threading.Event()
+
+    def provider() -> None:
+        connection, _address = listener.accept()
+        with connection:
+            received.append(connection.recv(4))
+            connection.sendall(b"PONG")
+            connection.settimeout(3)
+            assert connection.recv(1) == b""
+            ended.set()
+
+    thread = threading.Thread(target=provider, daemon=True)
+    thread.start()
+    gateway = ScopeGateway(
+        frozen, route,
+        {Origin("https", "provider.test", 443):
+         GatewayEndpoint("127.0.0.1", listener.getsockname()[1])},
+    ).start()
+    try:
+        client = socket.create_connection(("127.0.0.1", gateway.port), timeout=3)
+        with client:
+            client.settimeout(3)
+            client.sendall(b"CONNECT provider.test:443 HTTP/1.1\r\n"
+                           b"Host: provider.test:443\r\n\r\nPING")
+            data = bytearray()
+            while b"PONG" not in data:
+                data.extend(client.recv(4096))
+            assert b"200 Connection Established" in data
+            assert received == [b"PING"]
+            gateway.close()
+            assert client.recv(1) == b""
+        assert ended.wait(2)
+    finally:
+        gateway.close()
+        listener.close()
+        thread.join(timeout=5)

@@ -49,13 +49,44 @@ mount. It is for untrusted **egress bytes only**; command-review decisions
 need a distinct channel and host parser. The current native runtime does not
 start this relay or use this proxy.
 
-This is a feasibility proof, not a production proxy. Its small HTTP parser and
-synthetic provider tunnel have not been hardened for arbitrary HTTP/2, TLS,
-DNS rebinding, payload smuggling, or provider authentication. Codex app-server
-has not been tested through the relay with its real API, so API continuity is
-unverified. Shell traffic can use the synthetic provider CONNECT exception
-through the proxy; this test does not restrict that route to the Codex process.
-Mandatory review and cancellation remain separate gates.
+## Reusable candidate modules
+
+`zero.container.native_egress.ScopeGateway` now accepts a verified frozen
+`pentest.md` snapshot, a pinned literal-IP route for each non-excluded allowed
+origin, and separate explicit HTTPS provider CONNECT routes. It rejects route
+overlap and scope-snapshot edits. `DockerExecEgressRelay` starts a root-owned
+`zero.container.egress_relay` process through `docker exec -i`; the untrusted
+actor keeps UID 10001 and `--network none`. Stdio frames carry opaque egress
+bytes only. Closing the gateway shuts down active CONNECT tunnels, and both
+relay ends remove closed stream sockets.
+
+The candidate image `zero-native-egress-runtime:candidate`
+(`sha256:6dd7ceabde2b966447b8800fc8c248d1714afca3507a15f9e1b03dd97dba0c9a`,
+linux/arm64) passed `tests/e2e/test_native_egress_runtime.py`: real curl and
+Playwright MCP traffic reached the allowed :8080 fixture; redirects,
+JavaScript, iframe, and direct navigation left the excluded :9090 fixture at
+zero requests. A focused unit probe sent CONNECT headers and payload in one
+write, received the payload upstream, then verified that gateway shutdown
+closed the tunnel.
+
+One harmless Codex app-server text turn also completed through the gateway in
+`tests/feasibility/test_codex_egress_gateway_live.py`. It used a disposable copy
+of the existing Codex login, an actor container with `--network none`, and
+explicit `chatgpt.com:443` / `api.openai.com:443` provider routes. It invoked no
+native tool and contacted no target. This demonstrates normal API continuity
+for that one authenticated Codex version and image on this host.
+
+This remains a candidate proxy. Target HTTP supports GET only and currently
+forwards no caller headers except the URL's Host, so authenticated HTTP browser
+requests may lose their cookies or authorization. Target routes need explicit
+pinned IPs. The parser and tunnel have not been hardened for
+arbitrary HTTP/2, request bodies, payload smuggling, provider authentication,
+or TLS SNI/authority binding. Provider routes can resolve DNS on each dial.
+The host frame reader serializes per-stream writes, so a stalled stream can
+delay others for up to its socket timeout. Shell traffic can use provider
+CONNECT exceptions; the gateway does not restrict them to the Codex process.
+Mandatory review and cancellation remain separate gates. No production
+launcher starts these modules yet.
 
 `--network none` also prevents raw-socket tools from reaching the **allowed**
 fixture. Browser and proxy-aware HTTP tools work, but CLI tools that cannot use

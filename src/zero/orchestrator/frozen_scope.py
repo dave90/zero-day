@@ -67,6 +67,11 @@ class ScopePolicy:
         return TargetDecision.OUT_OF_SCOPE
 
 
+def target_origin(url: str) -> Origin:
+    """Return the same canonical origin used by scope classification."""
+    return _parse_origin(url, allow_path=True)
+
+
 @dataclass(frozen=True, slots=True)
 class FrozenScope:
     text: str
