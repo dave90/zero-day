@@ -40,6 +40,7 @@ VALIDATION = json.dumps({"validation": {
 @dataclass
 class _Plan:
     candidates: int = 0
+    candidate_offset: int = 0
     texts: tuple[str, ...] = ()
     status: str = "completed"
     wait_gate: asyncio.Event | None = None
@@ -109,11 +110,12 @@ class _Supervisor:
             await asyncio.wait_for(self.plan.wait_gate.wait(), timeout)
         if not self.cancelled:
             for index in range(self.plan.candidates):
+                number = index + self.plan.candidate_offset
                 finding = Finding(
-                    title=f"Cross-account order read {index}",
+                    title=f"Cross-account order read {number}",
                     summary="Another account's order was returned",
-                    endpoint=f"/orders/{1041 + index}", method="GET", cwe="CWE-639",
-                    payload_shape=f"order {index}", evidence="Two account responses differ",
+                    endpoint=f"/orders/{1041 + number}", method="GET", cwe="CWE-639",
+                    payload_shape=f"order {number}", evidence="Two account responses differ",
                 )
                 self._emit("candidate_finding", turn_id,
                            {"finding": finding.model_dump(mode="json")}, index)
@@ -143,7 +145,8 @@ class _Supervisor:
         self.closed = True
 
 
-def _manager(tmp_path: Path, plans: dict[str, _Plan], *, max_total_actors: int = 0):
+def _manager(tmp_path: Path, plans: dict[str, _Plan], *, max_total_actors: int = 0,
+             max_concurrent: int = 1):
     _Supervisor.plans = plans
     _Supervisor.instances = []
     engagement = tmp_path / "engagement"
@@ -159,7 +162,7 @@ def _manager(tmp_path: Path, plans: dict[str, _Plan], *, max_total_actors: int =
         reviewer=reviewer, auth_source=auth,
         target_routes={Origin("http", "host.docker.internal", 8080):
                        GatewayEndpoint("127.0.0.1", 8080)},
-        max_concurrent=1, max_total_actors=max_total_actors,
+        max_concurrent=max_concurrent, max_total_actors=max_total_actors,
         turn_budgets={"lead": 1, "pentester": 1, "finding_validator": 1},
         supervisor_factory=_Supervisor,
     )
