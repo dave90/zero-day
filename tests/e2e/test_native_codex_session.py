@@ -18,9 +18,10 @@ from zero.container.native_egress import GatewayEndpoint
 from zero.container.browser import browser_paths
 from zero.container.native_layout import prepare_native_layout
 from zero.llm.agent_session import AgentEvent, AgentSession
-from zero.orchestrator.frozen_scope import Origin
+from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.journal import RuntimeJournal
+from zero.runtime.native_actor_manager import NativeActorManager
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
 
 
@@ -94,6 +95,22 @@ class _Reviewer(AgentSession):
 
     async def aclose(self) -> None:
         pass
+
+
+class _SerialReviewer(_Reviewer):
+    def __init__(self) -> None:
+        self.active = 0
+        self.peak = 0
+
+    async def stream_turn(self, prompt: str, *, turn_id: str) -> AsyncIterator[AgentEvent]:
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        try:
+            await asyncio.sleep(0.05)
+            async for event in super().stream_turn(prompt, turn_id=turn_id):
+                yield event
+        finally:
+            self.active -= 1
 
 
 class _FakeCodexSupervisor(NativeCodexSessionSupervisor):
@@ -202,3 +219,90 @@ async def test_reviewed_native_codex_session_round_trip_and_cancel(tmp_path: Pat
             assert subprocess.run(
                 ["docker", "container", "inspect", supervisor.name], capture_output=True,
             ).returncode != 0
+
+
+async def test_two_native_actors_have_separate_containers_and_writable_roots(tmp_path: Path):
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        "# Synthetic scope\n```zero-scope\n"
+        '{"version":1,"allow":["http://host.docker.internal:8080"],'
+        '"exclude":["http://host.docker.internal:9090"]}\n```\n',
+        encoding="utf-8",
+    )
+    reviewer_scope = freeze_pentest_md(engagement, tmp_path / "reviewer-scope")
+    auth_source = tmp_path / "fake-host-auth.json"
+    auth_source.write_text('{"synthetic":true}', encoding="utf-8")
+    routes = {Origin("http", "host.docker.internal", 8080):
+              GatewayEndpoint("127.0.0.1", 8080)}
+    with _Fixture(8080) as allowed, _Fixture(9090) as excluded:
+        with RuntimeJournal(tmp_path / "host-journal" / "events.sqlite3") as journal:
+            review_session = _SerialReviewer()
+            manager = NativeActorManager(
+                journal, engagement, tmp_path / "native-actors", image=IMAGE,
+                run_id="multi-actor", reviewer=CommandValidatorAgent(
+                    review_session, reviewer_scope,
+                ), auth_source=auth_source, target_routes=routes,
+                max_concurrent=2, max_total_actors=2,
+                turn_budgets={"lead": 1, "pentester": 1, "finding_validator": 1},
+                supervisor_factory=_FakeCodexSupervisor,
+                codex_binary="/usr/local/bin/fake-codex",
+            )
+            names: tuple[str, str] | None = None
+            try:
+                lead, pentester = await asyncio.gather(
+                    manager.start_actor("lead", "lead", timeout=45),
+                    manager.start_actor("pentester", "pentester-1", timeout=45),
+                )
+                names = (lead.container_name, pentester.container_name)
+                assert len(set(names)) == 2
+                assert lead.session_id != pentester.session_id
+                assert lead.scope_digest == pentester.scope_digest == manager.scope.digest
+                assert lead.work_dir.parent != pentester.work_dir.parent
+                assert lead.evidence_dir != pentester.evidence_dir
+                (lead.work_dir / "lead-only.txt").write_text("lead", encoding="utf-8")
+                (lead.evidence_dir / "lead-only.txt").write_text("lead", encoding="utf-8")
+                probe = subprocess.run([
+                    "docker", "exec", "--user", "10001:10001", pentester.container_name,
+                    "/bin/sh", "-c",
+                    "test ! -e /work/lead-only.txt && test ! -e /evidence/lead-only.txt",
+                ], capture_output=True, timeout=10)
+                assert probe.returncode == 0, probe.stderr[:300]
+                await asyncio.gather(
+                    manager.start_turn("lead", "review local fixture", turn_id="lead-turn"),
+                    manager.start_turn("pentester-1", "review local fixture",
+                                       turn_id="pentester-turn"),
+                )
+                terminals = await asyncio.gather(
+                    manager.wait_turn("lead", "lead-turn", timeout=30),
+                    manager.wait_turn("pentester-1", "pentester-turn", timeout=30),
+                )
+                assert [item["payload"]["status"] for item in terminals] == [
+                    "completed", "completed",
+                ]
+                assert (lead.work_dir / "reviewed-marker.txt").read_text() == "reviewed"
+                assert (pentester.work_dir / "reviewed-marker.txt").read_text() == "reviewed"
+                assert (lead.work_dir / "http-status.txt").read_text() == "403"
+                assert (pentester.work_dir / "http-status.txt").read_text() == "403"
+                assert sorted(allowed.visits) == ["/start", "/start"]
+                assert excluded.visits == []
+                assert review_session.peak == 1
+                assert review_session.active == 0
+                for handle in (lead, pentester):
+                    rows = journal.events_after(handle.session_id)
+                    assert all(row["event"]["actor_id"] == handle.actor_id for row in rows)
+                    kinds = [row["event"]["kind"] for row in rows]
+                    assert kinds.index("action_proposed") < kinds.index("scope_decision")
+                    assert kinds.index("scope_decision") < kinds.index("review_decision")
+                    assert kinds.index("review_decision") < kinds.index("agent_tool_observation")
+                    assert rows[-1]["event"]["kind"] == "actor_finished"
+                    assert rows[-1]["event"]["turn_id"] == (
+                        "lead-turn" if handle.role == "lead" else "pentester-turn"
+                    )
+            finally:
+                await manager.close()
+            assert names is not None
+            for name in names:
+                assert subprocess.run(
+                    ["docker", "container", "inspect", name], capture_output=True,
+                ).returncode != 0

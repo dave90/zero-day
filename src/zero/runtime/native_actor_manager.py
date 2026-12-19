@@ -1,0 +1,310 @@
+"""Host-owned candidate pool of isolated native Codex actor sessions.
+
+This composes one reviewed Kali supervisor per actor. It does not dispatch
+pentesters, choose finding validators, or run an orchestrator control loop.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import shutil
+import stat
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Literal, Mapping
+
+from zero.container.native_egress import GatewayEndpoint
+from zero.container.native_layout import NativeLayout, _validate_layout
+from zero.orchestrator.frozen_scope import FrozenScope, Origin, ScopeError, freeze_pentest_md
+from zero.runtime.command_review import CommandValidatorAgent
+from zero.runtime.journal import RuntimeJournal
+from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
+from zero.runtime.native_supervisor import NativeSessionError
+from zero.runtime.protocol import HostCommand, ProtocolError, _identifier
+
+
+ActorRole = Literal["lead", "pentester", "finding_validator"]
+_ROLES = frozenset({"lead", "pentester", "finding_validator"})
+SupervisorFactory = Callable[..., NativeCodexSessionSupervisor]
+
+
+class NativeActorManagerError(NativeSessionError):
+    """An actor identity, capacity, budget, or pool lifecycle check failed."""
+
+
+@dataclass(frozen=True, slots=True)
+class NativeActorHandle:
+    actor_id: str
+    role: ActorRole
+    session_id: str
+    run_id: str
+    scope_digest: str
+    work_dir: Path
+    evidence_dir: Path
+    container_name: str
+
+
+@dataclass(slots=True)
+class _ActorState:
+    handle: NativeActorHandle
+    supervisor: NativeCodexSessionSupervisor
+    status: Literal["starting", "running", "failed", "closed"] = "starting"
+    turns_started: int = 0
+    active_turn: str | None = None
+    cancelled_turns: set[str] = field(default_factory=set)
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    wait_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    close_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+class NativeActorManager:
+    """Bounded actor pool sharing one frozen scope and independent reviewer.
+
+    The caller owns the Command Validator session and RuntimeJournal lifecycle.
+    Finding validators are ordinary native actors with their own container and
+    budget; they never reuse the Command Validator's model session.
+    """
+
+    def __init__(
+        self, journal: RuntimeJournal, engagement_dir: Path, run_root: Path, *,
+        image: str, run_id: str, reviewer: CommandValidatorAgent,
+        auth_source: Path, target_routes: Mapping[Origin, GatewayEndpoint],
+        provider_routes: Mapping[Origin, GatewayEndpoint] | None = None,
+        max_concurrent: int, turn_budgets: Mapping[ActorRole, int],
+        max_total_actors: int = 0,
+        supervisor_factory: SupervisorFactory = NativeCodexSessionSupervisor,
+        codex_binary: str = "codex",
+    ) -> None:
+        try:
+            _identifier(run_id, "run_id")
+        except ProtocolError as exc:
+            raise ValueError("invalid native run ID") from exc
+        if type(max_concurrent) is not int or max_concurrent < 1:
+            raise ValueError("max_concurrent must be positive")
+        if type(max_total_actors) is not int or max_total_actors < 0:
+            raise ValueError("max_total_actors must be nonnegative")
+        if set(turn_budgets) != _ROLES or any(
+            type(value) is not int or value < 1 for value in turn_budgets.values()
+        ):
+            raise ValueError("turn_budgets needs a positive limit for every actor role")
+        engagement_dir = engagement_dir.resolve(strict=True)
+        run_root = run_root.resolve()
+        if (not engagement_dir.is_dir() or run_root.exists()
+                or run_root == engagement_dir or run_root in engagement_dir.parents
+                or engagement_dir in run_root.parents):
+            raise ScopeError("native manager root must be fresh and disjoint from engagement")
+        if journal.path.resolve().is_relative_to(run_root):
+            raise ValueError("host journal must be outside the native manager root")
+        run_root.mkdir(mode=0o700, parents=True)
+        if stat.S_IMODE(run_root.stat().st_mode) != 0o700:
+            raise ScopeError("native manager root must be private")
+        self.scope = freeze_pentest_md(engagement_dir, run_root / "scope")
+        if reviewer.scope.digest != self.scope.digest:
+            raise ValueError("Command Validator must use the frozen manager scope")
+        self.engagement_dir = engagement_dir
+        self.run_root = run_root
+        self.journal = journal
+        self.image = image
+        self.run_id = run_id
+        self.reviewer = reviewer
+        self.auth_source = auth_source
+        self.target_routes = dict(target_routes)
+        self.provider_routes = dict(provider_routes or {})
+        self.max_concurrent = max_concurrent
+        self.max_total_actors = max_total_actors
+        self.turn_budgets = dict(turn_budgets)
+        self.supervisor_factory = supervisor_factory
+        self.codex_binary = codex_binary
+        self._actors: dict[str, _ActorState] = {}
+        self._total_actors = 0
+        self._closing = False
+        self._lock = asyncio.Lock()
+        (run_root / "actors").mkdir(mode=0o700)
+
+    @property
+    def active_count(self) -> int:
+        return sum(actor.status != "closed" for actor in self._actors.values())
+
+    def actor(self, actor_id: str) -> NativeActorHandle:
+        return self._state(actor_id).handle
+
+    def _state(self, actor_id: str) -> _ActorState:
+        try:
+            return self._actors[actor_id]
+        except KeyError as exc:
+            raise NativeActorManagerError("unknown native actor") from exc
+
+    def _prepare_layout(self, actor_id: str) -> NativeLayout:
+        # Actor IDs never become path components. The manager's frozen snapshot
+        # is copied, so later edits to engagement/pentest.md cannot split scope.
+        token = hashlib.sha256(actor_id.encode()).hexdigest()[:24]
+        root = self.run_root / "actors" / token
+        root.mkdir(mode=0o700)
+        try:
+            work = root / "work"
+            evidence = root / "evidence"
+            snapshot_dir = root / "scope"
+            for directory in (work, evidence, snapshot_dir):
+                directory.mkdir(mode=0o700)
+            raw = self.scope.snapshot_path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != self.scope.digest:
+                raise ScopeError("manager frozen scope changed")
+            snapshot = snapshot_dir / f"{self.scope.digest}.md"
+            fd = os.open(snapshot, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+            with os.fdopen(fd, "wb") as output:
+                output.write(raw)
+                output.flush()
+                os.fsync(output.fileno())
+            fd = os.open(work / "pentest.md", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+            os.close(fd)
+            scope = FrozenScope(self.scope.text, self.scope.digest, self.scope.policy, snapshot)
+            layout = NativeLayout(self.engagement_dir, root, work, evidence, scope)
+            _validate_layout(layout)
+            return layout
+        except BaseException:
+            shutil.rmtree(root)
+            raise
+
+    async def start_actor(self, role: ActorRole, actor_id: str, *,
+                          timeout: float = 30) -> NativeActorHandle:
+        if role not in _ROLES:
+            raise NativeActorManagerError("unsupported native actor role")
+        try:
+            _identifier(actor_id, "actor_id")
+        except ProtocolError as exc:
+            raise NativeActorManagerError("invalid native actor ID") from exc
+        if actor_id.startswith("command-validator"):
+            raise NativeActorManagerError("Command Validator cannot be a native actor")
+        async with self._lock:
+            if self._closing:
+                raise NativeActorManagerError("native actor manager is closing")
+            if actor_id in self._actors:
+                raise NativeActorManagerError("actor ID was already used")
+            if self.active_count >= self.max_concurrent:
+                raise NativeActorManagerError("native actor concurrency limit reached")
+            if self.max_total_actors and self._total_actors >= self.max_total_actors:
+                raise NativeActorManagerError("native actor total limit reached")
+            layout = self._prepare_layout(actor_id)
+            session_id = "native-" + hashlib.sha256(
+                f"{self.run_id}:{actor_id}".encode(),
+            ).hexdigest()[:24]
+            try:
+                supervisor = self.supervisor_factory(
+                    self.journal, layout, image=self.image, session_id=session_id,
+                    run_id=self.run_id, actor_id=actor_id, reviewer=self.reviewer,
+                    auth_source=self.auth_source, target_routes=self.target_routes,
+                    provider_routes=self.provider_routes, codex_binary=self.codex_binary,
+                )
+            except BaseException:
+                shutil.rmtree(layout.run_root)
+                raise
+            handle = NativeActorHandle(
+                actor_id, role, session_id, self.run_id, self.scope.digest,
+                layout.work_dir, layout.evidence_dir, supervisor.name,
+            )
+            state = _ActorState(handle, supervisor)
+            self._actors[actor_id] = state
+            self._total_actors += 1
+        try:
+            await supervisor.start(timeout=timeout)
+        except BaseException:
+            try:
+                await supervisor.close()
+            except Exception:  # A surviving container keeps its capacity slot.
+                state.status = "failed"
+            else:
+                state.status = "closed"
+            state.ready.set()
+            raise
+        state.status = "running"
+        state.ready.set()
+        if self._closing:
+            await self.close_actor(actor_id)
+            raise NativeActorManagerError("manager closed during actor startup")
+        return handle
+
+    async def start_turn(self, actor_id: str, prompt: str, *, turn_id: str) -> HostCommand:
+        try:
+            _identifier(turn_id, "turn_id")
+        except ProtocolError as exc:
+            raise NativeActorManagerError("invalid native turn ID") from exc
+        if not isinstance(prompt, str) or not prompt:
+            raise NativeActorManagerError("native turn prompt must be nonempty text")
+        state = self._state(actor_id)
+        await state.ready.wait()
+        reserved = False
+        try:
+            async with state.turn_lock:
+                if self._closing or state.status != "running":
+                    raise NativeActorManagerError("native actor is not running")
+                if state.active_turn is not None:
+                    raise NativeActorManagerError("native actor already has an active turn")
+                if state.turns_started >= self.turn_budgets[state.handle.role]:
+                    raise NativeActorManagerError("native actor turn budget exhausted")
+                state.turns_started += 1
+                state.active_turn = turn_id
+                reserved = True
+                return await state.supervisor.start_turn(prompt, turn_id=turn_id)
+        except BaseException:
+            if reserved:
+                state.active_turn = None
+                await self.close_actor(actor_id)
+            raise
+
+    async def wait_turn(self, actor_id: str, turn_id: str, *, timeout: float = 30) -> dict:
+        state = self._state(actor_id)
+        await state.ready.wait()
+        async with state.wait_lock:
+            async with state.turn_lock:
+                if state.status != "running" or state.active_turn != turn_id:
+                    raise NativeActorManagerError("turn is not active for this actor")
+            event = await state.supervisor.wait_turn(turn_id, timeout=timeout)
+            async with state.turn_lock:
+                state.active_turn = None
+                if turn_id in state.cancelled_turns:
+                    # NativeCodexSessionSupervisor.wait_turn removes the container
+                    # before returning a cancelled terminal event.
+                    state.status = "closed"
+            return event
+
+    async def cancel_turn(self, actor_id: str, turn_id: str) -> HostCommand:
+        state = self._state(actor_id)
+        await state.ready.wait()
+        async with state.turn_lock:
+            if state.status != "running" or state.active_turn != turn_id:
+                raise NativeActorManagerError("turn is not active for this actor")
+            command = await state.supervisor.cancel_turn(turn_id)
+            state.cancelled_turns.add(turn_id)
+            return command
+
+    async def close_actor(self, actor_id: str) -> None:
+        state = self._state(actor_id)
+        await state.ready.wait()
+        async with state.close_lock:
+            if state.status == "closed":
+                return
+            async with state.turn_lock:
+                try:
+                    await state.supervisor.close()
+                except Exception:
+                    state.status = "failed"
+                    raise
+                state.status = "closed"
+                state.active_turn = None
+
+    async def close(self) -> None:
+        """Stop every actor, even if one teardown fails; retry failures later."""
+        async with self._lock:
+            self._closing = True
+            actor_ids = tuple(self._actors)
+        results = await asyncio.gather(
+            *(self.close_actor(actor_id) for actor_id in actor_ids),
+            return_exceptions=True,
+        )
+        failures = [result for result in results if isinstance(result, BaseException)]
+        if failures:
+            raise NativeActorManagerError(
+                f"could not close {len(failures)} native actor session(s)"
+            ) from failures[0]
