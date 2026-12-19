@@ -78,7 +78,7 @@ class NativeSessionSupervisor:
             "--mount", f"type=bind,src={layout.evidence_dir},dst=/evidence",
             "--mount", f"type=bind,src={layout.scope.snapshot_path},dst=/work/pentest.md,readonly",
             "-w", "/work", "--entrypoint", "/bin/sh", self.image,
-            "-c", "sleep 600",
+            "-c", "sleep infinity",
         ]
         try:
             if await _docker(*args, timeout=timeout):
