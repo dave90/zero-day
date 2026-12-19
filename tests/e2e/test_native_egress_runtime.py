@@ -62,6 +62,22 @@ class _Fixture(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self) -> None:
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.server.visits.append(self.path)
+        self.server.posts.append((self.path, dict(self.headers), body))
+        if self.server.server_port == 8080 and self.path == "/post-redirect":
+            self.send_response(302)
+            self.send_header("Location", EXCLUDED + "/post-redirected")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        response = b"allowed post" if self.server.server_port == 8080 else b"excluded post"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
     def log_message(self, *_args: object) -> None:
         pass
 
@@ -70,6 +86,7 @@ class _Server(ThreadingHTTPServer):
     def __init__(self, port: int) -> None:
         super().__init__(("127.0.0.1", port), _Fixture)
         self.visits: list[str] = []
+        self.posts: list[tuple[str, dict[str, str], bytes]] = []
 
     def __enter__(self):
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -115,6 +132,27 @@ async def test_baked_gateway_relay_curl_and_chromium_keep_exclusion_empty(tmp_pa
                 ok = _docker("exec", "--user", "10001:10001", name,
                              "curl", "-fsS", "--proxy", proxy, ALLOWED + "/curl")
                 assert ok.stdout == "allowed"
+                posted = _docker(
+                    "exec", "--user", "10001:10001", name,
+                    "curl", "-fsS", "--proxy", proxy, "-X", "POST",
+                    "-H", "Cookie: session=synthetic",
+                    "-H", "Authorization: Bearer synthetic",
+                    "-H", "Content-Type: application/json",
+                    "--data-binary", '{"item":1}', ALLOWED + "/submit",
+                )
+                assert posted.stdout == "allowed post"
+                path, headers, payload = allowed.posts[-1]
+                headers = {key.lower(): value for key, value in headers.items()}
+                assert (path, payload) == ("/submit", b'{"item":1}')
+                assert headers["cookie"] == "session=synthetic"
+                assert headers["authorization"] == "Bearer synthetic"
+                assert headers["content-type"] == "application/json"
+                denied_post_redirect = _docker(
+                    "exec", "--user", "10001:10001", name,
+                    "curl", "-sS", "--proxy", proxy, "-L", "--data-binary", "synthetic",
+                    "-o", "/dev/null", "-w", "%{http_code}", ALLOWED + "/post-redirect",
+                )
+                assert denied_post_redirect.stdout == "403"
                 denied = _docker("exec", "--user", "10001:10001", name,
                                  "curl", "-sS", "--proxy", proxy, "-L",
                                  "-o", "/dev/null", "-w", "%{http_code}", ALLOWED + "/redirect")
@@ -148,11 +186,11 @@ assert r.returncode != 0
                             "function": "() => new Promise(resolve => setTimeout(resolve, 800))",
                         })
                         await browser.call_tool("browser_navigate", {"url": EXCLUDED + "/browser"})
-                assert {"/curl", "/redirect", "/page"} <= set(allowed.visits)
+                assert {"/curl", "/submit", "/post-redirect", "/redirect", "/page"} <= set(allowed.visits)
                 denied_urls = {target for _method, target, accepted in decisions if not accepted}
-                assert {EXCLUDED + "/redirected", EXCLUDED + "/iframe",
+                assert {EXCLUDED + "/post-redirected", EXCLUDED + "/redirected", EXCLUDED + "/iframe",
                         EXCLUDED + "/javascript", EXCLUDED + "/browser"} <= denied_urls
-                assert excluded.visits == []
+                assert excluded.visits == [] and excluded.posts == []
                 assert relay.error is None
                 for _ in range(30):
                     if not relay.sockets:

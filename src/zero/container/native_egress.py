@@ -16,6 +16,7 @@ import select
 import socket
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Mapping
@@ -28,6 +29,13 @@ from zero.orchestrator.frozen_scope import (
 
 MAX_DATA = 64 * 1024
 MAX_FRAME = 100_000
+MAX_REQUEST_BODY = 1024 * 1024
+MAX_RESPONSE_BODY = 8 * 1024 * 1024
+REQUEST_READ_TIMEOUT = 10.0
+_HOP_BY_HOP = frozenset({
+    "connection", "proxy-connection", "keep-alive", "proxy-authorization",
+    "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade",
+})
 DecisionObserver = Callable[[str, str, bool], None]
 
 
@@ -50,12 +58,109 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     rbufsize = 0
 
     def do_GET(self) -> None:
+        self._forward_http()
+
+    def do_HEAD(self) -> None:
+        self._forward_http()
+
+    def do_POST(self) -> None:
+        self._forward_http()
+
+    def do_PUT(self) -> None:
+        self._forward_http()
+
+    def do_PATCH(self) -> None:
+        self._forward_http()
+
+    def do_DELETE(self) -> None:
+        self._forward_http()
+
+    def do_OPTIONS(self) -> None:
+        self._forward_http()
+
+    def handle_expect_100(self) -> bool:
+        # Reading a bounded body must happen before any upstream side effect.
+        # Refuse the optional handshake rather than accepting unbounded input.
+        self.send_error(417, "Expect: 100-continue is unsupported")
+        self.close_connection = True
+        return False
+
+    def _request_body(self) -> bytes | None:
+        if self.headers.get_all("Transfer-Encoding"):
+            self.send_error(501, "chunked request bodies are unsupported")
+            return None
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) > 1:
+            self.send_error(400, "duplicate Content-Length")
+            return None
+        if not lengths:
+            if self.command in {"POST", "PUT", "PATCH"}:
+                self.send_error(411, "Content-Length required")
+                return None
+            return b""
+        value = lengths[0].strip()
+        if not value.isascii() or not value.isdecimal():
+            self.send_error(400, "invalid Content-Length")
+            return None
+        try:
+            length = int(value)
+        except ValueError:
+            self.send_error(400, "invalid Content-Length")
+            return None
+        if length > MAX_REQUEST_BODY:
+            self.send_error(413, "request body exceeds limit")
+            return None
+        deadline = time.monotonic() + REQUEST_READ_TIMEOUT
+        body = bytearray()
+        while len(body) < length:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.send_error(408, "request body timed out")
+                return None
+            self.connection.settimeout(remaining)
+            try:
+                chunk = self.rfile.read(min(length - len(body), MAX_DATA))
+            except TimeoutError:
+                self.send_error(408, "request body timed out")
+                return None
+            if not chunk:
+                self.send_error(400, "incomplete request body")
+                return None
+            body.extend(chunk)
+        return bytes(body)
+
+    def _forward_headers(self, body: bytes) -> dict[str, str] | None:
+        nominated = {item.strip().lower()
+                     for value in self.headers.get_all("Connection", [])
+                     for item in value.split(",")}
+        excluded = _HOP_BY_HOP | nominated | {"host", "content-length", "expect"}
+        headers: dict[str, str] = {}
+        for name, value in self.headers.items():
+            key = name.lower()
+            if key in excluded:
+                continue
+            if key in headers:
+                self.send_error(400, "duplicate forwarded header")
+                return None
+            headers[key] = value
+        headers["host"] = urlsplit(self.path).netloc
+        if self.headers.get_all("Content-Length") or body or self.command in {"POST", "PUT", "PATCH"}:
+            headers["content-length"] = str(len(body))
+        return headers
+
+    def _forward_http(self) -> None:
         server: ScopeGateway = self.server
         self.close_connection = True
         endpoint = server.http_route(self.path)
-        server.observe("GET", self.path, endpoint is not None)
+        server.observe(self.command, self.path, endpoint is not None)
         if endpoint is None:
             self._deny()
+            return
+        body = self._request_body()
+        if body is None:
+            return
+        headers = self._forward_headers(body)
+        if headers is None:
             return
         parts = urlsplit(self.path)
         path = parts.path or "/"
@@ -65,17 +170,29 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         try:
             # The absolute URL, not an actor-supplied Host header, determines
             # both the physical dial and authority seen by the target.
-            upstream.request("GET", path, headers={"Host": parts.netloc})
+            upstream.request(self.command, path, body=body or None, headers=headers)
             response = upstream.getresponse()
-            body = response.read()
+            response_body = response.read(MAX_RESPONSE_BODY + 1)
+            if len(response_body) > MAX_RESPONSE_BODY:
+                self.send_error(502, "scoped response exceeds limit")
+                return
             self.send_response(response.status)
+            response_connection = {item.strip().lower()
+                                   for value in response.headers.get_all("Connection", [])
+                                   for item in value.split(",")}
+            response_excluded = _HOP_BY_HOP | response_connection | {"content-length"}
             for key, value in response.getheaders():
-                if key.lower() in {"content-type", "location", "set-cookie"}:
+                if key.lower() not in response_excluded:
                     self.send_header(key, value)
-            self.send_header("Content-Length", str(len(body)))
+            if self.command == "HEAD":
+                declared = response.getheader("Content-Length")
+                self.send_header("Content-Length", declared or "0")
+            else:
+                self.send_header("Content-Length", str(len(response_body)))
             self.end_headers()
-            self.wfile.write(body)
-        except OSError:
+            if self.command != "HEAD":
+                self.wfile.write(response_body)
+        except (OSError, http.client.HTTPException, ValueError):
             self.send_error(502, "scoped upstream unavailable")
         finally:
             upstream.close()
@@ -119,10 +236,6 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             server.unregister_tunnel(self.connection, upstream)
             upstream.close()
 
-    def do_POST(self) -> None:
-        self.server.observe("POST", self.path, False)
-        self._deny()
-
     def _deny(self) -> None:
         self.close_connection = True
         body = b"egress denied"
@@ -140,7 +253,7 @@ class ScopeGateway(ThreadingHTTPServer):
 
     Target routes must cover every non-excluded allowed origin exactly. Provider
     routes are separate explicit HTTPS CONNECT exceptions. Neither map is
-    writable by the actor container. Only GET and CONNECT are implemented.
+    writable by the actor container. Target HTTP methods use bounded bodies.
     """
 
     def __init__(

@@ -82,12 +82,23 @@ explicit `chatgpt.com:443` / `api.openai.com:443` provider routes. It invoked no
 native tool and contacted no target. This demonstrates normal API continuity
 for that one authenticated Codex version and image on this host.
 
-This remains a candidate proxy. Target HTTP supports GET only and currently
-forwards no caller headers except the URL's Host, so authenticated HTTP browser
-requests may lose their cookies or authorization. Target routes need explicit
-pinned IPs. The parser and tunnel have not been hardened for
-arbitrary HTTP/2, request bodies, payload smuggling, provider authentication,
-or TLS SNI/authority binding. Provider routes can resolve DNS on each dial.
+This remains a candidate proxy. Target HTTP now forwards GET, HEAD, POST, PUT,
+PATCH, DELETE, and OPTIONS to a pinned IP after classifying each absolute URL
+against the frozen exact-origin policy. Caller end-to-end headers, including
+Cookie and Authorization, pass through; the URL supplies Host, and hop-by-hop
+and proxy headers are removed. Request bodies are capped at 1 MiB with a
+10-second total read deadline, and responses at 8 MiB. The Docker fixture
+confirms an authenticated POST and POST redirect to excluded :9090, with zero
+requests at that fixture. Target routes still need explicit pinned IPs.
+Chunked requests and `Expect: 100-continue` are refused. The HTTP parser and
+tunnel have not been hardened against arbitrary HTTP/2, slow request headers,
+payload smuggling, provider authentication, or TLS SNI/authority mismatch.
+HTTPS target CONNECT carries opaque TLS bytes, so its destination IP/port is
+pinned but its encrypted Host/SNI is not checked. Provider routes can resolve
+DNS on each dial. Gateway `close()` terminates registered CONNECT tunnels but
+does not cancel an in-flight forwarded HTTP request; that request may finish
+upstream after `close()` returns. Host cancellation therefore cannot yet claim
+that all target HTTP traffic has stopped.
 The host frame reader serializes per-stream writes, so a stalled stream can
 delay others for up to its socket timeout. Shell traffic can use provider
 CONNECT exceptions; the gateway does not restrict them to the Codex process.
