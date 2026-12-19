@@ -179,24 +179,26 @@ test("Studio displays native review provenance and operator questions", async ({
   await page.screenshot({ path: "test-results/studio-native-review.png" });
 });
 
-test("a closed native session cannot silently restart on the legacy runtime", async ({ page }) => {
+test("a closed native session keeps native as the next-run choice", async ({ page }) => {
   const attack = {
     id: "native-one-shot-fixture", name: "Native one-shot fixture",
     target: "http://fixture.example:8080", archived: false, created_at: 1,
     context_revision: 1, session_id: "native-one-shot-session",
-    config: { backend: "codex", execution_mode: "a", goal: "Initial goal" },
+    config: { backend: "codex", execution_mode: "a", goal: "Initial goal",
+              swarm_size: 1, ralph: false, container: true },
     draft: "Follow up", view: "conversation",
   };
   const session = {
     id: attack.session_id, engagement_id: attack.id, config: attack.config,
     runtime: "native_codex", created_at: 1, run_id: "run-1",
-    context_revision: 1, context: "# Frozen scope", history_path: null,
+    target_routes: ["http://fixture.example:8080=127.0.0.1:8080"],
+    context_revision: 1, context: "# Frozen scope", history_path: "sealed",
     snapshot: {
       seq: 2, lifecycle: "closed", activity: "idle", run_id: "run-1",
       messages: [{ id: "lead-answer", role: "assistant", actor: "lead",
                    text: "Native answer", complete: true, timestamp: 1, run_id: "run-1" }],
       actors: {}, tools: {}, interactions: {}, native_activity: [], effective: {
-        runtime: "native_codex", execution_location: "container",
+        runtime: "native_codex", execution_location: "container", cleanup_verified: true,
       }, phase: "", error: "", findings: {},
     },
   };
@@ -220,10 +222,10 @@ test("a closed native session cannot silently restart on the legacy runtime", as
   });
   await page.goto(`/attacks/${attack.id}/conversation`);
   await expect(page.getByText("Native answer")).toBeVisible();
-  await expect(page.getByRole("textbox", { name: "Assessment goal or message" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Start assessment" })).toBeDisabled();
-  await expect(page.getByText(/Frozen scope and network routing/)).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Runtime for next session" })).toHaveValue("native_codex");
+  await expect(page.getByRole("textbox", { name: "Assessment goal or message" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Start assessment" })).toBeEnabled();
+  await expect(page.getByText(/The next session will run native Codex in Kali/)).toBeVisible();
   await expect(page.getByText(/Scope is advisory/)).toHaveCount(0);
-  await page.keyboard.press("Enter");
   expect(starts).toBe(0);
 });

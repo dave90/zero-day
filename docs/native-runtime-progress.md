@@ -55,6 +55,7 @@ single-agent run; legacy sessions remain available.
 | Studio native single-agent service route | `codex/refactor-studio-native` | `771d37a`, `a36169b` | Studio's explicit API route starts a networkless Kali Codex lead, projects the host journal and trusted finding records, and closes the session. A real Codex smoke approved two harmless shell actions through the separate real Command Validator; no target request was made. |
 | Studio operator escalation | Current branch | `bdd76e9`, `106eb2f` | A versioned worker answer binds a generated question ID to the exact reviewed call ID. API projection and browser display/answer tests cover the path. Cancel, close and EOF deny pending questions. |
 | Studio native lifecycle and artifact recovery | `codex/refactor-studio-native` `11fe49d`; `codex/refactor-native-evidence-studio` `9504505` | `d9d9ade`, `8925f04`, `106eb2f`, `676a92c`, `44cb73f` | Studio verifies run-labeled Docker cleanup before terminal state, fences late-start workers, replays committed native journal rows after restart, and mirrors bounded actor `/work` and `/evidence` files into sealed history. Independent review found the cleanup, operator-ID, and restart gaps; focused regressions now pass. |
+| Studio native runtime controls | `codex/refactor-native-ui-selection` `289deeb` | `0c59d0a` | Create-and-run and next-session forms explicitly select native Codex and pinned routes. A closed native session defaults to native with its previous routes; switching to legacy is explicit. Integrated frontend Vitest 80, Studio backend 98, production build, and all 21 Chromium browser tests passed; native start screenshot inspected. |
 
 ## Release gates
 
@@ -90,6 +91,10 @@ saved in the comparison schema. The fixture pair is synthetic.
   image in 22.38 seconds. It used the exact supplied instance through the
   GET-only relay and a scripted Command Validator. This is a reachability
   check; no vulnerability was found or claimed.
+- After the Studio selector integration, the backend suite passed 98 tests with
+  one skip, frontend Vitest passed 80 tests, and the frontend production build
+  passed. The complete Chromium browser suite passed 21/21 tests in 28.4
+  seconds. The native operator and next-session screenshots were inspected.
 
 ## Earlier local verification (before the Kali browser and adapter integration)
 

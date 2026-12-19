@@ -21,11 +21,14 @@ for every allowed origin in the frozen `zero-scope` block:
 Send this body to `POST /api/v1/engagements/{id}/sessions` with the usual CSRF
 header. The JSON example shows the required configuration fields; a real call
 must include the complete versioned `config` from `/api/v1/config-schema`.
-The frontend does not yet offer controls for choosing this runtime or entering
-the pinned routes. The selection applies to this session, not every later run
-in the attack workspace. The native session composer is disabled after launch.
-A later session request must explicitly choose its runtime; omitting the runtime
-after a native session is rejected rather than silently starting legacy mode.
+The **Create attack and run** form and the next-session composer offer an
+explicit native runtime choice and pinned route inputs. A closed native
+session defaults to native for its next session and retains the prior routes;
+choosing the current Zero runtime is explicit. The selection applies to one
+session, not every later run in the attack workspace. A running native session
+accepts one goal. A later API request must explicitly choose its runtime;
+omitting it after a native session is rejected rather than silently starting
+legacy mode.
 
 The service starts a separate host worker. That worker invokes the native
 Codex runner, which freezes `pentest.md`, starts one networkless Kali actor at a
@@ -37,9 +40,14 @@ acknowledges only after a journaled Kali container start; worker exit drains
 the remaining rows before closing the Studio run. Each actor has a run-owned
 Docker label before startup reaches the journal. Studio verifies removal of
 labeled actors before publishing a terminal lifecycle; a restarted service
-reconciles incomplete native runs before serving requests. A service refresh
-reopens the saved snapshot and native cursors. Deleting the attack removes its
-owned native run and journal directories after worker teardown.
+fences incomplete native runs before serving requests. Recovery waits for an
+owned worker's journal drain, or for an orphaned worker lock to release. It
+then removes labeled containers, replays committed journal rows from durable
+cursors, mirrors final actor files, and seals history. A failed check leaves
+the session `stopping` and blocks replacement or deletion until a later retry
+succeeds. A service refresh reopens the saved snapshot and native cursors.
+Deleting the attack removes its owned native run, journal, and lock directories
+after worker teardown.
 
 This route is one-shot. Follow-up messages, orchestrated mode, Swarm, Ralph,
 Claude, and HTTPS path-scoped targets are not supported by this Studio selector.
