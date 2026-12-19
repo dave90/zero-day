@@ -1,0 +1,160 @@
+"""Native Codex startup rollback and untrusted tool telemetry."""
+from __future__ import annotations
+
+import stat
+from pathlib import Path
+from typing import AsyncIterator
+
+import pytest
+
+from zero.container.native_egress import GatewayEndpoint
+from zero.container.native_layout import prepare_native_layout
+from zero.llm.agent_session import AgentEvent, AgentSession
+from zero.orchestrator.frozen_scope import Origin
+from zero.runtime.command_review import CommandValidatorAgent
+from zero.runtime.journal import RuntimeJournal
+from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
+from zero.runtime.native_supervisor import NativeSessionError
+from zero.runtime.native_worker import NativeSessionWorker
+from zero.runtime.protocol import HostCommand, HostEvent
+
+
+class _Agent(AgentSession):
+    @property
+    def actor_id(self) -> str:
+        return "command-validator-test"
+
+    async def stream_turn(self, _prompt: str, *, turn_id: str) -> AsyncIterator[AgentEvent]:
+        yield AgentEvent("tool_started", self.actor_id, turn_id, "provider-turn", "thread",
+                         item_id="app-item", payload={"item": {
+                             "id": "app-item", "type": "commandExecution",
+                             "command": "secret argument",
+                         }})
+        yield AgentEvent("tool_completed", self.actor_id, turn_id, "provider-turn", "thread",
+                         item_id="app-item", payload={"item": {
+                             "id": "app-item", "type": "commandExecution", "exitCode": 0,
+                             "aggregatedOutput": "secret output",
+                         }})
+        yield AgentEvent("turn_completed", self.actor_id, turn_id, "provider-turn", "thread")
+
+    async def cancel_turn(self, _turn_id: str) -> None:
+        pass
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _setup(tmp_path: Path):
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        "```zero-scope\n"
+        '{"version":1,"allow":["http://app.test:8080"],"exclude":[]}\n'
+        "```\n", encoding="utf-8",
+    )
+    layout = prepare_native_layout(engagement, tmp_path / "run")
+    auth = tmp_path / "host-auth.json"
+    auth.write_text('{"synthetic":true}', encoding="utf-8")
+    routes = {Origin("http", "app.test", 8080): GatewayEndpoint("127.0.0.1", 8080)}
+    return layout, auth, routes
+
+
+async def test_failed_docker_start_rolls_back_scope_and_auth_stage(tmp_path: Path, monkeypatch):
+    layout, auth, routes = _setup(tmp_path)
+
+    async def failed_docker(*_args, **_kwargs):
+        return 125
+
+    monkeypatch.setattr("zero.runtime.native_codex_supervisor._docker", failed_docker)
+    with RuntimeJournal(tmp_path / "host" / "events.sqlite3") as journal:
+        supervisor = NativeCodexSessionSupervisor(
+            journal, layout, image="missing", session_id="session", run_id="run",
+            actor_id="lead", reviewer=CommandValidatorAgent(_Agent(), layout.scope),
+            auth_source=auth, target_routes=routes,
+        )
+        with pytest.raises(NativeSessionError, match="Docker could not start"):
+            await supervisor.start()
+        assert not (layout.run_root / "auth-stage").exists()
+        assert not (layout.run_root / "actor-scope.md").exists()
+        assert stat.S_IMODE(layout.work_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(layout.evidence_dir.stat().st_mode) == 0o700
+        assert journal.events_after("session") == []
+
+
+async def test_failed_turn_delivery_closes_session_and_clears_active_turn(tmp_path: Path,
+                                                                          monkeypatch):
+    layout, auth, routes = _setup(tmp_path)
+    with RuntimeJournal(tmp_path / "host" / "events.sqlite3") as journal:
+        supervisor = NativeCodexSessionSupervisor(
+            journal, layout, image="unused", session_id="session", run_id="run",
+            actor_id="lead", reviewer=CommandValidatorAgent(_Agent(), layout.scope),
+            auth_source=auth, target_routes=routes,
+        )
+        supervisor._started = True
+        closed = []
+
+        async def failed_delivery(_command):
+            raise NativeSessionError("pipe closed")
+
+        async def close():
+            closed.append(True)
+            supervisor._started = False
+
+        monkeypatch.setattr(supervisor, "_deliver", failed_delivery)
+        monkeypatch.setattr(supervisor, "close", close)
+        with pytest.raises(NativeSessionError, match="pipe closed"):
+            await supervisor.start_turn("hello", turn_id="turn")
+        assert closed == [True]
+        assert supervisor._active_turn is None
+
+
+async def test_channel_cleanup_failure_still_records_confirmed_container_stop(tmp_path: Path):
+    layout, auth, routes = _setup(tmp_path)
+    with RuntimeJournal(tmp_path / "host" / "events.sqlite3") as journal:
+        supervisor = NativeCodexSessionSupervisor(
+            journal, layout, image="unused", session_id="session", run_id="run",
+            actor_id="lead", reviewer=CommandValidatorAgent(_Agent(), layout.scope),
+            auth_source=auth, target_routes=routes,
+        )
+        journal.append_host(HostEvent(
+            session_id="session", run_id="run", event_id="started",
+            origin="supervisor", actor_id="lead", kind="session_started",
+        ))
+        supervisor._started = True
+
+        class BrokenGateway:
+            def close(self):
+                raise OSError("gateway close failed")
+
+        supervisor._gateway = BrokenGateway()
+        with pytest.raises(NativeSessionError, match="native channel cleanup failed"):
+            await supervisor.close()
+        assert journal.events_after("session")[-1]["event"]["kind"] == "session_closed"
+        assert not supervisor._started
+
+
+async def test_reviewed_tool_events_are_untrusted_metadata_without_call_correlation():
+    worker = NativeSessionWorker(
+        session_id="session", run_id="run", actor_id="lead",
+        agent=_Agent(), reviewed_tools=True,
+    )
+    emitted = []
+
+    async def record(kind, *, turn_id=None, payload=None):
+        emitted.append((kind, turn_id, payload))
+
+    worker._emit = record
+    command = HostCommand(
+        session_id="session", run_id="run", command_id="command", kind="start_turn",
+        actor_id="lead", turn_id="turn", payload={"prompt": "hello"},
+    )
+    await worker._turn(command)
+    assert [kind for kind, _turn, _payload in emitted] == [
+        "agent_tool_observation", "agent_tool_observation", "actor_finished",
+    ]
+    assert all(turn_id == "turn" for _kind, turn_id, _payload in emitted)
+    assert emitted[0][2]["item_id"] == "app-item"
+    assert emitted[1][2]["exitCode"] == 0
+    assert "secret argument" not in repr(emitted)
+    assert "secret output" not in repr(emitted)
+    assert all("call_id" not in payload for _kind, _turn, payload in emitted)

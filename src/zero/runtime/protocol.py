@@ -16,7 +16,7 @@ SCHEMA_VERSION = 1
 RUNTIME_KINDS = frozenset({
     "actor_started", "actor_finished", "agent_text_delta", "agent_text_end",
     "action_proposed", "action_started", "action_result", "candidate_finding",
-    "runtime_error",
+    "runtime_error", "agent_tool_observation",
 })
 HOST_KINDS = {
     "supervisor": frozenset({"session_started", "turn_cancelled", "session_closed",
@@ -32,7 +32,9 @@ COMMAND_KINDS = frozenset({
     "cancel_turn", "stop_session",
 })
 CALL_KINDS = frozenset({"action_proposed", "action_started", "action_result"})
-TURN_KINDS = CALL_KINDS | {"agent_text_delta", "agent_text_end", "candidate_finding"}
+TURN_KINDS = CALL_KINDS | {
+    "agent_text_delta", "agent_text_end", "agent_tool_observation", "candidate_finding",
+}
 
 
 class ProtocolError(ValueError):

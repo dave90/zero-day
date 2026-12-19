@@ -1,0 +1,323 @@
+"""Candidate one-actor Codex session behind the frozen native boundaries.
+
+This is an explicit host API, separate from CLI and Studio. The host owns the
+scope gateway, review decisions, and journal; the Kali coordinator only emits
+ordered observations. The untrusted Codex process runs as UID 10001.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import shutil
+import uuid
+from pathlib import Path
+from typing import Mapping
+
+from zero.container.native_egress import DockerExecEgressRelay, GatewayEndpoint, ScopeGateway
+from zero.container.native_layout import NativeLayout, _validate_layout
+from zero.orchestrator.frozen_scope import Origin, ScopeError
+from zero.runtime.codex_review_setup import CodexReviewHookSettings
+from zero.runtime.command_review import (
+    CommandReviewService, CommandValidatorAgent, DockerExecReviewBridge,
+    JournalReviewBinding, OperatorReview, ReviewAudit,
+)
+from zero.runtime.journal import RuntimeJournal
+from zero.runtime.native_supervisor import NativeSessionError, NativeSessionSupervisor, _docker
+from zero.runtime.protocol import HostCommand, HostEvent
+from zero.runtime.stdio_collector import RuntimeStdioCollector
+
+
+_REVIEW_SOCKET = "/tmp/zero-review/review.sock"
+_PROXY = "http://127.0.0.1:18080"
+_WRITE_FILE = (
+    "import os,sys\n"
+    "fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)\n"
+    "with os.fdopen(fd,'wb') as output:\n"
+    " output.write(sys.stdin.buffer.read()); output.flush(); os.fsync(output.fileno())\n"
+    "os.chmod(sys.argv[1],int(sys.argv[2],8))\n"
+)
+_PROBE_ACCESS = (
+    "import hashlib,os,pathlib,stat,sys\n"
+    "scope=pathlib.Path('/work/pentest.md').read_bytes()\n"
+    "assert hashlib.sha256(scope).hexdigest()==sys.argv[1]\n"
+    "assert pathlib.Path('/codex-home/auth.json').read_bytes()\n"
+    "assert pathlib.Path('/codex-home/hooks.json').read_bytes()\n"
+    "home=pathlib.Path('/codex-home')\n"
+    "assert home.stat().st_uid==0 and stat.S_IMODE(home.stat().st_mode)==0o1777\n"
+    "for name in ('hooks.json','config.toml'):\n"
+    " path=home/name\n"
+    " assert path.stat().st_uid==0\n"
+    " for operation in (lambda: path.open('a'), lambda: path.unlink(), "
+    "lambda: path.rename(home/(name+'.moved'))):\n"
+    "  try: operation()\n"
+    "  except PermissionError: pass\n"
+    "  else: raise AssertionError('actor can replace trusted hook or config')\n"
+    "for directory in ('/work','/evidence'):\n"
+    " marker=pathlib.Path(directory)/'.zero-permission-probe'\n"
+    " marker.write_bytes(b'ok'); marker.unlink()\n"
+)
+
+
+class NativeCodexSessionSupervisor(NativeSessionSupervisor):
+    """Launch a reviewed Codex actor in networkless Kali, one session at a time."""
+
+    def __init__(
+        self, journal: RuntimeJournal, layout: NativeLayout, *, image: str,
+        session_id: str, run_id: str, actor_id: str,
+        reviewer: CommandValidatorAgent, auth_source: Path,
+        target_routes: Mapping[Origin, GatewayEndpoint],
+        provider_routes: Mapping[Origin, GatewayEndpoint] | None = None,
+        operator: OperatorReview | None = None,
+        codex_binary: str = "codex",
+    ) -> None:
+        super().__init__(journal, layout, image=image, session_id=session_id,
+                         run_id=run_id, actor_id=actor_id)
+        if reviewer.scope.digest != layout.scope.digest:
+            raise ValueError("Command Validator must use the native frozen scope")
+        if auth_source.is_symlink() or not auth_source.is_file():
+            raise ValueError("Codex auth source must be a regular file")
+        if not codex_binary or "\x00" in codex_binary:
+            raise ValueError("Codex binary path is invalid")
+        self.reviewer = reviewer
+        self.auth_source = auth_source
+        self.target_routes = dict(target_routes)
+        self.provider_routes = dict(provider_routes or {})
+        self.operator = operator
+        self.codex_binary = codex_binary
+        self._scope_mount = layout.run_root / "actor-scope.md"
+        self._auth_stage = layout.run_root / "auth-stage"
+        self._gateway: ScopeGateway | None = None
+        self._egress_relay: DockerExecEgressRelay | None = None
+        self._review_bridge: DockerExecReviewBridge | None = None
+        self._closing_session = False
+        self._channel_cleanup_error: Exception | None = None
+
+    def _stage_mounts(self) -> dict[str, str]:
+        _validate_layout(self.layout)
+        # The parent run root stays 0700 on the host. Only its two explicitly
+        # bind-mounted children become writable to UID 10001 inside Kali.
+        self.layout.work_dir.chmod(0o777)
+        self.layout.evidence_dir.chmod(0o777)
+        raw = self.layout.scope.snapshot_path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != self.layout.scope.digest:
+            raise ScopeError("native scope changed before actor staging")
+        fd = os.open(self._scope_mount, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+        with os.fdopen(fd, "wb") as output:
+            output.write(raw)
+        self._scope_mount.chmod(0o444)
+        self._auth_stage.mkdir(mode=0o700)
+        agent_home = self._auth_stage / "agent"
+        reviewer_home = self._auth_stage / "reviewer"
+        agent_home.mkdir(mode=0o700)
+        reviewer_home.mkdir(mode=0o700)
+        auth = agent_home / "auth.json"
+        shutil.copyfile(self.auth_source, auth)
+        auth.chmod(0o600)
+        (agent_home / "config.toml").write_text("", encoding="utf-8")
+        return CodexReviewHookSettings(
+            agent_home=agent_home, reviewer_home=reviewer_home,
+            socket_path=Path(_REVIEW_SOCKET),
+            scope_snapshot=self.layout.scope.snapshot_path,
+            scope_digest=self.layout.scope.digest, actor_id=self.actor_id,
+            runtime_home=Path("/codex-home"),
+            runtime_scope_path=Path("/work/pentest.md"),
+        ).install()
+
+    def _container_args(self) -> list[str]:
+        layout = self.layout
+        return [
+            "run", "-d", "--init", "--name", self.name,
+            "--network", "none", "--read-only", "--cap-drop", "ALL",
+            "--cap-add", "SETUID", "--cap-add", "SETGID",
+            "--security-opt", "no-new-privileges", "--user", "0:0",
+            "--shm-size", "1g",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,uid=0,gid=0,mode=1777,size=1g",
+            "--tmpfs", "/codex-home:rw,nosuid,nodev,uid=0,gid=0,mode=1777,size=64m",
+            "--tmpfs", "/home/zero-browser:rw,nosuid,nodev,uid=10001,gid=10001,size=256m",
+            "--mount", f"type=bind,src={layout.work_dir},dst=/work",
+            "--mount", f"type=bind,src={layout.evidence_dir},dst=/evidence",
+            "--mount", f"type=bind,src={self._scope_mount},dst=/work/pentest.md,readonly",
+            "-w", "/work", "--entrypoint", "/bin/sh", self.image,
+            "-c", "sleep infinity",
+        ]
+
+    async def _write_actor_file(self, name: str, mode: int, user: str) -> None:
+        data = (self._auth_stage / "agent" / name).read_bytes()
+        process = await asyncio.create_subprocess_exec(
+            "docker", "exec", "-i", "--user", user, self.name,
+            "/usr/bin/python3", "-I", "-c", _WRITE_FILE,
+            f"/codex-home/{name}", oct(mode),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(process.communicate(data), 30)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            raise NativeSessionError("Codex home staging timed out") from None
+        if process.returncode:
+            raise NativeSessionError("could not stage private Codex home")
+
+    async def _stage_actor_home(self) -> None:
+        for name, mode, user in (
+            ("auth.json", 0o600, "10001:10001"),
+            ("hooks.json", 0o444, "0:0"),
+            ("config.toml", 0o644, "0:0"),
+        ):
+            await self._write_actor_file(name, mode, user)
+        if await _docker(
+            "exec", "--user", "10001:10001", self.name,
+            "/usr/bin/python3", "-I", "-c", _PROBE_ACCESS, self.layout.scope.digest,
+        ):
+            raise NativeSessionError("actor cannot read frozen scope or write work/evidence")
+
+    def _worker_args(self, hook_env: dict[str, str]) -> list[str]:
+        env = {
+            **hook_env,
+            "HOME": "/home/zero-browser", "HTTPS_PROXY": _PROXY,
+            "HTTP_PROXY": _PROXY, "ALL_PROXY": _PROXY, "NO_PROXY": "",
+            "https_proxy": _PROXY, "http_proxy": _PROXY,
+            "all_proxy": _PROXY, "no_proxy": "",
+        }
+        args = ["docker", "exec", "-i", "--user", "0:0", "-w", "/work"]
+        for key, value in env.items():
+            args.extend(("-e", f"{key}={value}"))
+        return [
+            *args, self.name, "python3", "-u", "-m", "zero.runtime.native_worker",
+            "--session-id", self.session_id, "--run-id", self.run_id,
+            "--actor-id", self.actor_id, "--backend", "codex",
+            "--codex-binary", self.codex_binary,
+        ]
+
+    async def start(self, *, timeout: float = 30) -> None:
+        if self._started or self._container_started:
+            raise NativeSessionError("native session already started")
+        if (self.journal.events_after(self.session_id)
+                or self.journal.pending_commands(self.session_id)):
+            raise NativeSessionError("session ID already has journal state")
+        try:
+            hook_env = self._stage_mounts()
+            self._gateway = ScopeGateway(
+                self.layout.scope, self.target_routes, self.provider_routes,
+            ).start()
+            if await _docker(*self._container_args(), timeout=timeout):
+                raise NativeSessionError("Docker could not start the native Codex container")
+            self._container_started = True
+            await self._stage_actor_home()
+            self._egress_relay = DockerExecEgressRelay(self.name, self._gateway)
+            await asyncio.to_thread(self._egress_relay.start)
+            binding = JournalReviewBinding(
+                self.journal, self.session_id, self.run_id, self.actor_id,
+                lambda: self._active_turn,
+            )
+            service = CommandReviewService(
+                self.layout.scope, self.reviewer,
+                ReviewAudit(self.journal.path.parent / f"{self.name}.review.jsonl"),
+                operator=self.operator, journal_binding=binding,
+            )
+            self._review_bridge = DockerExecReviewBridge(self.name, _REVIEW_SOCKET, service)
+            await self._review_bridge.start()
+            self._process = await asyncio.create_subprocess_exec(
+                *self._worker_args(hook_env),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            assert self._process.stdin is not None and self._process.stdout is not None
+            collector = RuntimeStdioCollector(
+                self.journal, session_id=self.session_id, run_id=self.run_id,
+                write_lock=self._write_lock,
+            )
+            self._collector_task = asyncio.create_task(
+                collector.collect(self._process.stdout, self._process.stdin),
+            )
+            await self._wait_for("actor_started", None, timeout=timeout)
+            self.journal.append_host(HostEvent(
+                session_id=self.session_id, run_id=self.run_id,
+                event_id=uuid.uuid4().hex, origin="supervisor", actor_id=self.actor_id,
+                kind="session_started", payload={"container": self.name},
+            ))
+            self._started = True
+            shutil.rmtree(self._auth_stage)
+        except BaseException:
+            await self._teardown()
+            raise
+
+    async def start_turn(self, prompt: str, *, turn_id: str) -> HostCommand:
+        if not self._started:
+            raise NativeSessionError("native session is not running")
+        if self._active_turn is not None:
+            raise NativeSessionError("another actor turn is active")
+        if turn_id in self._used_turns:
+            raise NativeSessionError("turn ID was already used")
+        command = HostCommand(
+            session_id=self.session_id, run_id=self.run_id,
+            command_id=uuid.uuid4().hex, kind="start_turn", actor_id=self.actor_id,
+            turn_id=turn_id, payload={"prompt": prompt},
+        )
+        self._used_turns.add(turn_id)
+        self._active_turn = turn_id
+        try:
+            await self._deliver(command)
+        except BaseException:
+            self._active_turn = None
+            await self.close()
+            raise
+        return command
+
+    async def cancel_turn(self, turn_id: str) -> HostCommand:
+        if self._review_bridge is None:
+            raise NativeSessionError("review bridge is unavailable")
+        if self._active_turn != turn_id or turn_id in self._cancel_requested:
+            raise NativeSessionError("turn is not active or cancellation was requested")
+        await self._review_bridge.fence_turn(turn_id)
+        try:
+            return await super().cancel_turn(turn_id)
+        except BaseException:
+            await self.close()
+            raise
+
+    async def wait_turn(self, turn_id: str, *, timeout: float = 30) -> dict:
+        event = await super().wait_turn(turn_id, timeout=timeout)
+        if turn_id in self._cancel_requested and not self._closing_session:
+            # A provider terminal event does not prove all native descendants
+            # stopped. Docker removal is the termination boundary.
+            await self.close()
+        return event
+
+    async def close(self) -> None:
+        self._closing_session = True
+        try:
+            await super().close()
+        finally:
+            self._closing_session = False
+        if self._channel_cleanup_error is not None:
+            error = self._channel_cleanup_error
+            self._channel_cleanup_error = None
+            raise NativeSessionError("native channel cleanup failed") from error
+
+    async def _teardown(self) -> None:
+        # Stop target/provider traffic before reporting session closure. A
+        # removal failure leaves the session open so cleanup can be retried.
+        close_error: Exception | None = None
+        for close in (
+            (lambda: asyncio.to_thread(self._gateway.close)) if self._gateway else None,
+            self._review_bridge.aclose if self._review_bridge else None,
+            (lambda: asyncio.to_thread(self._egress_relay.close)) if self._egress_relay else None,
+        ):
+            if close is None:
+                continue
+            try:
+                await close()
+            except Exception as exc:  # noqa: BLE001
+                close_error = close_error or exc
+        await super()._teardown()
+        if not self._container_started:
+            shutil.rmtree(self._auth_stage, ignore_errors=True)
+            self._scope_mount.unlink(missing_ok=True)
+            for directory in (self.layout.work_dir, self.layout.evidence_dir):
+                if directory.is_dir() and not directory.is_symlink():
+                    directory.chmod(0o700)
+        if close_error is not None:
+            self._channel_cleanup_error = self._channel_cleanup_error or close_error

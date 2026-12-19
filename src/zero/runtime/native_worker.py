@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import uuid
 from pathlib import Path
@@ -16,6 +17,8 @@ from typing import AsyncIterator
 
 from zero.llm.agent_session import AgentEvent, AgentSession
 from zero.llm.codex_app_server import CodexAppServerSession, CodexStdioTransport
+from zero.runtime.codex_review_setup import CodexReviewHookSettings, trust_installed_hook
+from zero.runtime.command_review import frozen_scope_from_snapshot
 from zero.runtime.protocol import HostCommand, RuntimeEvent, SCHEMA_VERSION
 
 
@@ -57,11 +60,13 @@ class ScriptedAgentSession(AgentSession):
 
 class NativeSessionWorker:
     def __init__(self, *, session_id: str, run_id: str, actor_id: str,
-                 agent: AgentSession, first_sequence: int = 1) -> None:
+                 agent: AgentSession, first_sequence: int = 1,
+                 reviewed_tools: bool = False) -> None:
         self.session_id = session_id
         self.run_id = run_id
         self.actor_id = actor_id
         self.agent = agent
+        self.reviewed_tools = reviewed_tools
         self.sequence = first_sequence - 1
         self._acks: asyncio.Queue[dict] = asyncio.Queue()
         self._commands: asyncio.Queue[HostCommand | None] = asyncio.Queue()
@@ -163,10 +168,26 @@ class NativeSessionWorker:
                     await self._emit("actor_finished", turn_id=turn_id,
                                      payload={"status": status, "command_id": command.command_id,
                                               "provider_turn_id": item.provider_turn_id})
-                elif item.kind.startswith("tool_"):
+                elif (item.kind.startswith("tool_")
+                      or item.kind == "server_request_denied"):
                     # Tool items arrive after the provider has started execution;
-                    # they cannot serve as pre-execution review proposals.
-                    if not tool_interruption_requested:
+                    # they cannot serve as pre-execution review proposals. The
+                    # host hook stream is authoritative; these are untrusted
+                    # provider observations without a fabricated call ID.
+                    if self.reviewed_tools:
+                        observed = {"event": item.kind,
+                                    "provider_turn_id": item.provider_turn_id}
+                        if item.item_id is not None:
+                            observed["item_id"] = item.item_id
+                        native_item = item.payload.get("item")
+                        if isinstance(native_item, dict):
+                            for key in ("type", "status", "exitCode"):
+                                value = native_item.get(key)
+                                if isinstance(value, (str, int, bool)):
+                                    observed[key] = value
+                        await self._emit("agent_tool_observation", turn_id=turn_id,
+                                         payload=observed)
+                    elif item.kind.startswith("tool_") and not tool_interruption_requested:
                         tool_interruption_requested = True
                         await self._emit("runtime_error", turn_id=turn_id,
                                          payload={"error": "native tool event has no scope review"})
@@ -248,16 +269,46 @@ async def _main() -> None:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--actor-id", required=True)
     parser.add_argument("--backend", choices=("scripted", "codex"), required=True)
+    parser.add_argument("--codex-binary", default="codex")
     parser.add_argument("--first-sequence", type=int, default=1)
     args = parser.parse_args()
     if args.backend == "scripted":
         agent: AgentSession = ScriptedAgentSession(args.actor_id)
     else:
-        transport = await CodexStdioTransport.start(Path("/work"))
-        agent = CodexAppServerSession(transport, actor_id=args.actor_id, cwd=Path("/work"))
+        env = os.environ.copy()
+        if (env.get("CODEX_HOME") != "/codex-home"
+                or env.get("ZERO_REVIEW_SOCKET") != "/tmp/zero-review/review.sock"
+                or env.get("ZERO_REVIEW_SCOPE_SNAPSHOT") != "/work/pentest.md"
+                or env.get("ZERO_REVIEW_ACTOR_ID") != args.actor_id):
+            raise WorkerTransportError("native Codex review environment is incomplete")
+        digest = env.get("ZERO_REVIEW_SCOPE_DIGEST", "")
+        frozen_scope_from_snapshot(Path("/work/pentest.md"), digest)
+        settings = CodexReviewHookSettings(
+            agent_home=Path("/codex-home"), reviewer_home=Path("/reviewer-home"),
+            socket_path=Path("/tmp/zero-review/review.sock"),
+            scope_snapshot=Path("/work/pentest.md"), scope_digest=digest,
+            actor_id=args.actor_id,
+        )
+        transport = await CodexStdioTransport.start(
+            Path("/work"), binary=args.codex_binary, env=env,
+            enable_hooks=True, isolated_provider=True,
+        )
+        agent = CodexAppServerSession(
+            transport, actor_id=args.actor_id, cwd=Path("/work"),
+            sandbox="danger-full-access",
+            hook_preflight=lambda current: trust_installed_hook(current, settings, Path("/work")),
+        )
+        try:
+            # A session is not ready until Codex lists and trusts exactly the
+            # configured hook. This starts a thread but spends no model tokens.
+            await agent._ensure_thread()
+        except BaseException:
+            await agent.aclose()
+            raise
     worker = NativeSessionWorker(session_id=args.session_id, run_id=args.run_id,
                                  actor_id=args.actor_id, agent=agent,
-                                 first_sequence=args.first_sequence)
+                                 first_sequence=args.first_sequence,
+                                 reviewed_tools=args.backend == "codex")
     await worker.run()
 
 
