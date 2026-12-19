@@ -83,12 +83,14 @@ they do not execute a native shell, file edit, or browser action through this
 adapter. The adapter currently requests Codex's `read-only` sandbox for new and
 resumed threads.
 
-Real `stream_turn` calls require `experimental_native_turns=True`; the default
-is disabled. The current Codex hook probes show that native shell, edit, and
-MCP actions can run after a hook crash or timeout. The adapter does not turn a
-conditional app-server approval request into a mandatory review boundary.
-This opt-in is for experimental runs that accept that risk. The existing
-`LLMBackend` remains the production path until a separate, fail-closed
-execution boundary is implemented and tested in the candidate Kali image.
-The test also does not resolve same-UID access to the provider's auth cache
-from an agent-executed command in the container.
+Real `stream_turn` calls work by default, without an adapter mode flag. The
+current Codex hook probes show that native shell, edit, and MCP actions can run
+after a hook crash or timeout. The adapter does not turn a conditional
+app-server approval request into mandatory pre-execution review.
+
+New and resumed Codex threads still request a `read-only` sandbox. Connecting
+native shell, file, and browser actions to frozen scope and egress controls is
+separate unfinished work; these text-only smoke tests do not verify it. The
+CLI and Studio still use the existing `LLMBackend` until their runtime callers
+migrate. The container test uses the same credential trust model as direct
+Codex work and does not establish separate same-UID credential isolation.

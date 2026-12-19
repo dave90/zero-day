@@ -1,8 +1,8 @@
 """Codex app-server event adapter for the planned container-native runtime.
 
-Real native turns require an explicit experimental opt-in. Current Codex
+Real Codex app-server turns are available through this adapter. Current Codex
 0.173.0 pre-tool hooks fail open on crash/timeout (tests/feasibility); this
-adapter is not a fail-closed execution boundary.
+adapter does not enforce engagement scope or network policy.
 """
 from __future__ import annotations
 
@@ -16,10 +16,6 @@ from zero.llm.agent_session import AgentEvent, AgentSession
 
 
 class AppServerError(RuntimeError):
-    pass
-
-
-class NativeActionBoundaryUnavailable(AppServerError):
     pass
 
 
@@ -222,20 +218,18 @@ def decode_codex_event(message: dict[str, Any], *, actor_id: str, turn_id: str,
 class CodexAppServerSession(AgentSession):
     """One persistent Codex thread for one Zero actor.
 
-    Scripted transports exercise this adapter. A real stdio turn needs an
-    explicit experimental opt-in. The caller owns scope and action enforcement;
-    an app-server approval response or this parser does not supply it.
+    The caller owns scope and action enforcement; an app-server approval
+    response or this parser does not supply it. Threads use read-only sandbox
+    settings until native action scope and egress wiring are implemented.
     """
 
     def __init__(self, transport: AppServerTransport, *, actor_id: str, cwd: Path,
-                 model: str | None = None, thread_id: str | None = None,
-                 experimental_native_turns: bool = False) -> None:
+                 model: str | None = None, thread_id: str | None = None) -> None:
         self._transport = transport
         self._actor_id = actor_id
         self.cwd = cwd
         self.model = model
         self.thread_id = thread_id
-        self.experimental_native_turns = experimental_native_turns
         self._initialized = False
         self._thread_ready = False
         self._active_turn: str | None = None
@@ -277,10 +271,6 @@ class CodexAppServerSession(AgentSession):
         return self.thread_id
 
     async def stream_turn(self, prompt: str, *, turn_id: str) -> AsyncIterator[AgentEvent]:
-        if isinstance(self._transport, CodexStdioTransport) and not self.experimental_native_turns:
-            raise NativeActionBoundaryUnavailable(
-                "Codex native turns require the experimental opt-in; fail-closed review is unverified"
-            )
         if self._active_turn is not None:
             raise AppServerError("this actor already has an active turn")
         self._active_turn = turn_id

@@ -12,10 +12,7 @@ from zero.llm.codex_app_server import CodexAppServerSession, CodexStdioTransport
 async def main() -> None:
     work = Path("/work")
     transport = await CodexStdioTransport.start(work, env=os.environ.copy())
-    session = CodexAppServerSession(
-        transport, actor_id="kali-smoke-actor", cwd=work,
-        experimental_native_turns=True,
-    )
+    session = CodexAppServerSession(transport, actor_id="kali-smoke-actor", cwd=work)
     try:
         async def collect():
             return [event async for event in session.stream_turn(

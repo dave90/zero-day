@@ -1,4 +1,4 @@
-"""Opt-in Codex-only smoke test of the experimental event session.
+"""Opt-in Codex-only smoke test of the app-server event session.
 
 Run: uv run pytest -m live_codex tests/feasibility/test_codex_agent_session_live.py -q
 This spends subscription tokens, makes no target request, and proves event
@@ -36,9 +36,7 @@ async def test_codex_app_server_text_turn_streams_to_agent_session(tmp_path: Pat
         transport = await CodexStdioTransport.start(
             tmp_path, env={**os.environ, "CODEX_HOME": str(home)},
         )
-        session = CodexAppServerSession(
-            transport, actor_id="smoke-actor", cwd=tmp_path, experimental_native_turns=True,
-        )
+        session = CodexAppServerSession(transport, actor_id="smoke-actor", cwd=tmp_path)
 
         async def collect():
             return [event async for event in session.stream_turn(

@@ -11,7 +11,6 @@ from zero.llm.codex_app_server import (
     AppServerError,
     CodexAppServerSession,
     CodexStdioTransport,
-    NativeActionBoundaryUnavailable,
     decode_codex_event,
 )
 
@@ -182,19 +181,10 @@ async def test_provider_stream_failure_yields_attributed_failure(tmp_path: Path)
     assert "connection lost" in events[0].payload["error"]
 
 
-async def test_real_stdio_transport_cannot_start_turn(tmp_path: Path):
-    real_transport = object.__new__(CodexStdioTransport)
-    session = CodexAppServerSession(real_transport, actor_id="lead", cwd=tmp_path)
-    with pytest.raises(NativeActionBoundaryUnavailable, match="experimental opt-in"):
-        [event async for event in session.stream_turn("Run a command", turn_id="zero-1")]
-
-
-async def test_experimental_opt_in_allows_real_transport_turn_path(tmp_path: Path):
+async def test_stdio_transport_starts_turn_without_feature_flag(tmp_path: Path):
     transport = ScriptedStdioTransport()
     await transport.messages.put(msg("turn/completed", status="completed"))
-    session = CodexAppServerSession(
-        transport, actor_id="lead", cwd=tmp_path, experimental_native_turns=True,
-    )
+    session = CodexAppServerSession(transport, actor_id="lead", cwd=tmp_path)
     assert [event.kind async for event in session.stream_turn("Hello", turn_id="zero-1")] == [
         "turn_completed",
     ]
