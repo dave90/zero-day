@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
 
 TERMINAL = {"closed", "failed", "interrupted"}
+NATIVE_EVENT_KINDS = {
+    "activity_line", "agent_text_delta", "agent_text_end", "native_review",
+    "native_provider_tool_observation", "runtime_error", "turn_cancelled",
+    "session_end", "runtime_state",
+}
 
 
 def identity() -> str:
@@ -120,6 +126,7 @@ class Store:
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(self.root / "workspace.sqlite3", check_same_thread=False)
+        self._write_lock = threading.RLock()
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
@@ -131,6 +138,11 @@ class Store:
           CREATE INDEX IF NOT EXISTS event_sessions ON events(session_id,seq);
           CREATE TABLE IF NOT EXISTS commands(key TEXT PRIMARY KEY, data TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS templates(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS native_cursors(
+            studio_session_id TEXT NOT NULL, native_session_id TEXT NOT NULL,
+            run_id TEXT NOT NULL, actor_id TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0, failure TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(studio_session_id,native_session_id));
         """)
         self.db.commit()
 
@@ -176,9 +188,13 @@ class Store:
     def delete_engagement(self, eid: str):
         """Remove the journal and idempotency responses together, after worker teardown."""
         prefixes = [eid + ":", *(s["id"] + ":" for s in self.sessions(eid))]
-        with self.db:
+        with self._write_lock, self.db:
             self.db.execute(
                 "DELETE FROM events WHERE session_id IN "
+                "(SELECT id FROM sessions WHERE engagement_id=?)", (eid,)
+            )
+            self.db.execute(
+                "DELETE FROM native_cursors WHERE studio_session_id IN "
                 "(SELECT id FROM sessions WHERE engagement_id=?)", (eid,)
             )
             self.db.execute("DELETE FROM sessions WHERE engagement_id=?", (eid,))
@@ -205,10 +221,11 @@ class Store:
             self.db.execute("DELETE FROM templates WHERE id=?", (tid,))
 
     def session(self, sid: str) -> dict:
-        row = self.db.execute("SELECT data,state FROM sessions WHERE id=?", (sid,)).fetchone()
-        if row is None:
-            raise KeyError("Session not found")
-        return {**json.loads(row[0]), "snapshot": json.loads(row[1])}
+        with self._write_lock:
+            row = self.db.execute("SELECT data,state FROM sessions WHERE id=?", (sid,)).fetchone()
+            if row is None:
+                raise KeyError("Session not found")
+            return {**json.loads(row[0]), "snapshot": json.loads(row[1])}
 
     def sessions(self, eid: str) -> list[dict]:
         return [
@@ -250,6 +267,10 @@ class Store:
         return self.session(data["id"])
 
     def append(self, sid: str, payload: dict, *, message_id: str = "", run_id: str = "") -> dict:
+        with self._write_lock:
+            return self._append(sid, payload, message_id=message_id, run_id=run_id)
+
+    def _append(self, sid: str, payload: dict, *, message_id: str, run_id: str) -> dict:
         session = self.session(sid)
         event = {
             "schema_version": 1,
@@ -289,14 +310,117 @@ class Store:
             self.db.execute("UPDATE sessions SET state=? WHERE id=?", (json.dumps(state), sid))
         return event
 
-    def events(self, sid: str, after: int = 0, limit: int = 500) -> list[dict]:
-        return [
-            json.loads(r[0])
-            for r in self.db.execute(
-                "SELECT data FROM events WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",
-                (sid, after, limit),
+    def native_binding(self, studio_sid: str, native_sid: str) -> dict | None:
+        with self._write_lock:
+            row = self.db.execute(
+                "SELECT run_id,actor_id,position,failure FROM native_cursors "
+                "WHERE studio_session_id=? AND native_session_id=?", (studio_sid, native_sid),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def _native_session(self, studio_sid: str, native_sid: str, run_id: str,
+                        actor_id: str) -> tuple[dict, dict]:
+        row = self.db.execute(
+            "SELECT data,state FROM sessions WHERE id=?", (studio_sid,),
+        ).fetchone()
+        if row is None:
+            raise KeyError("Session not found")
+        session = json.loads(row["data"])
+        if session["run_id"] != run_id:
+            raise ValueError("native run does not match the Studio session")
+        binding = self.native_binding(studio_sid, native_sid)
+        if binding is None:
+            self.db.execute(
+                "INSERT INTO native_cursors VALUES (?,?,?,?,0,'')",
+                (studio_sid, native_sid, run_id, actor_id),
             )
-        ]
+        elif binding["run_id"] != run_id or binding["actor_id"] != actor_id:
+            raise ValueError("native session binding changed identity")
+        return session, json.loads(row["state"])
+
+    def _append_native_events(self, studio_sid: str, native_sid: str, position: int,
+                              session: dict, state: dict,
+                              entries: list[tuple[dict, str]]) -> list[dict]:
+        output = []
+        for payload, message_id in entries:
+            if payload.get("kind") not in NATIVE_EVENT_KINDS:
+                raise ValueError("native bridge emitted an unsupported Studio event")
+            event = {
+                "schema_version": 1, "id": identity(), "session_id": studio_sid,
+                "engagement_id": session["engagement_id"], "run_id": session["run_id"],
+                "timestamp": time.time(), "kind": payload["kind"], "payload": payload,
+                "actor_id": payload.get("actor_id") or session["config"].get("actor_id")
+                or "native", "message_id": message_id,
+                "native_session_id": native_sid, "native_position": position,
+            }
+            cur = self.db.execute(
+                "INSERT INTO events(session_id,data) VALUES (?,?)", (studio_sid, "{}"),
+            )
+            event["seq"] = cur.lastrowid
+            state = project(state, event)
+            self.db.execute(
+                "UPDATE events SET data=? WHERE seq=?", (json.dumps(event), event["seq"]),
+            )
+            output.append(event)
+        self.db.execute(
+            "UPDATE sessions SET state=? WHERE id=?", (json.dumps(state), studio_sid),
+        )
+        return output
+
+    def append_native_row(self, studio_sid: str, native_sid: str, run_id: str,
+                          actor_id: str, position: int,
+                          entries: list[tuple[dict, str]]) -> list[dict]:
+        """Commit a journal row's Studio events and cursor in one transaction."""
+        if type(position) is not int or position < 1:
+            raise ValueError("native journal position must be positive")
+        with self._write_lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            session, state = self._native_session(studio_sid, native_sid, run_id, actor_id)
+            binding = self.native_binding(studio_sid, native_sid)
+            if binding["failure"]:
+                return []
+            if position <= binding["position"]:
+                return []
+            output = self._append_native_events(
+                studio_sid, native_sid, position, session, state, entries,
+            )
+            self.db.execute(
+                "UPDATE native_cursors SET position=? "
+                "WHERE studio_session_id=? AND native_session_id=?",
+                (position, studio_sid, native_sid),
+            )
+            return output
+
+    def fail_native_projection(self, studio_sid: str, native_sid: str, run_id: str,
+                               actor_id: str, position: int) -> list[dict]:
+        """Surface one terminal failure while retaining the last good source cursor."""
+        with self._write_lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            session, state = self._native_session(studio_sid, native_sid, run_id, actor_id)
+            if self.native_binding(studio_sid, native_sid)["failure"]:
+                return []
+            reason = f"Native UI projection failed at journal position {position}"
+            output = self._append_native_events(studio_sid, native_sid, position, session, state, [
+                ({"kind": "runtime_error", "error": reason, "actor_id": actor_id}, ""),
+                ({"kind": "runtime_state", "lifecycle": "failed", "activity": "idle",
+                  "execution_location": "container", "actor_id": actor_id}, ""),
+            ])
+            self.db.execute(
+                "UPDATE native_cursors SET failure=? "
+                "WHERE studio_session_id=? AND native_session_id=?",
+                (reason, studio_sid, native_sid),
+            )
+            return output
+
+    def events(self, sid: str, after: int = 0, limit: int = 500) -> list[dict]:
+        with self._write_lock:
+            return [
+                json.loads(r[0])
+                for r in self.db.execute(
+                    "SELECT data FROM events WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",
+                    (sid, after, limit),
+                )
+            ]
 
     def command(self, key: str):
         row = self.db.execute("SELECT data FROM commands WHERE key=?", (key,)).fetchone()

@@ -1,0 +1,141 @@
+"""Host-side adapter from the native journal to Studio's durable event stream.
+
+Studio can keep serving its existing snapshots and SSE endpoint. The native
+journal remains the source of truth; this adapter only projects committed rows.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from collections.abc import AsyncIterator
+from dataclasses import asdict
+
+from zero.runtime.journal import RuntimeJournal
+from zero.runtime.ui_projector import NativeUIProjector, ProjectionError
+from zero.ui.events import AgentTextDelta, AgentTextEnd, UIEvent
+
+from zero_web.storage import Store
+
+
+class NativeJournalStudioBridge:
+    """Copy one native actor's committed rows into one Studio session."""
+
+    def __init__(self, *, journal: RuntimeJournal, store: Store, studio_session_id: str,
+                 native_session_id: str, run_id: str, actor_id: str) -> None:
+        self.journal = journal
+        self.store = store
+        self.studio_session_id = studio_session_id
+        self.native_session_id = native_session_id
+        self.run_id = run_id
+        self.actor_id = actor_id
+        if store.session(studio_session_id)["run_id"] != run_id:
+            raise ValueError("native run does not match the Studio session")
+        binding = store.native_binding(studio_session_id, native_session_id)
+        if binding and (binding["run_id"] != run_id or binding["actor_id"] != actor_id):
+            raise ValueError("native session binding changed identity")
+
+    def _text_entries(self, events: list[UIEvent], position: int,
+                      active_messages: dict[tuple[str, str], str]) -> list[tuple[dict, str]]:
+        entries = []
+        for event in events:
+            message_id = ""
+            if isinstance(event, (AgentTextDelta, AgentTextEnd)):
+                key = (event.actor_id, event.turn_id)
+                message_id = active_messages.get(key, "")
+                if not message_id:
+                    seed = f"{self.native_session_id}:{position}:{key[0]}:{key[1]}"
+                    message_id = "native-" + hashlib.sha256(seed.encode()).hexdigest()[:24]
+                    active_messages[key] = message_id
+                if isinstance(event, AgentTextEnd):
+                    active_messages.pop(key, None)
+            entries.append((asdict(event), message_id))
+        return entries
+
+    def poll(self) -> list[dict]:
+        """Project the journal through its latest committed row, exactly once in Studio.
+
+        Replaying the full source rebuilds text and call context. The durable
+        cursor guards writes, including a process crash during a row transaction.
+        """
+        binding = self.store.native_binding(self.studio_session_id, self.native_session_id)
+        if binding and binding["failure"]:
+            return []
+        cursor = binding["position"] if binding else 0
+        try:
+            if cursor:
+                # A cheap tail check avoids rebuilding the projector on idle polls.
+                tail = self.journal.events_after(self.native_session_id, cursor - 1)
+                if not tail or tail[0]["position"] != cursor:
+                    return self.store.fail_native_projection(
+                        self.studio_session_id, self.native_session_id, self.run_id,
+                        self.actor_id, cursor + 1,
+                    )
+                if len(tail) == 1:
+                    return []
+                rows = self.journal.events_after(self.native_session_id)
+            else:
+                rows = self.journal.events_after(self.native_session_id)
+        except (ValueError, TypeError, KeyError):
+            return self.store.fail_native_projection(
+                self.studio_session_id, self.native_session_id, self.run_id,
+                self.actor_id, cursor + 1,
+            )
+        if cursor and not any(isinstance(row, dict) and row.get("position") == cursor
+                              for row in rows):
+            return self.store.fail_native_projection(
+                self.studio_session_id, self.native_session_id, self.run_id,
+                self.actor_id, cursor + 1,
+            )
+
+        projector = NativeUIProjector(
+            session_id=self.native_session_id, run_id=self.run_id, actor_id=self.actor_id,
+        )
+        active_messages: dict[tuple[str, str], str] = {}
+        output = []
+        for row in rows:
+            position = row.get("position", cursor + 1) if isinstance(row, dict) else cursor + 1
+            try:
+                projected = projector.project([row])
+                entries = self._text_entries(projected, position, active_messages)
+                event = row["event"]
+                if row["origin"] == "supervisor" and event["kind"] == "session_started":
+                    entries.insert(0, ({
+                        "kind": "runtime_state", "lifecycle": "active", "activity": "idle",
+                        "backend": "codex", "execution_location": "container",
+                        "actor_id": self.actor_id,
+                    }, ""))
+                elif row["origin"] == "supervisor" and event["kind"] == "session_closed":
+                    entries.append(({
+                        "kind": "runtime_state", "lifecycle": "closed", "activity": "idle",
+                        "backend": "codex", "execution_location": "container",
+                        "actor_id": self.actor_id,
+                    }, ""))
+            except (ProjectionError, KeyError, TypeError, ValueError):
+                return output + self.store.fail_native_projection(
+                    self.studio_session_id, self.native_session_id, self.run_id,
+                    self.actor_id, position if type(position) is int else cursor + 1,
+                )
+            if position > cursor:
+                output.extend(self.store.append_native_row(
+                    self.studio_session_id, self.native_session_id, self.run_id,
+                    self.actor_id, position, entries,
+                ))
+        return output
+
+    async def stream(self, stop: asyncio.Event, *, interval: float = 0.2
+                     ) -> AsyncIterator[dict]:
+        """Yield newly stored Studio events; existing Studio SSE handles replay."""
+        while not stop.is_set():
+            for event in self.poll():
+                yield event
+            binding = self.store.native_binding(self.studio_session_id, self.native_session_id)
+            if binding and binding["failure"]:
+                return
+            if self.store.session(self.studio_session_id)["snapshot"]["lifecycle"] in {
+                "closed", "failed", "interrupted",
+            }:
+                return
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+            except TimeoutError:
+                pass
