@@ -32,6 +32,7 @@ _PROVIDER_ROUTES = {
     Origin("https", "chatgpt.com", 443): GatewayEndpoint("chatgpt.com", 443),
     Origin("https", "api.openai.com", 443): GatewayEndpoint("api.openai.com", 443),
 }
+MAX_NATIVE_ACTOR_LIMIT = 100
 
 
 class NativeCLIError(ValueError):
@@ -123,9 +124,12 @@ async def run_native_codex(settings: NativeRunSettings, *,
         raise NativeCLIError("native goal must be nonempty")
     if settings.execution_mode not in {"a", "c"}:
         raise NativeCLIError("native execution mode must be a or c")
-    if (type(settings.max_pentesters) is not int or settings.max_pentesters < 0
-            or type(settings.max_concurrent) is not int or settings.max_concurrent < 1
-            or type(settings.max_validations) is not int or settings.max_validations < 1
+    if (type(settings.max_pentesters) is not int
+            or not 0 <= settings.max_pentesters <= MAX_NATIVE_ACTOR_LIMIT
+            or type(settings.max_concurrent) is not int
+            or not 1 <= settings.max_concurrent <= MAX_NATIVE_ACTOR_LIMIT
+            or type(settings.max_validations) is not int
+            or not 1 <= settings.max_validations <= MAX_NATIVE_ACTOR_LIMIT
             or settings.actor_timeout <= 0
             or settings.turn_timeout <= 0 or settings.review_timeout <= 0):
         raise NativeCLIError("native actor counts and timeouts must be positive")

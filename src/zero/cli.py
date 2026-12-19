@@ -447,11 +447,11 @@ def run(
     help="Existing Codex login file on the host.",
 )
 @click.option("--image", default="zero-sandbox:latest", show_default=True)
-@click.option("--max-pentesters", type=click.IntRange(min=0), default=3, show_default=True,
+@click.option("--max-pentesters", type=click.IntRange(0, 100), default=3, show_default=True,
               help="Maximum lead-dispatched pentesters in mode c.")
-@click.option("--max-concurrent", type=click.IntRange(min=1), default=3, show_default=True,
+@click.option("--max-concurrent", type=click.IntRange(1, 100), default=3, show_default=True,
               help="Maximum concurrent native actors in mode c.")
-@click.option("--max-validations", type=click.IntRange(min=1), default=3, show_default=True)
+@click.option("--max-validations", type=click.IntRange(1, 100), default=3, show_default=True)
 @click.option("--actor-timeout", type=click.FloatRange(min=1), default=60, show_default=True)
 @click.option("--turn-timeout", type=click.FloatRange(min=1), default=900, show_default=True)
 @click.option("--review-timeout", type=click.FloatRange(min=1), default=90, show_default=True)

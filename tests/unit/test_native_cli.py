@@ -318,7 +318,9 @@ async def test_orchestrated_preflight_rejects_invalid_mode_and_limits_before_mod
     for invalid, reason in (
         (replace(settings, execution_mode="unknown"), "execution mode"),
         (replace(settings, execution_mode="c", max_pentesters=-1), "counts"),
+        (replace(settings, execution_mode="c", max_pentesters=101), "counts"),
         (replace(settings, execution_mode="c", max_concurrent=0), "counts"),
+        (replace(settings, execution_mode="c", max_concurrent=101), "counts"),
     ):
         with pytest.raises(NativeCLIError, match=reason):
             await run_native_codex(invalid)
