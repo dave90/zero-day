@@ -75,7 +75,7 @@ copy of the host login; the Codex-only normal-denial probes in
 `test_codex_app_server_live.py` cover shell, edit, and MCP hook calls.
 `test_codex_agent_session_kali_live.py` runs the same text-only adapter path in
 the rebuilt Kali image (`zero-sandbox:latest`, tested image digest
-`sha256:1fde52de492f8291cb176ce00609a58f221f184f94965ec601a6dc6ecf45920f`).
+`sha256:47165edc5859277dae4be8eef689f18c72a7fd1fb7d50b18b63dbbaf5fa1aef0`).
 It uses the image's baked `zero` package, with no source override, and mounts a
 private temporary copy of the Codex login that it removes afterward.
 These smoke tests verify event streaming and actor/turn attribution;
