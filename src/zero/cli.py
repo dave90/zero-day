@@ -425,6 +425,70 @@ def run(
         raise click.ClickException(str(exc)) from exc
 
 
+@main.command("native-run")
+@click.option("--goal", required=True, help="One Codex lead goal for the native Kali run.")
+@click.option(
+    "--engagement-dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=".", show_default=True, help="Directory containing the scoped pentest.md.",
+)
+@click.option(
+    "--run-root", required=True, type=click.Path(file_okay=False, path_type=Path),
+    help="Fresh private host path outside the engagement for actor containers and evidence.",
+)
+@click.option(
+    "--target-route", multiple=True, required=True, metavar="ORIGIN=IP:PORT",
+    help="Pinned host dial address for each allowed origin in zero-scope. Repeat per origin.",
+)
+@click.option(
+    "--auth-source", type=click.Path(dir_okay=False, path_type=Path),
+    default=lambda: Path.home() / ".codex" / "auth.json",
+    help="Existing Codex login file on the host.",
+)
+@click.option("--image", default="zero-sandbox:latest", show_default=True)
+@click.option("--max-validations", type=click.IntRange(min=1), default=3, show_default=True)
+@click.option("--actor-timeout", type=click.FloatRange(min=1), default=60, show_default=True)
+@click.option("--turn-timeout", type=click.FloatRange(min=1), default=900, show_default=True)
+@click.option("--review-timeout", type=click.FloatRange(min=1), default=90, show_default=True)
+def native_run(goal: str, engagement_dir: Path, run_root: Path,
+               target_route: tuple[str, ...], auth_source: Path, image: str,
+               max_validations: int, actor_timeout: float, turn_timeout: float,
+               review_timeout: float) -> None:
+    """Run a Codex lead and independent finding validators inside Kali.
+
+    Scope uses a zero-scope block in pentest.md. Target routes must pin every
+    allowed origin to a host-reachable IP and port. This one-goal path is
+    separate from the legacy interactive run, Swarm, and Ralph modes.
+    """
+    from zero.orchestrator.frozen_scope import ScopeError
+    from zero.runtime.native_cli import NativeCLIError, NativeRunSettings, run_native_codex
+    from zero.runtime.native_supervisor import NativeSessionError
+
+    async def ask_ambiguous(proposal, verdict) -> bool:
+        question = (f"Ambiguous {proposal.tool} action by {proposal.actor_id}: "
+                    f"{verdict.reason}. Approve this one action?")
+        return await asyncio.to_thread(click.confirm, question, default=False)
+
+    settings = NativeRunSettings(
+        engagement_dir=engagement_dir, run_root=run_root, auth_source=auth_source,
+        image=image, goal=goal, target_routes=target_route,
+        max_validations=max_validations, actor_timeout=actor_timeout,
+        turn_timeout=turn_timeout, review_timeout=review_timeout,
+    )
+    try:
+        report = asyncio.run(run_native_codex(settings, operator=ask_ambiguous))
+    except (NativeCLIError, NativeSessionError, ScopeError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Run: {report.run_id}")
+    click.echo(f"Scope SHA-256: {report.scope_digest}")
+    click.echo(f"Host journal: {report.journal_path}")
+    click.echo(f"Outcome: {report.result.outcome}")
+    for record in report.result.records:
+        verdict = record.validation.verdict if record.validation is not None else "pending"
+        click.echo(f"Finding: {record.id} {verdict} {record.finding.title}")
+    if report.result.outcome == "failed":
+        raise click.ClickException(report.result.error or "native run failed")
+
+
 @main.command()
 def init() -> None:
     """Scaffold ./pentest.md and ./.pentest/ in the current directory."""

@@ -19,7 +19,7 @@ from zero.container.native_layout import NativeLayout, _validate_layout
 from zero.findings.schema import Validation
 from zero.findings.store import FindingsStore
 from zero.orchestrator.frozen_scope import FrozenScope, Origin, ScopeError, freeze_pentest_md
-from zero.runtime.command_review import CommandValidatorAgent
+from zero.runtime.command_review import CommandValidatorAgent, OperatorReview
 from zero.runtime.finding_projector import FindingProjection, NativeFindingProjector
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
@@ -81,6 +81,7 @@ class NativeActorManager:
         max_total_actors: int = 0,
         supervisor_factory: SupervisorFactory = NativeCodexSessionSupervisor,
         codex_binary: str = "codex",
+        operator: OperatorReview | None = None,
     ) -> None:
         try:
             _identifier(run_id, "run_id")
@@ -122,6 +123,7 @@ class NativeActorManager:
         self.turn_budgets = dict(turn_budgets)
         self.supervisor_factory = supervisor_factory
         self.codex_binary = codex_binary
+        self.operator = operator
         self._findings_store: FindingsStore | None = None
         self._actors: dict[str, _ActorState] = {}
         self._total_actors = 0
@@ -135,6 +137,16 @@ class NativeActorManager:
 
     def actor(self, actor_id: str) -> NativeActorHandle:
         return self._state(actor_id).handle
+
+    def planned_session_id(self, actor_id: str) -> str:
+        """Identify an actor's journal stream before its container starts."""
+        try:
+            _identifier(actor_id, "actor_id")
+        except ProtocolError as exc:
+            raise NativeActorManagerError("invalid native actor ID") from exc
+        return "native-" + hashlib.sha256(
+            f"{self.run_id}:{actor_id}".encode(),
+        ).hexdigest()[:24]
 
     def _state(self, actor_id: str) -> _ActorState:
         try:
@@ -193,16 +205,17 @@ class NativeActorManager:
             if self.max_total_actors and self._total_actors >= self.max_total_actors:
                 raise NativeActorManagerError("native actor total limit reached")
             layout = self._prepare_layout(actor_id)
-            session_id = "native-" + hashlib.sha256(
-                f"{self.run_id}:{actor_id}".encode(),
-            ).hexdigest()[:24]
+            session_id = self.planned_session_id(actor_id)
             try:
-                supervisor = self.supervisor_factory(
-                    self.journal, layout, image=self.image, session_id=session_id,
-                    run_id=self.run_id, actor_id=actor_id, reviewer=self.reviewer,
-                    auth_source=self.auth_source, target_routes=self.target_routes,
-                    provider_routes=self.provider_routes, codex_binary=self.codex_binary,
-                )
+                options = {
+                    "image": self.image, "session_id": session_id,
+                    "run_id": self.run_id, "actor_id": actor_id, "reviewer": self.reviewer,
+                    "auth_source": self.auth_source, "target_routes": self.target_routes,
+                    "provider_routes": self.provider_routes, "codex_binary": self.codex_binary,
+                }
+                if self.operator is not None:
+                    options["operator"] = self.operator
+                supervisor = self.supervisor_factory(self.journal, layout, **options)
             except BaseException:
                 shutil.rmtree(layout.run_root)
                 raise

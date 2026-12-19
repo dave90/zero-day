@@ -1,0 +1,269 @@
+"""Codex native CLI preflight and host lifecycle without model or Docker use."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from zero.cli import main
+from zero.container.native_egress import GatewayEndpoint
+from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.native_cli import (
+    NativeCLIError, NativeRunReport, NativeRunSettings, parse_target_routes,
+    run_native_codex,
+)
+from zero.runtime.native_single_flow import NativeSingleFlowResult
+
+
+def _engagement(tmp_path: Path, *, version: int = 1, scheme: str = "http") -> Path:
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    if version == 1:
+        rule = (f'{{"version":1,"allow":["{scheme}://fixture.test:8080"],'
+                '"exclude":[]}')
+    else:
+        rule = ('{"version":2,"allow":[{"origin":'
+                f'"{scheme}://fixture.test:8080","path_prefix":"/instance/"}}],'
+                '"exclude":[]}')
+    (engagement / "pentest.md").write_text(f"```zero-scope\n{rule}\n```\n")
+    return engagement
+
+
+def _scope(tmp_path: Path, *, version: int = 1, scheme: str = "http"):
+    return freeze_pentest_md(
+        _engagement(tmp_path, version=version, scheme=scheme), tmp_path / "scope",
+    )
+
+
+def test_target_routes_require_exact_pinned_coverage(tmp_path):
+    scope = _scope(tmp_path)
+    routes = parse_target_routes(scope, ("http://fixture.test:8080=127.0.0.1:8081",))
+    assert routes == {Origin("http", "fixture.test", 8080): GatewayEndpoint("127.0.0.1", 8081)}
+    with pytest.raises(NativeCLIError, match="exactly cover"):
+        parse_target_routes(scope, ())
+    with pytest.raises(NativeCLIError, match="duplicate"):
+        parse_target_routes(scope, (
+            "http://fixture.test:8080=127.0.0.1:8081",
+            "http://FIXTURE.TEST:8080=127.0.0.1:8082",
+        ))
+    for invalid in (
+        "http://fixture.test:8080=example.com:8080",
+        "http://fixture.test:8080/path=127.0.0.1:8080",
+        "http://fixture.test:8080=127.0.0.1",
+    ):
+        with pytest.raises(NativeCLIError, match="ORIGIN=IP:PORT"):
+            parse_target_routes(scope, (invalid,))
+
+
+def test_path_scoped_https_fails_before_actor_start(tmp_path):
+    scope = _scope(tmp_path, version=2, scheme="https")
+    with pytest.raises(NativeCLIError, match="opaque CONNECT"):
+        parse_target_routes(scope, ("https://fixture.test:8080=127.0.0.1:8080",))
+
+
+def _settings(tmp_path: Path) -> NativeRunSettings:
+    engagement = _engagement(tmp_path)
+    auth = tmp_path / "auth.json"
+    auth.write_text("fixture login")
+    return NativeRunSettings(
+        engagement_dir=engagement, run_root=tmp_path / "native-run",
+        auth_source=auth, image="fixture-image", goal="Inspect the local fixture",
+        target_routes=("http://fixture.test:8080=127.0.0.1:8080",),
+    )
+
+
+async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    closed: list[str] = []
+    captured: dict = {}
+    cancel_event = asyncio.Event()
+    cancel_event.set()
+
+    async def on_ready(run_id, journal_path, actor_sessions):
+        assert journal_path.exists()
+        captured["ready"] = (run_id, journal_path, actor_sessions)
+
+    settings = NativeRunSettings(
+        engagement_dir=settings.engagement_dir, run_root=settings.run_root,
+        auth_source=settings.auth_source, image=settings.image, goal=settings.goal,
+        target_routes=settings.target_routes, run_id="studio-run-01",
+        on_ready=on_ready, cancel_event=cancel_event,
+    )
+
+    class Transport:
+        @classmethod
+        async def start(cls, cwd):
+            captured["review_cwd"] = cwd
+            return object()
+
+    class Session:
+        def __init__(self, transport, **kwargs):
+            captured["reviewer_actor"] = kwargs["actor_id"]
+            captured["reviewer_sandbox"] = kwargs["sandbox"]
+            self.actor_id = kwargs["actor_id"]
+
+        async def aclose(self):
+            closed.append("reviewer")
+
+    class Manager:
+        def __init__(self, journal, engagement, run_root, **kwargs):
+            captured["journal"] = journal.path
+            captured["engagement"] = engagement
+            captured["run_root"] = run_root
+            captured["manager"] = kwargs
+
+        def planned_session_id(self, actor_id):
+            return "native-fixture-" + actor_id
+
+        async def close(self):
+            closed.append("manager")
+
+    class Flow:
+        def __init__(self, manager, **kwargs):
+            captured["flow"] = kwargs
+
+        def request_cancel(self):
+            captured["cancelled"] = True
+
+        async def run(self, goal):
+            assert "ready" in captured
+            captured["goal"] = goal
+            return NativeSingleFlowResult("no_findings", "completed")
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport", Transport)
+    monkeypatch.setattr("zero.runtime.native_cli.CodexAppServerSession", Session)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeActorManager", Manager)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeSingleAgentFlow", Flow)
+    monkeypatch.setattr("zero.runtime.native_cli.shutil.which", lambda _name: "/fixture/bin")
+
+    async def operator(_proposal, _verdict):
+        return False
+
+    report = await run_native_codex(settings, operator=operator)
+    assert report.result.outcome == "no_findings"
+    assert report.journal_path.exists()
+    assert not report.journal_path.is_relative_to(settings.engagement_dir)
+    assert report.journal_path.parent.stat().st_mode & 0o777 == 0o700
+    assert captured["ready"] == (
+        "studio-run-01", report.journal_path,
+        {"lead": "native-fixture-lead",
+         "finding-validator-1": "native-fixture-finding-validator-1",
+         "finding-validator-2": "native-fixture-finding-validator-2",
+         "finding-validator-3": "native-fixture-finding-validator-3"},
+    )
+    assert captured["cancelled"] is True
+    assert captured["reviewer_actor"].startswith("command-validator-")
+    assert captured["reviewer_sandbox"] == "read-only"
+    assert captured["manager"]["reviewer"].scope.digest == report.scope_digest
+    assert captured["manager"]["max_concurrent"] == 1
+    assert captured["manager"]["max_total_actors"] == 4
+    assert captured["manager"]["operator"] is operator
+    assert captured["manager"]["target_routes"] == {
+        Origin("http", "fixture.test", 8080): GatewayEndpoint("127.0.0.1", 8080),
+    }
+    assert captured["goal"] == settings.goal
+    assert closed == ["manager", "reviewer"]
+    assert not captured["review_cwd"].exists()
+
+
+async def test_native_command_closes_manager_and_reviewer_after_flow_error(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    closed: list[str] = []
+
+    class Transport:
+        @classmethod
+        async def start(cls, _cwd):
+            return object()
+
+    class Session:
+        actor_id = "command-validator-test"
+
+        def __init__(self, _transport, **_kwargs):
+            pass
+
+        async def aclose(self):
+            closed.append("reviewer")
+
+    class Manager:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def close(self):
+            closed.append("manager")
+
+    class Flow:
+        def __init__(self, _manager, **_kwargs):
+            pass
+
+        async def run(self, _goal):
+            raise RuntimeError("fixture flow failure")
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport", Transport)
+    monkeypatch.setattr("zero.runtime.native_cli.CodexAppServerSession", Session)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeActorManager", Manager)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeSingleAgentFlow", Flow)
+    monkeypatch.setattr("zero.runtime.native_cli.shutil.which", lambda _name: "/fixture/bin")
+    with pytest.raises(RuntimeError, match="fixture flow failure"):
+        await run_native_codex(settings)
+    assert closed == ["manager", "reviewer"]
+
+
+async def test_native_preflight_rejects_auth_in_engagement_before_model(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    auth = settings.engagement_dir / "auth.json"
+    auth.write_text("fixture login")
+    settings = NativeRunSettings(
+        engagement_dir=settings.engagement_dir, run_root=settings.run_root,
+        auth_source=auth, image=settings.image, goal=settings.goal,
+        target_routes=settings.target_routes,
+    )
+    monkeypatch.setattr("zero.runtime.native_cli.shutil.which", lambda _name: "/fixture/bin")
+
+    async def fail_start(_cwd):
+        raise AssertionError("model started before auth preflight")
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport.start", fail_start)
+    with pytest.raises(NativeCLIError, match="outside the engagement"):
+        await run_native_codex(settings)
+
+
+async def test_native_preflight_rejects_unsafe_run_id_and_journal_symlink(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    monkeypatch.setattr("zero.runtime.native_cli.shutil.which", lambda _name: "/fixture/bin")
+
+    async def fail_start(_cwd):
+        raise AssertionError("model started before journal preflight")
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport.start", fail_start)
+    with pytest.raises(NativeCLIError, match="path-safe"):
+        await run_native_codex(replace(settings, run_id="../escape"))
+    host_home = tmp_path / "native-run-host"
+    host_home.symlink_to(settings.engagement_dir)
+    with pytest.raises(NativeCLIError, match="journal directory must be fresh"):
+        await run_native_codex(settings)
+
+
+def test_native_cli_reports_a_failed_flow_without_claiming_findings(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+
+    async def fake_run(_settings, *, operator):
+        assert operator is not None
+        return NativeRunReport(
+            "native-test", tmp_path / "journal.sqlite3", "a" * 64,
+            NativeSingleFlowResult("failed", "failed", error="Docker startup failed"),
+        )
+
+    monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
+    result = CliRunner().invoke(main, [
+        "native-run", "--goal", settings.goal,
+        "--engagement-dir", str(settings.engagement_dir),
+        "--run-root", str(settings.run_root),
+        "--target-route", settings.target_routes[0],
+    ])
+    assert result.exit_code != 0
+    assert "Outcome: failed" in result.output
+    assert "Docker startup failed" in result.output
+    assert "Finding:" not in result.output

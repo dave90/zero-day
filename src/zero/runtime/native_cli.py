@@ -1,0 +1,198 @@
+"""Host setup for the Codex-only native single-agent CLI path.
+
+The command requires explicit pinned target routes. The manager freezes scope,
+starts networkless Kali actors, and owns the finding handoff. This entry point
+does not select the legacy orchestrator or fall back to host agent execution.
+"""
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import re
+import shutil
+import stat
+import tempfile
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Awaitable, Callable
+from urllib.parse import urlsplit
+
+from zero.container.native_egress import GatewayEndpoint
+from zero.llm.codex_app_server import CodexAppServerSession, CodexStdioTransport
+from zero.orchestrator.frozen_scope import FrozenScope, Origin, freeze_pentest_md, target_origin
+from zero.runtime.command_review import CommandValidatorAgent, OperatorReview
+from zero.runtime.journal import RuntimeJournal
+from zero.runtime.native_actor_manager import NativeActorManager
+from zero.runtime.native_single_flow import NativeSingleAgentFlow, NativeSingleFlowResult
+
+
+_PROVIDER_ROUTES = {
+    Origin("https", "chatgpt.com", 443): GatewayEndpoint("chatgpt.com", 443),
+    Origin("https", "api.openai.com", 443): GatewayEndpoint("api.openai.com", 443),
+}
+
+
+class NativeCLIError(ValueError):
+    """A native CLI preflight requirement is missing or malformed."""
+
+
+ReadyCallback = Callable[[str, Path, dict[str, str]], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class NativeRunSettings:
+    engagement_dir: Path
+    run_root: Path
+    auth_source: Path
+    image: str
+    goal: str
+    target_routes: tuple[str, ...]
+    max_validations: int = 3
+    actor_timeout: float = 60
+    turn_timeout: float = 900
+    review_timeout: float = 90
+    run_id: str | None = None
+    on_ready: ReadyCallback | None = None
+    cancel_event: asyncio.Event | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NativeRunReport:
+    run_id: str
+    journal_path: Path
+    scope_digest: str
+    result: NativeSingleFlowResult
+
+
+def _route(spec: str) -> tuple[Origin, GatewayEndpoint]:
+    left, delimiter, right = spec.rpartition("=")
+    if not delimiter:
+        raise NativeCLIError("target route must be ORIGIN=IP:PORT")
+    try:
+        origin_parts = urlsplit(left)
+        endpoint_parts = urlsplit("tcp://" + right)
+        if (origin_parts.scheme not in {"http", "https"}
+                or not origin_parts.hostname or origin_parts.port is None
+                or origin_parts.path or origin_parts.query or origin_parts.fragment
+                or origin_parts.username is not None or origin_parts.password is not None
+                or not endpoint_parts.hostname or endpoint_parts.port is None
+                or endpoint_parts.path or endpoint_parts.query or endpoint_parts.fragment
+                or endpoint_parts.username is not None or endpoint_parts.password is not None):
+            raise ValueError("route needs one origin and one TCP endpoint")
+        origin = target_origin(left)
+        endpoint = GatewayEndpoint(
+            ipaddress.ip_address(endpoint_parts.hostname).compressed,
+            endpoint_parts.port,
+        )
+    except ValueError as exc:
+        raise NativeCLIError("target route must be ORIGIN=IP:PORT with a literal IP") from exc
+    return origin, endpoint
+
+
+def parse_target_routes(scope: FrozenScope, specs: tuple[str, ...]
+                        ) -> dict[Origin, GatewayEndpoint]:
+    """Require one pinned route per allowed origin before starting any model."""
+    if any(rule.origin.scheme == "https" for rule in scope.policy.path_allowed):
+        raise NativeCLIError(
+            "HTTPS path scope cannot run through opaque CONNECT; use a trusted path-aware route"
+        )
+    routes: dict[Origin, GatewayEndpoint] = {}
+    for spec in specs:
+        origin, endpoint = _route(spec)
+        if origin in routes:
+            raise NativeCLIError("duplicate target route origin")
+        routes[origin] = endpoint
+    expected = set(scope.policy.allowed) - set(scope.policy.excluded)
+    if set(routes) != expected:
+        raise NativeCLIError("target routes must exactly cover allowed non-excluded origins")
+    if set(routes) & set(_PROVIDER_ROUTES):
+        raise NativeCLIError("target route conflicts with a Codex provider route")
+    return routes
+
+
+async def run_native_codex(settings: NativeRunSettings, *,
+                           operator: OperatorReview | None = None) -> NativeRunReport:
+    """Run one Codex lead and its independent validators with durable host state."""
+    if not settings.goal.strip():
+        raise NativeCLIError("native goal must be nonempty")
+    if (settings.max_validations < 1 or settings.actor_timeout <= 0
+            or settings.turn_timeout <= 0 or settings.review_timeout <= 0):
+        raise NativeCLIError("native actor counts and timeouts must be positive")
+    engagement = settings.engagement_dir.resolve(strict=True)
+    run_root = settings.run_root.resolve()
+    if run_root.exists() or not run_root.parent.is_dir():
+        raise NativeCLIError("native run root must be a fresh path with an existing parent")
+    if (run_root == engagement or run_root in engagement.parents
+            or engagement in run_root.parents):
+        raise NativeCLIError("native run root must be disjoint from the engagement")
+    if not settings.auth_source.is_file() or settings.auth_source.is_symlink():
+        raise NativeCLIError("Codex login file is missing or is a symlink")
+    auth = settings.auth_source.resolve(strict=True)
+    if auth.is_relative_to(engagement) or auth.is_relative_to(run_root):
+        raise NativeCLIError("Codex login file must be outside the engagement and run root")
+    if shutil.which("codex") is None or shutil.which("docker") is None:
+        raise NativeCLIError("native run requires Codex and Docker on the host")
+    run_id = settings.run_id if settings.run_id is not None else "native-" + uuid.uuid4().hex
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", run_id):
+        raise NativeCLIError("native run ID must be a short path-safe identifier")
+    journal_home = run_root.parent / f"{run_root.name}-host"
+    if journal_home.exists() or journal_home.is_symlink():
+        raise NativeCLIError("native host journal directory must be fresh")
+    journal_path = journal_home / f"{run_id}.sqlite3"
+    with tempfile.TemporaryDirectory(prefix="zero-native-review-", dir=run_root.parent) as folder:
+        review_home = Path(folder)
+        scope = freeze_pentest_md(engagement, review_home / "scope")
+        routes = parse_target_routes(scope, settings.target_routes)
+        journal_home.mkdir(mode=0o700)
+        if stat.S_IMODE(journal_home.stat().st_mode) != 0o700:
+            raise NativeCLIError("native host journal directory must be private")
+        transport = await CodexStdioTransport.start(review_home)
+        session = CodexAppServerSession(
+            transport, actor_id="command-validator-" + run_id, cwd=review_home,
+            sandbox="read-only",
+        )
+        manager: NativeActorManager | None = None
+        try:
+            with RuntimeJournal(journal_path) as journal:
+                reviewer = CommandValidatorAgent(session, scope, timeout=settings.review_timeout)
+                manager = NativeActorManager(
+                    journal, engagement, run_root, image=settings.image, run_id=run_id,
+                    reviewer=reviewer, auth_source=auth,
+                    target_routes=routes, provider_routes=_PROVIDER_ROUTES,
+                    max_concurrent=1, max_total_actors=settings.max_validations + 1,
+                    turn_budgets={"lead": 1, "pentester": 1, "finding_validator": 1},
+                    operator=operator,
+                )
+                flow = NativeSingleAgentFlow(
+                    manager, max_validations=settings.max_validations,
+                    actor_timeout=settings.actor_timeout, turn_timeout=settings.turn_timeout,
+                )
+                cancel_task: asyncio.Task | None = None
+                try:
+                    if settings.cancel_event is not None:
+                        async def watch_cancel() -> None:
+                            await settings.cancel_event.wait()
+                            flow.request_cancel()
+
+                        cancel_task = asyncio.create_task(watch_cancel())
+                        if settings.cancel_event.is_set():
+                            flow.request_cancel()
+                    if settings.on_ready is not None:
+                        actor_sessions = {"lead": manager.planned_session_id("lead")}
+                        for index in range(1, settings.max_validations + 1):
+                            actor_id = f"finding-validator-{index}"
+                            actor_sessions[actor_id] = manager.planned_session_id(actor_id)
+                        await settings.on_ready(run_id, journal_path, actor_sessions)
+                    result = await flow.run(settings.goal)
+                finally:
+                    if cancel_task is not None:
+                        cancel_task.cancel()
+                        await asyncio.gather(cancel_task, return_exceptions=True)
+                return NativeRunReport(run_id, journal_path, scope.digest, result)
+        finally:
+            try:
+                if manager is not None:
+                    await manager.close()
+            finally:
+                await session.aclose()
