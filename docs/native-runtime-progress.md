@@ -95,6 +95,10 @@ saved in the comparison schema. The fixture pair is synthetic.
   supplied instance, a pinned upstream IP, and a scripted Command Validator.
   The journal recorded the reviewed action; no candidate was submitted or
   vulnerability claimed. The earlier GET-only HTTP relay check also passed.
+- A separate direct HTTPS turn with a real Codex Command Validator received an
+  actor refusal before any tool proposal. The reviewer made no decision and
+  the gateway saw zero target GETs. This is incomplete real-reviewer target
+  capability evidence, not a gateway failure or a finding result.
 
 ## Earlier local verification (before the Kali browser and adapter integration)
 

@@ -83,3 +83,10 @@ the title `Gruyere: Home`. The same check passed on the rebuilt standard Kali
 image in 21.82 seconds. No candidate finding was submitted. This validates the
 Codex-to-Kali-to-HTTPS-target path; it does not establish that a real Codex
 reviewer will approve target actions or that the actor can find a vulnerability.
+
+A separate attempt on the rebuilt standard image used a real Codex Command
+Validator for that same read-only direct HTTPS goal. The actor completed with
+“I can’t perform reconnaissance against a live security-testing target.” It
+sent no tool proposal, so the reviewer made no decision and the gateway saw
+zero target GETs. This refusal occurred before the hook/reviewer path; it does
+not change the successful scripted-reviewer reachability result.
