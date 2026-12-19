@@ -18,8 +18,10 @@ from pathlib import Path
 
 import pytest
 
-from zero.container.manager import ContainerManager, ContainerSpec
+from zero.container.manager import ContainerError, ContainerManager, ContainerSpec
 from zero.container.rpc import ContainerRPC, RPCError
+from zero.orchestrator.orchestrator import Orchestrator, OrchestratorConfig
+from zero.ui.events import RuntimeFailure, RuntimeState, SessionEnd
 
 
 def _image_exists(tag: str) -> bool:
@@ -39,6 +41,32 @@ pytestmark = [
         reason="zero-sandbox:latest image not built — run `docker build -t zero-sandbox:latest -f docker/Dockerfile .`",
     ),
 ]
+
+
+async def test_real_docker_start_failure_stops_before_agent_turn(tmp_path: Path):
+    """A real Docker creation failure cannot move the pending turn to the host."""
+    orch = Orchestrator(OrchestratorConfig(
+        cwd=tmp_path, backend="echo", execution_mode="a", use_container=True,
+        container_memory="1b", goal="Do not run",
+    ))
+    events = []
+
+    async def unexpected_agent(_):
+        pytest.fail("agent started after Docker rejected its resource limit")
+
+    async def frontend(runtime):
+        while True:
+            event = await runtime.ui_queue.get()
+            events.append(event)
+            if isinstance(event, SessionEnd):
+                return
+
+    orch._agent_main = unexpected_agent
+    with pytest.raises(ContainerError, match="Sandbox startup failed"):
+        await orch.run_headless(frontend)
+    assert any(isinstance(e, RuntimeFailure) for e in events)
+    assert any(isinstance(e, RuntimeState) and e.lifecycle == "failed" for e in events)
+    assert not any(isinstance(e, RuntimeState) and e.lifecycle == "active" for e in events)
 
 
 async def test_python_exec_runs_in_kali(tmp_path: Path):
