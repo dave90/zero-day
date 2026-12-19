@@ -172,7 +172,7 @@ test("Studio displays native review provenance and operator questions", async ({
     });
   await expect(
     page.getByText(
-      "Frozen scope and network routing apply to native actions. Review the recorded decisions and evidence.",
+      /Frozen scope and network routing apply to native actions\. This session accepts one goal\./,
     ),
   ).toBeVisible();
   await activity.scrollIntoViewIfNeeded();
