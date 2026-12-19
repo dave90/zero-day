@@ -316,6 +316,33 @@ async def test_lead_wait_timeout_fails_and_closes_actor(tmp_path: Path):
         journal.close()
 
 
+async def test_lead_timeout_projects_candidate_acknowledged_before_stall(
+    tmp_path: Path, monkeypatch,
+):
+    manager, journal, engagement = _manager(tmp_path, {"lead": _Plan()})
+    original_wait = _Supervisor.wait_turn
+
+    async def stall_after_candidate(self, turn_id, *, timeout=30):
+        if self.actor_id != "lead":
+            return await original_wait(self, turn_id, timeout=timeout)
+        finding = Finding(title="Pending evidence", summary="Observed before stall",
+                          endpoint="GET /orders/1041", evidence="Read response")
+        self._emit("candidate_finding", turn_id,
+                   {"finding": finding.model_dump(mode="json")}, 0)
+        raise TimeoutError("simulated stalled turn")
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", stall_after_candidate)
+    try:
+        result = await NativeSingleAgentFlow(manager).run("Investigate")
+        assert result.outcome == "failed" and "TimeoutError" in result.error
+        assert len(result.records) == 1 and result.records[0].validation is None
+        assert len(FindingsStore(engagement / ".pentest" / "findings")
+                   .all_records("pending")) == 1
+        assert _Supervisor.instances[0].closed and manager.active_count == 0
+    finally:
+        journal.close()
+
+
 async def test_cancel_validator_keeps_candidate_pending(tmp_path: Path):
     gate = asyncio.Event()
     manager, journal, engagement = _manager(tmp_path, {

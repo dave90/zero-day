@@ -14,7 +14,7 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from zero.findings.schema import FindingRecord, Validation, Verdict
-from zero.runtime.native_actor_manager import NativeActorManager
+from zero.runtime.native_actor_manager import NativeActorManager, NativeActorManagerError
 from zero.runtime.native_supervisor import NativeSessionError
 
 
@@ -121,8 +121,22 @@ class NativeSingleAgentFlow:
             try:
                 result = await self._run(prompt)
             except Exception as exc:  # noqa: BLE001
+                error = f"{type(exc).__name__}: {exc}"
+                records: tuple[FindingRecord, ...] = ()
+                try:
+                    self.manager.actor(self.lead_actor_id)
+                except NativeActorManagerError:
+                    pass
+                else:
+                    try:
+                        records = self.manager.project_candidate_findings(
+                            self.lead_actor_id,
+                        ).records
+                    except Exception as projection_exc:  # noqa: BLE001
+                        error += ("; candidate projection failed: "
+                                  f"{type(projection_exc).__name__}: {projection_exc}")
                 result = NativeSingleFlowResult(
-                    "failed", "unknown", error=f"{type(exc).__name__}: {exc}",
+                    "failed", "unknown", records=records, error=error,
                 )
         finally:
             try:
