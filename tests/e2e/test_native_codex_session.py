@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import shutil
 import stat
@@ -22,7 +23,9 @@ from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_actor_manager import NativeActorManager
+from zero.runtime.native_codex_auth import NativeCodexAuthState
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
+from zero.runtime.native_supervisor import NativeSessionError
 
 
 IMAGE = os.environ.get("ZERO_NATIVE_IMAGE", "zero-sandbox:latest")
@@ -121,6 +124,87 @@ class _FakeCodexSupervisor(NativeCodexSessionSupervisor):
             "--mount", f"type=bind,src={FAKE_CODEX},dst=/usr/local/bin/fake-codex,readonly",
         ]
         return args
+
+
+async def test_codex_auth_refresh_survives_turn_and_new_container(tmp_path: Path):
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        "# Synthetic scope\n```zero-scope\n"
+        '{"version":1,"allow":["http://host.docker.internal:8080"],'
+        '"exclude":["http://host.docker.internal:9090"]}\n```\n',
+        encoding="utf-8",
+    )
+    layout = prepare_native_layout(engagement, tmp_path / "private-run")
+    auth_source = tmp_path / "fake-host-auth.json"
+    auth_source.write_text('{"synthetic":"initial"}', encoding="utf-8")
+    state = NativeCodexAuthState(layout.run_root)
+    routes = {Origin("http", "host.docker.internal", 8080):
+              GatewayEndpoint("127.0.0.1", 8080)}
+
+    def make_supervisor(journal: RuntimeJournal, session_id: str) -> _FakeCodexSupervisor:
+        return _FakeCodexSupervisor(
+            journal, layout, image=IMAGE, session_id=session_id,
+            run_id="auth-refresh-run", actor_id="lead",
+            reviewer=CommandValidatorAgent(_Reviewer(), layout.scope),
+            auth_source=auth_source, target_routes=routes,
+            codex_binary="/usr/local/bin/fake-codex",
+        )
+
+    def replace_container_auth(container: str, value: str) -> None:
+        result = subprocess.run([
+            "docker", "exec", "-i", "--user", "10001:10001", container,
+            "python3", "-c",
+            "from pathlib import Path; import sys; "
+            "Path('/codex-home/auth.json').write_text(sys.stdin.read())",
+        ], input=value, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr[:200]
+
+    after_turn = b'{"synthetic":"after-turn"}'
+    after_close = b'{"synthetic":"after-close"}'
+    with _Fixture(8080) as allowed, _Fixture(9090) as excluded:
+        with RuntimeJournal(tmp_path / "host-journal" / "events.sqlite3") as journal:
+            first = make_supervisor(journal, "auth-session-1")
+            try:
+                await first.start(timeout=45)
+                assert state.path.read_bytes() == auth_source.read_bytes()
+                assert str(state.root) not in " ".join(first._container_args())
+                replace_container_auth(first.name, after_turn.decode())
+                await first.start_turn("review local fixture", turn_id="auth-turn-1")
+                finished = await first.wait_turn("auth-turn-1", timeout=30)
+                assert finished["payload"]["status"] == "completed"
+                assert state.path.read_bytes() == after_turn
+                replace_container_auth(first.name, after_close.decode())
+            finally:
+                await first.close()
+            assert state.path.read_bytes() == after_close
+            assert stat.S_IMODE(state.path.stat().st_mode) == 0o600
+            assert auth_source.read_bytes() == b'{"synthetic":"initial"}'
+
+            second = make_supervisor(journal, "auth-session-2")
+            try:
+                await second.start(timeout=45)
+                digest = subprocess.run([
+                    "docker", "exec", "--user", "10001:10001", second.name,
+                    "python3", "-c",
+                    "import hashlib,pathlib; print(hashlib.sha256("
+                    "pathlib.Path('/codex-home/auth.json').read_bytes()).hexdigest())",
+                ], capture_output=True, text=True, timeout=10)
+                assert digest.returncode == 0
+                assert digest.stdout.strip() == hashlib.sha256(after_close).hexdigest()
+                replace_container_auth(second.name, "not-json")
+                await second.start_turn("review local fixture", turn_id="auth-turn-2")
+                with pytest.raises(NativeSessionError, match="Codex auth checkpoint"):
+                    await second.wait_turn("auth-turn-2", timeout=30)
+                assert state.path.read_bytes() == after_close
+                assert subprocess.run(
+                    ["docker", "container", "inspect", second.name], capture_output=True,
+                ).returncode != 0
+            finally:
+                await second.close()
+            assert allowed.visits == ["/start", "/start"] and excluded.visits == []
+            assert not (layout.work_dir / "auth.json").exists()
+            assert not (layout.evidence_dir / "auth.json").exists()
 
 
 async def test_reviewed_native_codex_session_round_trip_and_cancel(tmp_path: Path):

@@ -27,6 +27,7 @@ from zero.runtime.command_review import (
     JournalReviewBinding, OperatorReview, ReviewAudit,
 )
 from zero.runtime.journal import RuntimeJournal
+from zero.runtime.native_codex_auth import MAX_AUTH_BYTES, NativeCodexAuthState
 from zero.runtime.native_supervisor import NativeSessionError, NativeSessionSupervisor, _docker
 from zero.runtime.protocol import HostCommand, HostEvent
 from zero.runtime.stdio_collector import RuntimeStdioCollector
@@ -56,6 +57,16 @@ _WRITE_FILE = (
     "with os.fdopen(fd,'wb') as output:\n"
     " output.write(sys.stdin.buffer.read()); output.flush(); os.fsync(output.fileno())\n"
     "os.chmod(sys.argv[1],int(sys.argv[2],8))\n"
+)
+_READ_AUTH = (
+    "import os,stat,sys\n"
+    "fd=os.open('/codex-home/auth.json',os.O_RDONLY|os.O_NOFOLLOW)\n"
+    "with os.fdopen(fd,'rb') as source:\n"
+    " info=os.fstat(source.fileno())\n"
+    " assert stat.S_ISREG(info.st_mode) and info.st_size<=int(sys.argv[1])\n"
+    " raw=source.read(int(sys.argv[1])+1)\n"
+    " assert len(raw)<=int(sys.argv[1])\n"
+    " sys.stdout.buffer.write(raw)\n"
 )
 _PROBE_ACCESS = (
     "import hashlib,os,pathlib,stat,sys\n"
@@ -113,6 +124,8 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         self.egress_observer = egress_observer
         self._scope_mount = layout.run_root / "actor-scope.md"
         self._auth_stage = layout.run_root / "auth-stage"
+        self._auth_state = NativeCodexAuthState(layout.run_root)
+        self._actor_home_staged = False
         self._gateway: ScopeGateway | None = None
         self._egress_relay: DockerExecEgressRelay | None = None
         self._review_bridge: DockerExecReviewBridge | None = None
@@ -138,8 +151,10 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         agent_home.mkdir(mode=0o700)
         reviewer_home.mkdir(mode=0o700)
         auth = agent_home / "auth.json"
-        shutil.copyfile(self.auth_source, auth)
-        auth.chmod(0o600)
+        raw_auth = self._auth_state.current_or_seed(self.auth_source)
+        fd = os.open(auth, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            output.write(raw_auth)
         (agent_home / "config.toml").write_text(
             _playwright_config(self.actor_id), encoding="utf-8",
         )
@@ -200,6 +215,29 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             "/usr/bin/python3", "-I", "-c", _PROBE_ACCESS, self.layout.scope.digest,
         ):
             raise NativeSessionError("actor cannot read frozen scope or write work/evidence")
+        self._actor_home_staged = True
+
+    async def _checkpoint_codex_auth(self) -> None:
+        """Read only auth.json from tmpfs into an atomic host-private checkpoint."""
+        if not self._actor_home_staged or not self._container_started:
+            raise NativeSessionError("Codex auth home is unavailable for checkpoint")
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "docker", "exec", "--user", "10001:10001", self.name,
+                "/usr/bin/python3", "-I", "-c", _READ_AUTH, str(MAX_AUTH_BYTES),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                stdout, _ = await asyncio.wait_for(process.communicate(), 20)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+                raise NativeSessionError("Codex auth checkpoint timed out") from None
+            if process.returncode or len(stdout) > MAX_AUTH_BYTES:
+                raise NativeSessionError("Codex auth checkpoint read failed")
+            self._auth_state.persist(stdout)
+        except OSError as exc:
+            raise NativeSessionError("Codex auth checkpoint unavailable") from exc
 
     def _worker_args(self, hook_env: dict[str, str]) -> list[str]:
         env = {
@@ -313,6 +351,17 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             # A provider terminal event does not prove all native descendants
             # stopped. Docker removal is the termination boundary.
             await self.close()
+        elif not self._closing_session:
+            try:
+                await self._checkpoint_codex_auth()
+            except Exception as exc:
+                try:
+                    await self.close()
+                except Exception as close_exc:
+                    raise NativeSessionError(
+                        "Codex auth checkpoint and session teardown failed"
+                    ) from close_exc
+                raise NativeSessionError("Codex auth checkpoint failed") from exc
         return event
 
     async def close(self) -> None:
@@ -330,6 +379,11 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         # Stop target/provider traffic before reporting session closure. A
         # removal failure leaves the session open so cleanup can be retried.
         close_error: Exception | None = None
+        if self._actor_home_staged and self._container_started:
+            try:
+                await self._checkpoint_codex_auth()
+            except Exception as exc:  # noqa: BLE001
+                close_error = exc
         for close in (
             (lambda: asyncio.to_thread(self._gateway.close)) if self._gateway else None,
             self._review_bridge.aclose if self._review_bridge else None,
@@ -343,6 +397,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
                 close_error = close_error or exc
         await super()._teardown()
         if not self._container_started:
+            self._actor_home_staged = False
             shutil.rmtree(self._auth_stage, ignore_errors=True)
             self._scope_mount.unlink(missing_ok=True)
             for directory in (self.layout.work_dir, self.layout.evidence_dir):
