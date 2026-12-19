@@ -12,3 +12,9 @@ file, and 512 MiB of retained copies per Studio session. The service syncs
 periodically and once more before sealing, so sealed history remains readable
 after the private native run directory is removed. A later Studio session gets
 its own artifact path and history snapshot.
+
+After a Studio restart, the service first fences that run against late worker
+starts and verifies Docker cleanup. It then replays committed native journal
+rows, copies the final actor files, and seals the interrupted run before
+allowing its attack to start again or be deleted. If cleanup or recovery cannot
+be verified, the session stays in `stopping` and a later request can retry it.
