@@ -22,7 +22,7 @@ from zero.runtime.native_validation_flow import (
 )
 
 
-OrchestratedOutcome = Literal["no_findings", "candidates", "cancelled", "failed"]
+OrchestratedOutcome = Literal["no_candidates", "candidates", "cancelled", "failed"]
 MAX_PLAN_BYTES = 32_768
 MAX_GOAL_CHARS = 2_000
 
@@ -208,7 +208,7 @@ class NativeOrchestratedFlow:
                 error=f"{first.actor_id}: {first.error or first.status}",
             )
         if not records:
-            return NativeOrchestratedResult("no_findings", lead_status, pentesters)
+            return NativeOrchestratedResult("no_candidates", lead_status, pentesters)
 
         attempts: list[NativeValidationAttempt] = []
         for index, record in enumerate(records[:self.max_validations], start=1):

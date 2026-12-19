@@ -12,7 +12,8 @@ directory. Candidate events acknowledged by the host journal are projected as
 pending evidence, including when a later actor turn fails or is cancelled.
 Only a completed investigating turn can receive a validator verdict.
 Cross-actor duplicates share one canonical finding. A completed run with an
-empty plan and no candidates is a normal `no_findings` result.
+empty plan and no candidates is a `no_candidates` result; it does not claim a
+complete or clean assessment.
 
 For each pending canonical finding, the host starts a separate Finding
 Validator actor. The shared native validator runner accepts one exact JSON

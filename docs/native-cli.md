@@ -53,6 +53,6 @@ journal projector without missing the first event.
 An integrated Codex-only smoke run on the Kali image completed in 15 seconds.
 The host journal recorded `printf hello` as a Bash proposal, a frozen-scope
 allowance, a separate real Codex Command Validator approval, and a completed
-tool action with exit code 0. The CLI reported `no_findings`, and no native
+tool action with exit code 0. The CLI reported `no_candidates`, and no native
 actor container remained. This checks the CLI connection and cleanup, not
 vulnerability detection.

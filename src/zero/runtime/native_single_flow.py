@@ -22,7 +22,7 @@ from zero.runtime.native_validation_flow import (
 )
 
 
-FlowOutcome = Literal["no_findings", "candidates", "cancelled", "failed"]
+FlowOutcome = Literal["no_candidates", "candidates", "cancelled", "failed"]
 __all__ = [
     "NativeSingleAgentFlow", "NativeSingleFlowResult", "NativeValidationAttempt",
     "NativeValidationOutputError", "parse_native_validation",
@@ -41,9 +41,10 @@ class NativeSingleFlowResult:
 class NativeSingleAgentFlow:
     """Run one lead turn, then bounded independent validator turns.
 
-    A completed lead turn with no committed candidate event is a normal
-    no-finding result. Text alone never becomes a finding. Invalid validator
-    output leaves the host candidate pending and cannot commit a verdict.
+    A completed lead turn with no committed candidate event has no candidates;
+    it does not establish a clean assessment. Text alone never becomes a finding.
+    Invalid validator output leaves the host candidate pending and cannot
+    commit a verdict.
     """
 
     def __init__(self, manager: NativeActorManager, *, lead_actor_id: str = "lead",
@@ -131,7 +132,7 @@ class NativeSingleAgentFlow:
         if lead_status != "completed":
             return NativeSingleFlowResult("failed", lead_status, projected.records)
         if not projected.records:
-            return NativeSingleFlowResult("no_findings", lead_status)
+            return NativeSingleFlowResult("no_candidates", lead_status)
         attempts: list[NativeValidationAttempt] = []
         for index, record in enumerate(projected.records[:self.max_validations], start=1):
             if self._cancel.is_set():

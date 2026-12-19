@@ -131,7 +131,7 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
         async def run(self, goal):
             assert "ready" in captured
             captured["goal"] = goal
-            return NativeSingleFlowResult("no_findings", "completed")
+            return NativeSingleFlowResult("no_candidates", "completed")
 
     monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport", Transport)
     monkeypatch.setattr("zero.runtime.native_cli.CodexAppServerSession", Session)
@@ -143,7 +143,7 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
         return False
 
     report = await run_native_codex(settings, operator=operator)
-    assert report.result.outcome == "no_findings"
+    assert report.result.outcome == "no_candidates"
     assert report.journal_path.exists()
     assert not report.journal_path.is_relative_to(settings.engagement_dir)
     assert report.journal_path.parent.stat().st_mode & 0o777 == 0o700

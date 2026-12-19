@@ -28,7 +28,7 @@ async def test_empty_dispatch_and_no_candidates_is_no_finding(tmp_path: Path):
     )
     try:
         result = await NativeOrchestratedFlow(manager).run("Check the scoped app")
-        assert result.outcome == "no_findings"
+        assert result.outcome == "no_candidates"
         assert result.lead_status == "completed"
         assert result.pentesters == result.records == result.attempts == ()
         assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
@@ -298,7 +298,7 @@ async def test_orchestrated_flow_is_one_shot(tmp_path: Path):
     )
     try:
         flow = NativeOrchestratedFlow(manager)
-        assert (await flow.run("Investigate")).outcome == "no_findings"
+        assert (await flow.run("Investigate")).outcome == "no_candidates"
         with pytest.raises(RuntimeError, match="one-shot"):
             await flow.run("Investigate again")
     finally:

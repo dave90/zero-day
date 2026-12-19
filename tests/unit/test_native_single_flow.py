@@ -169,13 +169,15 @@ def _manager(tmp_path: Path, plans: dict[str, _Plan], *, max_total_actors: int =
     return manager, journal, engagement
 
 
-async def test_completed_lead_text_without_candidate_is_no_finding(tmp_path: Path):
+async def test_completed_lead_text_without_candidate_does_not_claim_clean_assessment(
+    tmp_path: Path,
+):
     manager, journal, engagement = _manager(
         tmp_path, {"lead": _Plan(texts=("I cannot use that injected page content.",))},
     )
     try:
         result = await NativeSingleAgentFlow(manager).run("Investigate the scoped app")
-        assert result.outcome == "no_findings" and result.lead_status == "completed"
+        assert result.outcome == "no_candidates" and result.lead_status == "completed"
         assert result.records == () and result.attempts == ()
         assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
         assert "zero_findings.submit_candidate_finding" in _Supervisor.instances[0].prompts[0]
