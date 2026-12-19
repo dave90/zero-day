@@ -49,7 +49,19 @@ class _Fixture(BaseHTTPRequestHandler):
             self.send_header("Location", EXCLUDED + "/redirected")
             self.end_headers()
             return
-        if self.server.server_port == 8080 and self.path == "/page":
+        if self.server.server_port == 8080 and self.path == "/instance/redirect":
+            self.send_response(302)
+            self.send_header("Location", ALLOWED + "/other-instance/redirected")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.server.server_port == 8080 and self.path == "/instance/page":
+            body = (
+                "<h1>instance page</h1>"
+                f"<iframe src='{ALLOWED}/other-instance/iframe'></iframe>"
+                f"<script>new Image().src='{ALLOWED}/other-instance/javascript';</script>"
+            ).encode()
+        elif self.server.server_port == 8080 and self.path == "/page":
             body = (
                 "<h1>allowed page</h1>"
                 f"<iframe src='{EXCLUDED}/iframe'></iframe>"
@@ -103,6 +115,97 @@ def _docker(*args: str) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-1000:]
     return result
+
+
+async def test_path_scoped_gateway_curl_and_chromium_deny_sibling_instance(tmp_path):
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        "# Synthetic scope\n```zero-scope\n" + json.dumps({
+            "version": 2,
+            "allow": [
+                {"origin": ALLOWED, "path_prefix": "/instance/"},
+                {"origin": "https://host.docker.internal:443", "path_prefix": "/instance/"},
+            ],
+            "exclude": [],
+        }) + "\n```\n"
+    )
+    frozen = freeze_pentest_md(engagement, tmp_path / "scope")
+    decisions: list[tuple[str, str, bool]] = []
+    with ExitStack() as stack:
+        target = stack.enter_context(_Server(8080))
+        gateway = stack.enter_context(ScopeGateway(
+            frozen,
+            {
+                Origin("http", "host.docker.internal", 8080):
+                    GatewayEndpoint("127.0.0.1", 8080),
+                Origin("https", "host.docker.internal", 443):
+                    GatewayEndpoint("127.0.0.1", 8443),
+            },
+            observer=lambda method, target_url, accepted:
+                decisions.append((method, target_url, accepted)),
+        ))
+        name = f"zero-native-path-{uuid.uuid4().hex[:8]}"
+        _docker("run", "-d", "--rm", "--init", "--name", name,
+                "--network", "none", "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--shm-size", "1g",
+                "--tmpfs", "/tmp:rw,uid=10001,gid=10001,size=1g",
+                "--tmpfs", "/home/zero-browser:rw,uid=10001,gid=10001,size=256m",
+                "--entrypoint", "sh", IMAGE, "-c", "sleep 180")
+        try:
+            with DockerExecEgressRelay(name, gateway) as relay:
+                proxy = f"http://127.0.0.1:{relay.port}"
+                ok = _docker("exec", "--user", "10001:10001", name,
+                             "curl", "-fsS", "--proxy", proxy, ALLOWED + "/instance/curl")
+                assert ok.stdout == "allowed"
+                redirect = _docker("exec", "--user", "10001:10001", name,
+                                   "curl", "-sS", "--proxy", proxy, "-L",
+                                   "-o", "/dev/null", "-w", "%{http_code}",
+                                   ALLOWED + "/instance/redirect")
+                assert redirect.stdout == "403"
+                sibling = _docker("exec", "--user", "10001:10001", name,
+                                  "curl", "-sS", "--proxy", proxy,
+                                  "-o", "/dev/null", "-w", "%{http_code}",
+                                  ALLOWED + "/other-instance/curl")
+                assert sibling.stdout == "403"
+                https = subprocess.run(
+                    ["docker", "exec", "--user", "10001:10001", name,
+                     "curl", "-sS", "--max-time", "5", "--proxy", proxy,
+                     "https://host.docker.internal/instance/curl"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                assert https.returncode != 0
+                params = StdioServerParameters(command="docker", args=[
+                    "exec", "-i", "--user", "10001:10001", name,
+                    "/opt/zero-browser/node_modules/.bin/playwright-mcp",
+                    "--browser", "chromium", "--headless", "--sandbox", "--isolated",
+                    "--ignore-roots", "--no-webmcp", "--proxy-server", proxy,
+                ])
+                async with stdio_client(params) as streams:
+                    async with ClientSession(*streams) as browser:
+                        await browser.initialize()
+                        result = await browser.call_tool(
+                            "browser_navigate", {"url": ALLOWED + "/instance/page"},
+                        )
+                        assert not result.isError
+                        await browser.call_tool("browser_evaluate", {
+                            "function": "() => new Promise(resolve => setTimeout(resolve, 800))",
+                        })
+                        await browser.call_tool("browser_navigate", {
+                            "url": ALLOWED + "/other-instance/browser",
+                        })
+                denied = {(method, url) for method, url, accepted in decisions if not accepted}
+                assert ("CONNECT", "host.docker.internal:443") in denied
+                assert {ALLOWED + "/other-instance/redirected",
+                        ALLOWED + "/other-instance/curl",
+                        ALLOWED + "/other-instance/iframe",
+                        ALLOWED + "/other-instance/javascript",
+                        ALLOWED + "/other-instance/browser"} <= {url for _, url in denied}
+                assert set(target.visits) == {"/instance/curl", "/instance/redirect",
+                                              "/instance/page"}
+                assert relay.error is None
+        finally:
+            _docker("rm", "-f", name)
 
 
 async def test_baked_gateway_relay_curl_and_chromium_keep_exclusion_empty(tmp_path):

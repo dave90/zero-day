@@ -23,6 +23,15 @@ def _brief(*, allow: list[str], exclude: list[str]) -> str:
     return "# Engagement\n\nInvestigate the target.\n\n```zero-scope\n" + json.dumps(policy) + "\n```\n"
 
 
+def _path_brief(*, allow: list[object], exclude: list[object]) -> str:
+    policy = {"version": 2, "allow": allow, "exclude": exclude}
+    return "# Engagement\n\n```zero-scope\n" + json.dumps(policy) + "\n```\n"
+
+
+def _path_rule(prefix: str, origin: str = "https://google-gruyere.appspot.com:443") -> dict[str, str]:
+    return {"origin": origin, "path_prefix": prefix}
+
+
 def test_exact_origin_and_explicit_exclusion_precedence():
     policy = parse_scope(_brief(
         allow=["HTTP://HOST.DOCKER.INTERNAL:8080", "https://[2001:db8::1]:8443"],
@@ -38,6 +47,60 @@ def test_exact_origin_and_explicit_exclusion_precedence():
     assert policy.classify_target("https://[2001:db8::1]:8443/login") == TargetDecision.ALLOWED
     assert policy.classify_target("http://host.docker.internal:8081/") == TargetDecision.OUT_OF_SCOPE
     assert policy.classify_target("https://host.docker.internal:8080/") == TargetDecision.OUT_OF_SCOPE
+
+
+def test_version_two_exact_instance_prefix_and_path_exclusion():
+    instance = "/554906294150075200827896525189694841833/"
+    policy = parse_scope(_path_brief(
+        allow=[_path_rule(instance)],
+        exclude=[_path_rule(instance + "private/")],
+    ))
+    origin = Origin("https", "google-gruyere.appspot.com", 443)
+    assert policy.allowed == (origin,)
+    assert policy.classify_target(origin.url + instance) == TargetDecision.ALLOWED
+    assert policy.classify_target(origin.url + instance + "a?q=1") == TargetDecision.ALLOWED
+    assert policy.classify_target(origin.url + instance + "private/a") == TargetDecision.EXCLUDED
+    assert policy.classify_target(origin.url + "/554906294150075200827896525189694841834/") == (
+        TargetDecision.OUT_OF_SCOPE
+    )
+    assert policy.classify_target(origin.url + instance[:-1] + "X/page") == (
+        TargetDecision.OUT_OF_SCOPE
+    )
+    assert policy.classify_target("http://google-gruyere.appspot.com:80" + instance) == (
+        TargetDecision.OUT_OF_SCOPE
+    )
+
+
+@pytest.mark.parametrize("path", [
+    "/id/%2e%2e/other", "/id/../other", "/id/./other", "/id//other",
+    "/id/;other", "/id/\\other", "/id/é", "//id/other", "/id/other#fragment",
+])
+def test_version_two_refuses_ambiguous_target_paths(path: str):
+    policy = parse_scope(_path_brief(allow=[_path_rule("/id/")], exclude=[]))
+    with pytest.raises(ScopeError):
+        policy.classify_target("https://google-gruyere.appspot.com:443" + path)
+
+
+@pytest.mark.parametrize("entry", [
+    {"origin": "http://example.com:80", "path_prefix": "/id"},
+    {"origin": "http://example.com:80", "path_prefix": "id/"},
+    {"origin": "http://example.com:80", "path_prefix": "/id/../"},
+    {"origin": "http://example.com:80", "path_prefix": "/id/%2f"},
+    {"origin": "http://example.com:80/id/", "path_prefix": "/id/"},
+    {"origin": "http://example.com:80", "path_prefix": "/id/", "extra": True},
+    "http://example.com:80/id/",
+])
+def test_version_two_refuses_ambiguous_or_unknown_path_rules(entry: object):
+    with pytest.raises(ScopeError):
+        parse_scope(_path_brief(allow=[entry], exclude=[]))
+
+
+def test_version_two_rejects_duplicate_path_rules_and_empty_allow():
+    rule = _path_rule("/id/", "http://example.com:80")
+    with pytest.raises(ScopeError, match="duplicate"):
+        parse_scope(_path_brief(allow=[rule, rule], exclude=[]))
+    with pytest.raises(ScopeError, match="at least one"):
+        parse_scope(_path_brief(allow=[], exclude=[]))
 
 
 @pytest.mark.parametrize("entry", [

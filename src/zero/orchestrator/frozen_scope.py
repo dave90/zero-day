@@ -6,10 +6,12 @@
     {"version": 1, "allow": ["http://host.docker.internal:8080"], "exclude": []}
     ```
 
-Every entry names a scheme, host, and port. An origin covers all paths; path-only
-restrictions cannot be represented here and must be rejected until the network
-boundary can enforce them. This module prepares a policy and host-owned snapshot;
-it does not enforce network access or change the existing runtime's advisory scope.
+Version 1 entries name a scheme, host, and port and cover all paths. Version 2
+rules name an origin and a slash-terminated path prefix. A path-scoped HTTPS
+origin cannot be opened through an opaque CONNECT tunnel. The gateway refuses
+it until a trusted TLS inspection path exists. This module prepares a policy
+and host-owned snapshot; it does not enforce network access or change the
+existing runtime's advisory scope.
 """
 from __future__ import annotations
 
@@ -52,14 +54,35 @@ class Origin:
         return f"{self.scheme}://{host}:{self.port}"
 
 
+@dataclass(frozen=True, slots=True, order=True)
+class PathScope:
+    origin: Origin
+    path_prefix: str
+
+    def matches(self, origin: Origin, path: str) -> bool:
+        return self.origin == origin and path.startswith(self.path_prefix)
+
+
 @dataclass(frozen=True, slots=True)
 class ScopePolicy:
     allowed: tuple[Origin, ...]
     excluded: tuple[Origin, ...]
+    path_allowed: tuple[PathScope, ...] = ()
+    path_excluded: tuple[PathScope, ...] = ()
 
     def classify_target(self, url: str) -> TargetDecision:
         """Classify a concrete URL; exclusions win even when also allowed."""
         origin = _parse_origin(url, allow_path=True)
+        if self.path_allowed:
+            parts = urlsplit(url)
+            if parts.fragment:
+                raise ScopeError("path scope cannot classify URL fragments")
+            path = _scoped_path(parts.path or "/")
+            if any(rule.matches(origin, path) for rule in self.path_excluded):
+                return TargetDecision.EXCLUDED
+            if any(rule.matches(origin, path) for rule in self.path_allowed):
+                return TargetDecision.ALLOWED
+            return TargetDecision.OUT_OF_SCOPE
         if origin in self.excluded:
             return TargetDecision.EXCLUDED
         if origin in self.allowed:
@@ -92,8 +115,17 @@ def parse_scope(text: str) -> ScopePolicy:
         raise ScopeError("zero-scope must be valid JSON with unique keys") from exc
     if not isinstance(data, dict) or set(data) != {"version", "allow", "exclude"}:
         raise ScopeError("zero-scope requires only version, allow, and exclude")
-    if type(data["version"]) is not int or data["version"] != 1:
+    if type(data["version"]) is not int or data["version"] not in {1, 2}:
         raise ScopeError("unsupported zero-scope version")
+    if data["version"] == 2:
+        path_allow = _parse_path_entries(data["allow"], "allow")
+        path_exclude = _parse_path_entries(data["exclude"], "exclude")
+        if not path_allow:
+            raise ScopeError("zero-scope allow must name at least one path prefix")
+        return ScopePolicy(
+            allowed=tuple(sorted({rule.origin for rule in path_allow})), excluded=(),
+            path_allowed=path_allow, path_excluded=path_exclude,
+        )
     allow = _parse_entries(data["allow"], "allow")
     exclude = _parse_entries(data["exclude"], "exclude")
     if not allow:
@@ -177,6 +209,38 @@ def _parse_entries(entries: object, field: str) -> tuple[Origin, ...]:
     if len(set(parsed)) != len(parsed):
         raise ScopeError(f"zero-scope {field} contains duplicate origins")
     return tuple(sorted(parsed))
+
+
+def _parse_path_entries(entries: object, field: str) -> tuple[PathScope, ...]:
+    if not isinstance(entries, list):
+        raise ScopeError(f"zero-scope {field} must be a list of path rules")
+    parsed: list[PathScope] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"origin", "path_prefix"}:
+            raise ScopeError("path rules require only origin and path_prefix")
+        if not isinstance(entry["origin"], str):
+            raise ScopeError("path rule origin must be a URL string")
+        origin = _parse_origin(entry["origin"], allow_path=False)
+        prefix = entry["path_prefix"]
+        if (not isinstance(prefix, str) or not prefix.endswith("/")
+                or len(prefix) > 1024):
+            raise ScopeError("path scope requires a slash-terminated prefix")
+        _scoped_path(prefix)
+        parsed.append(PathScope(origin, prefix))
+    if len(set(parsed)) != len(parsed):
+        raise ScopeError(f"zero-scope {field} contains duplicate path rules")
+    return tuple(sorted(parsed))
+
+
+def _scoped_path(path: str) -> str:
+    """Reject encodings and path forms that a target might normalize differently."""
+    if (not path.startswith("/") or path.startswith("//") or not path.isascii()
+            or len(path) > 4096 or any(
+                ord(char) <= 32 or ord(char) == 127 or char in "%\\;#"
+                for char in path
+            ) or "//" in path or any(part in {".", ".."} for part in path.split("/"))):
+        raise ScopeError("path scope cannot classify an ambiguous request path")
+    return path
 
 
 def _parse_origin(value: str, *, allow_path: bool) -> Origin:

@@ -1,10 +1,12 @@
 """Frozen routing and CONNECT shutdown checks for the candidate host gateway."""
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import subprocess
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -25,6 +27,17 @@ def _frozen(tmp_path, *, allow: str = "http://allowed.test:8080"):
     return freeze_pentest_md(engagement, tmp_path / "snapshot")
 
 
+def _path_frozen(tmp_path, *, origin: str, prefix: str):
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    manifest = {"version": 2, "allow": [{"origin": origin, "path_prefix": prefix}],
+                "exclude": []}
+    (engagement / "pentest.md").write_text(
+        "# Scope\n```zero-scope\n" + json.dumps(manifest) + "\n```\n"
+    )
+    return freeze_pentest_md(engagement, tmp_path / "snapshot")
+
+
 def test_gateway_uses_canonical_scope_origin_and_rejects_snapshot_edit(tmp_path):
     frozen = _frozen(tmp_path)
     route = {Origin("http", "allowed.test", 8080): GatewayEndpoint("127.0.0.1", 8080)}
@@ -41,6 +54,88 @@ def test_gateway_uses_canonical_scope_origin_and_rejects_snapshot_edit(tmp_path)
     frozen.snapshot_path.write_text("changed")
     with pytest.raises(ScopeError, match="snapshot"):
         ScopeGateway(frozen, route)
+
+
+def test_path_scoped_http_gateway_forwards_only_instance_and_rechecks_redirect(tmp_path):
+    requests: list[tuple[str, str]] = []
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.path, self.headers["Host"]))
+            if self.path == "/id/redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://allowed.test:8080/other-id/page")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *_args):
+            pass
+
+    target = ThreadingHTTPServer(("127.0.0.1", 0), Target)
+    thread = threading.Thread(target=target.serve_forever, daemon=True)
+    thread.start()
+    frozen = _path_frozen(tmp_path, origin="http://allowed.test:8080", prefix="/id/")
+    gateway = ScopeGateway(
+        frozen, {Origin("http", "allowed.test", 8080):
+                 GatewayEndpoint("127.0.0.1", target.server_port)},
+    ).start()
+    try:
+        def request(url, *, headers=None):
+            client = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=3)
+            try:
+                client.request("GET", url, headers=headers or {})
+                response = client.getresponse()
+                return response.status, response.getheader("Location"), response.read()
+            finally:
+                client.close()
+
+        status, location, _body = request(
+            "http://allowed.test:8080/id/redirect",
+            headers={"Host": "other.test:8080"},
+        )
+        assert status == 302
+        assert location == "http://allowed.test:8080/other-id/page"
+        status, _location, _body = request(location)
+        assert status == 403
+        status, _location, _body = request(
+            "http://allowed.test:8080/id/%2e%2e/other-id/page"
+        )
+        assert status == 403
+        status, _location, body = request("http://ALLOWED.TEST.:8080/id/page")
+        assert status == 200
+        assert body == b"ok"
+        assert requests == [
+            ("/id/redirect", "allowed.test:8080"),
+            ("/id/page", "allowed.test:8080"),
+        ]
+    finally:
+        gateway.close()
+        target.shutdown()
+        target.server_close()
+        thread.join(timeout=5)
+
+
+def test_path_scoped_https_gateway_refuses_opaque_connect(tmp_path):
+    frozen = _path_frozen(tmp_path, origin="https://allowed.test:443", prefix="/id/")
+    origin = Origin("https", "allowed.test", 443)
+    gateway = ScopeGateway(frozen, {origin: GatewayEndpoint("127.0.0.1", 8443)}).start()
+    try:
+        assert gateway.connect_route("allowed.test:443") is None
+        client = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=3)
+        try:
+            client.request("CONNECT", "allowed.test:443")
+            response = client.getresponse()
+            assert response.status == 403
+            response.read()
+        finally:
+            client.close()
+    finally:
+        gateway.close()
 
 
 def test_provider_route_cannot_override_a_scoped_target(tmp_path):

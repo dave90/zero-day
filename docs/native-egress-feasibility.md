@@ -106,6 +106,47 @@ CONNECT exceptions; the gateway does not restrict them to the Codex process.
 Mandatory review and cancellation remain separate gates. No production
 launcher starts these modules yet.
 
+## Path-scoped targets
+
+Version 2 of the frozen `zero-scope` block represents slash-terminated path
+prefixes on exact origins:
+
+```json
+{"version":2,"allow":[{"origin":"https://example.test:443","path_prefix":"/instance-id/"}],"exclude":[]}
+```
+
+The gateway checks each visible absolute HTTP request against this prefix,
+including requests made after a redirect. It rejects paths whose interpretation
+could change after forwarding: percent escapes, dot segments, repeated slashes,
+backslashes, semicolons, non-ASCII characters, and URL fragments. For these
+rules it forwards the canonical policy authority as `Host` even if the client
+uses a different spelling. An HTTP fixture test confirms that a sibling
+instance, an encoded traversal, and a redirect follow-up cause no out-of-scope
+upstream request.
+
+For a path-scoped **HTTPS** origin, `ScopeGateway` refuses `CONNECT` with 403.
+The gateway cannot see the path in an opaque TLS tunnel. This prevents an
+origin-wide tunnel from silently broadening an instance-only engagement, but
+it also means native curl and browser requests to the original HTTPS URL do
+not work yet. An HTTP alias that forwards to HTTPS can exercise the upstream
+instance, but it changes the browser origin. Cookies, same-origin checks,
+relative URLs, CSP, and client-side behavior can therefore differ from the
+original site. That alias is a limited validation fixture, not transparent
+path enforcement for the original URL.
+
+Native HTTPS support requires a separately proved TLS-inspecting gateway:
+terminate client TLS with a per-engagement CA trusted only by the actor's curl
+and browser, reject CONNECT/SNI/HTTP authority disagreements, classify every
+decrypted request path before forwarding to the pinned target IP, and verify
+the upstream certificate for the original hostname. The gateway must refuse
+HTTP versions and framing it cannot parse safely. Redirects and browser
+subrequests then pass through the same per-request check. A release test needs
+curl and Chromium against two synthetic HTTPS instance IDs, including
+redirects, JavaScript and iframe requests, altered Host/SNI, direct-network
+bypass attempts, and a normal trusted-certificate path. The current version 2
+rule and fail-closed CONNECT behavior are an enforcement guard, not that TLS
+implementation.
+
 `--network none` also prevents raw-socket tools from reaching the **allowed**
 fixture. Browser and proxy-aware HTTP tools work, but CLI tools that cannot use
 an HTTP proxy would lose target access. Production must either provide a

@@ -144,7 +144,12 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 self.send_error(400, "duplicate forwarded header")
                 return None
             headers[key] = value
-        headers["host"] = urlsplit(self.path).netloc
+        server: ScopeGateway = self.server
+        # Under a path policy, use the canonical policy authority even when
+        # the actor supplied an equivalent-looking spelling such as a DNS
+        # trailing dot. The pinned route must not reach a different vhost.
+        headers["host"] = (urlsplit(target_origin(self.path).url).netloc
+                           if server.policy.path_allowed else urlsplit(self.path).netloc)
         if self.headers.get_all("Content-Length") or body or self.command in {"POST", "PUT", "PATCH"}:
             headers["content-length"] = str(len(body))
         return headers
@@ -373,6 +378,11 @@ class ScopeGateway(ThreadingHTTPServer):
         except (ScopeError, ValueError):
             return None
         origin = target_origin(url)
+        # CONNECT hides every HTTP request path inside TLS. A path-scoped
+        # target needs trusted TLS inspection; an origin-only tunnel would
+        # silently turn an instance prefix into the whole hostname.
+        if any(rule.origin == origin for rule in self.policy.path_allowed):
+            return None
         return self.target_routes.get(origin) or self.provider_routes.get(origin)
 
     def start(self) -> ScopeGateway:
