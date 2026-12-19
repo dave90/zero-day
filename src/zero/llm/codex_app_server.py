@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Protocol
 
 from zero.llm.agent_session import AgentEvent, AgentSession
+from zero.runtime.provider_process import ProviderProcess, spawn_provider_process
 
 
 class AppServerError(RuntimeError):
@@ -34,9 +35,11 @@ class CodexStdioTransport:
     must never imply approval.
     """
 
-    def __init__(self, process: asyncio.subprocess.Process, *, timeout: float = 30.0) -> None:
+    def __init__(self, process: asyncio.subprocess.Process, *, timeout: float = 30.0,
+                 provider_process: ProviderProcess | None = None) -> None:
         self.process = process
         self.timeout = timeout
+        self._provider_process = provider_process
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._notifications: asyncio.Queue[dict[str, Any] | BaseException] = asyncio.Queue()
@@ -46,10 +49,18 @@ class CodexStdioTransport:
     @classmethod
     async def start(cls, cwd: Path, *, binary: str = "codex",
                     env: dict[str, str] | None = None, timeout: float = 30.0,
-                    enable_hooks: bool = False) -> CodexStdioTransport:
+                    enable_hooks: bool = False,
+                    isolated_provider: bool = False) -> CodexStdioTransport:
+        if isolated_provider and not enable_hooks:
+            raise AppServerError("isolated Codex provider requires hooks enabled")
         argv = [binary, "app-server", "--listen", "stdio://"]
         if enable_hooks:
             argv += ["--enable", "hooks"]
+        if isolated_provider:
+            provider = await spawn_provider_process(
+                argv, cwd=cwd, env=env or os.environ.copy(), limit=4_000_000,
+            )
+            return cls(provider.process, timeout=timeout, provider_process=provider)
         process = await asyncio.create_subprocess_exec(
             *argv, cwd=cwd,
             env=env or os.environ.copy(), stdin=asyncio.subprocess.PIPE,
@@ -137,19 +148,24 @@ class CodexStdioTransport:
     async def aclose(self) -> None:
         if self.process.stdin is not None:
             self.process.stdin.close()
-        if self.process.returncode is None:
-            self.process.terminate()
         try:
-            await asyncio.wait_for(self.process.wait(), 3)
-        except TimeoutError:
-            self.process.kill()
-            await self.process.wait()
-        if not self._reader.done():
-            self._reader.cancel()
-        try:
-            await self._reader
-        except asyncio.CancelledError:
-            pass
+            if self._provider_process is not None:
+                await self._provider_process.aclose()
+            else:
+                if self.process.returncode is None:
+                    self.process.terminate()
+                try:
+                    await asyncio.wait_for(self.process.wait(), 3)
+                except TimeoutError:
+                    self.process.kill()
+                    await self.process.wait()
+        finally:
+            if not self._reader.done():
+                self._reader.cancel()
+            try:
+                await self._reader
+            except asyncio.CancelledError:
+                pass
 
 
 _TOOL_ITEMS = frozenset({

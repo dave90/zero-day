@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from zero.llm import codex_app_server as app_server
 from zero.llm.codex_app_server import (
     AppServerError,
     CodexAppServerSession,
@@ -249,6 +250,59 @@ async def test_reviewed_stdio_start_enables_codex_hooks(tmp_path: Path, monkeypa
     assert seen[0][0] == (
         "codex", "app-server", "--listen", "stdio://", "--enable", "hooks",
     )
+
+
+async def test_isolated_stdio_requires_hooks_before_spawning(tmp_path: Path, monkeypatch):
+    async def unexpected_spawn(*_args, **_kwargs):
+        raise AssertionError("provider must not start without hooks")
+
+    monkeypatch.setattr(app_server, "spawn_provider_process", unexpected_spawn)
+    with pytest.raises(AppServerError, match="requires hooks enabled"):
+        await CodexStdioTransport.start(tmp_path, isolated_provider=True)
+
+
+async def test_isolated_stdio_uses_provider_process_group_teardown(tmp_path: Path, monkeypatch):
+    seen = []
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_eof()
+            self.stdin = self
+            self.returncode = None
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+        def terminate(self):
+            raise AssertionError("direct termination bypasses provider group teardown")
+
+    class FakeProvider:
+        def __init__(self):
+            self.process = FakeProcess()
+            self.reaped = False
+
+        async def aclose(self):
+            self.reaped = True
+            self.process.returncode = 0
+
+    provider = FakeProvider()
+
+    async def fake_spawn(argv, **kwargs):
+        seen.append((argv, kwargs))
+        return provider
+
+    monkeypatch.setattr(app_server, "spawn_provider_process", fake_spawn)
+    transport = await CodexStdioTransport.start(
+        tmp_path, env={"PATH": "/usr/bin"}, enable_hooks=True, isolated_provider=True,
+    )
+    assert transport.process is provider.process
+    await transport.aclose()
+    assert provider.process.closed and provider.reaped
+    assert seen == [([
+        "codex", "app-server", "--listen", "stdio://", "--enable", "hooks",
+    ], {"cwd": tmp_path, "env": {"PATH": "/usr/bin"}, "limit": 4_000_000})]
 
 
 def test_decoder_drops_other_turns_and_fails_unknown_terminal_status():

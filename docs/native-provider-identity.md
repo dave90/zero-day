@@ -22,9 +22,18 @@ them. A descendant stayed in the provider's process group and ignored
 group to disappear, and observed both `/proc` entries gone with Docker `--init`
 reaping the orphan.
 
-This does not launch Codex, configure the review hook or scoped gateway, hand
-off credentials, or prove that a native tool which creates a new process
-session cannot survive this group cleanup. A
+`CodexStdioTransport.start(..., isolated_provider=True, enable_hooks=True)`
+now uses this primitive to launch Codex app-server as UID 10001. Its
+`aclose()` uses provider process-group teardown. The default transport launch
+is unchanged. The isolated option refuses to start unless the Codex hooks
+feature is enabled. That flag alone does not install or authenticate a review
+hook. A no-token Kali test starts app-server with no auth mount, initializes
+the protocol, and closes it under the narrow root profile above; it does not
+start a model turn or execute an action.
+
+This does not configure the review hook or scoped gateway, hand off
+credentials, or prove that a native tool which creates a new process session
+cannot survive this group cleanup. A
 future supervisor must remove the entire container before reporting a stopped
 turn, verify provider/tool descendants stay UID 10001 without capabilities,
 and keep the coordinator event pipe inaccessible to them. The existing

@@ -135,6 +135,7 @@ class ProviderProcess:
 
 async def spawn_provider_process(
     argv: Sequence[str], *, cwd: Path, env: Mapping[str, str],
+    limit: int = 64 * 1024,
 ) -> ProviderProcess:
     """Spawn one provider as UID/GID 10001, or reap it and fail.
 
@@ -149,6 +150,7 @@ async def spawn_provider_process(
         *argv, cwd=cwd, env=dict(env), user=ACTOR_UID, group=ACTOR_GID,
         start_new_session=True, stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        limit=limit,
     )
     child = ProviderProcess(process)
     try:
