@@ -1,8 +1,8 @@
 """Candidate per-actor Playwright MCP launcher for the native Kali runtime.
 
 The trusted runtime starts one stdio process per actor as UID 10001. This module
-only prepares separate browser profiles and evidence directories; native MCP
-actions remain disabled until the reviewer and network boundaries are proven.
+prepares separate browser profiles and evidence directories and launches the MCP
+server with the actor's configured scope gateway proxy.
 """
 from __future__ import annotations
 
@@ -36,9 +36,9 @@ def browser_paths(actor_id: str, evidence_root: Path = EVIDENCE_ROOT) -> Browser
     return BrowserPaths(actor_root, actor_root / "profile", actor_root / "artifacts")
 
 
-def browser_mcp_command(paths: BrowserPaths) -> list[str]:
+def browser_mcp_command(paths: BrowserPaths, *, proxy_server: str | None = None) -> list[str]:
     """Keep profile, explicit file output, and auto evidence within this actor."""
-    return [
+    command = [
         str(MCP_EXECUTABLE),
         "--browser", "chromium",
         "--headless",
@@ -51,6 +51,9 @@ def browser_mcp_command(paths: BrowserPaths) -> list[str]:
         "--file-paths", "absolute",
         "--save-session",
     ]
+    if proxy_server:
+        command.extend(("--proxy-server", proxy_server))
+    return command
 
 
 def prepare_browser_paths(paths: BrowserPaths) -> None:
@@ -78,7 +81,9 @@ def main() -> None:
     os.chdir(paths.artifacts)
     os.environ["HOME"] = "/home/zero-browser"
     os.environ["XDG_CACHE_HOME"] = "/home/zero-browser/.cache"
-    os.execv(str(MCP_EXECUTABLE), browser_mcp_command(paths))
+    os.execv(str(MCP_EXECUTABLE), browser_mcp_command(
+        paths, proxy_server=os.environ.get("PLAYWRIGHT_MCP_PROXY_SERVER"),
+    ))
 
 
 if __name__ == "__main__":

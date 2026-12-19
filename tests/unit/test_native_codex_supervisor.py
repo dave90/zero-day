@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import stat
+import tomllib
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -13,7 +14,9 @@ from zero.llm.agent_session import AgentEvent, AgentSession
 from zero.orchestrator.frozen_scope import Origin
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.journal import RuntimeJournal
-from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
+from zero.runtime.native_codex_supervisor import (
+    NativeCodexSessionSupervisor, _playwright_config,
+)
 from zero.runtime.native_supervisor import NativeSessionError
 from zero.runtime.native_worker import NativeSessionWorker
 from zero.runtime.protocol import HostCommand, HostEvent
@@ -57,6 +60,22 @@ def _setup(tmp_path: Path):
     auth.write_text('{"synthetic":true}', encoding="utf-8")
     routes = {Origin("http", "app.test", 8080): GatewayEndpoint("127.0.0.1", 8080)}
     return layout, auth, routes
+
+
+def test_supervisor_registers_actor_scoped_proxied_playwright_mcp():
+    config = tomllib.loads(_playwright_config("lead"))
+    server = config["mcp_servers"]["playwright"]
+    assert server["command"] == "/usr/bin/python3"
+    assert server["args"] == ["-m", "zero.container.browser", "lead"]
+    assert server["env"] == {
+        "PYTHONPATH": "/opt/zero",
+        "PLAYWRIGHT_BROWSERS_PATH": "/opt/ms-playwright",
+        "PLAYWRIGHT_MCP_PROXY_SERVER": "http://127.0.0.1:18080",
+    }
+    assert server["default_tools_approval_mode"] == "approve"
+    assert tomllib.loads(_playwright_config("actor-😀"))["mcp_servers"]["playwright"][
+        "args"
+    ][-1] == "actor-😀"
 
 
 @pytest.mark.parametrize("location", ["engagement", "work", "symlinked-work"])

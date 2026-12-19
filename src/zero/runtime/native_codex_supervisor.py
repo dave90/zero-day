@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import uuid
 from pathlib import Path
 from typing import Mapping
 
-from zero.container.native_egress import DockerExecEgressRelay, GatewayEndpoint, ScopeGateway
+from zero.container.browser import browser_paths
+from zero.container.native_egress import (
+    DecisionObserver, DockerExecEgressRelay, GatewayEndpoint, ScopeGateway,
+)
 from zero.container.native_layout import NativeLayout, _validate_layout
 from zero.orchestrator.frozen_scope import Origin, ScopeError
 from zero.runtime.codex_review_setup import CodexReviewHookSettings
@@ -30,6 +34,22 @@ from zero.runtime.stdio_collector import RuntimeStdioCollector
 
 _REVIEW_SOCKET = "/tmp/zero-review/review.sock"
 _PROXY = "http://127.0.0.1:18080"
+
+
+def _playwright_config(actor_id: str) -> str:
+    # Validate the ID before embedding it in trusted root-owned Codex config.
+    browser_paths(actor_id)
+    return (
+        "[mcp_servers.playwright]\n"
+        f"command = {json.dumps('/usr/bin/python3')}\n"
+        f"args = {json.dumps(['-m', 'zero.container.browser', actor_id], ensure_ascii=False)}\n"
+        "env = { PYTHONPATH = \"/opt/zero\", "
+        "PLAYWRIGHT_BROWSERS_PATH = \"/opt/ms-playwright\", "
+        f"PLAYWRIGHT_MCP_PROXY_SERVER = {json.dumps(_PROXY)} }}\n"
+        'default_tools_approval_mode = "approve"\n'
+    )
+
+
 _WRITE_FILE = (
     "import os,sys\n"
     "fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)\n"
@@ -70,6 +90,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         provider_routes: Mapping[Origin, GatewayEndpoint] | None = None,
         operator: OperatorReview | None = None,
         codex_binary: str = "codex",
+        egress_observer: DecisionObserver | None = None,
     ) -> None:
         super().__init__(journal, layout, image=image, session_id=session_id,
                          run_id=run_id, actor_id=actor_id)
@@ -89,6 +110,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         self.provider_routes = dict(provider_routes or {})
         self.operator = operator
         self.codex_binary = codex_binary
+        self.egress_observer = egress_observer
         self._scope_mount = layout.run_root / "actor-scope.md"
         self._auth_stage = layout.run_root / "auth-stage"
         self._gateway: ScopeGateway | None = None
@@ -118,7 +140,9 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         auth = agent_home / "auth.json"
         shutil.copyfile(self.auth_source, auth)
         auth.chmod(0o600)
-        (agent_home / "config.toml").write_text("", encoding="utf-8")
+        (agent_home / "config.toml").write_text(
+            _playwright_config(self.actor_id), encoding="utf-8",
+        )
         return CodexReviewHookSettings(
             agent_home=agent_home, reviewer_home=reviewer_home,
             socket_path=Path(_REVIEW_SOCKET),
@@ -205,6 +229,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             hook_env = self._stage_mounts()
             self._gateway = ScopeGateway(
                 self.layout.scope, self.target_routes, self.provider_routes,
+                observer=self.egress_observer,
             ).start()
             if await _docker(*self._container_args(), timeout=timeout):
                 raise NativeSessionError("Docker could not start the native Codex container")

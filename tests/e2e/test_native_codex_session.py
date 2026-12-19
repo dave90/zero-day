@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import threading
+import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import AsyncIterator
@@ -14,6 +15,7 @@ from typing import AsyncIterator
 import pytest
 
 from zero.container.native_egress import GatewayEndpoint
+from zero.container.browser import browser_paths
 from zero.container.native_layout import prepare_native_layout
 from zero.llm.agent_session import AgentEvent, AgentSession
 from zero.orchestrator.frozen_scope import Origin
@@ -135,6 +137,25 @@ async def test_reviewed_native_codex_session_round_trip_and_cancel(tmp_path: Pat
                     "cat", "/codex-home/config.toml",
                 ], capture_output=True, text=True, timeout=10)
                 assert trusted.returncode == 0 and "trusted_hash" in trusted.stdout
+                mcp = tomllib.loads(trusted.stdout)["mcp_servers"]["playwright"]
+                assert mcp["command"] == "/usr/bin/python3"
+                assert mcp["args"] == ["-m", "zero.container.browser", "lead"]
+                assert mcp["env"] == {
+                    "PYTHONPATH": "/opt/zero",
+                    "PLAYWRIGHT_BROWSERS_PATH": "/opt/ms-playwright",
+                    "PLAYWRIGHT_MCP_PROXY_SERVER": "http://127.0.0.1:18080",
+                }
+                assert mcp["default_tools_approval_mode"] == "approve"
+                profile_probe = subprocess.run([
+                    "docker", "exec", "--user", "10001:10001", supervisor.name,
+                    "python3", "-c",
+                    "from zero.container.browser import browser_paths,prepare_browser_paths; "
+                    "import stat; p=browser_paths('lead'); prepare_browser_paths(p); "
+                    "assert stat.S_IMODE(p.profile.stat().st_mode)==0o700; "
+                    "assert stat.S_IMODE(p.artifacts.stat().st_mode)==0o700",
+                ], capture_output=True, text=True, timeout=15)
+                assert profile_probe.returncode == 0, profile_probe.stderr[:300]
+                assert browser_paths("lead", layout.evidence_dir).profile.is_dir()
                 assert stat.S_IMODE(layout.run_root.stat().st_mode) == 0o700
                 assert not (layout.work_dir / "auth.json").exists()
 

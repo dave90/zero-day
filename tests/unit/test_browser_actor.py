@@ -38,6 +38,8 @@ def test_launcher_uses_persistent_private_profile_and_evidence(tmp_path):
     assert argv[argv.index("--user-data-dir") + 1] == str(paths.profile)
     assert argv[argv.index("--output-dir") + 1] == str(paths.artifacts)
     assert "--ignore-roots" in argv and "--no-webmcp" in argv
+    proxied = browser_mcp_command(paths, proxy_server="http://127.0.0.1:18080")
+    assert proxied[-2:] == ["--proxy-server", "http://127.0.0.1:18080"]
     prepare_browser_paths(paths)  # resuming the same actor does not reset its profile
 
 

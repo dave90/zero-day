@@ -28,7 +28,11 @@ scope decision, and Command Validator verdict into the host journal before
 replying. The worker announces `actor_started` only after Codex initializes,
 lists exactly the installed hook, records its trust hash, and starts a thread.
 The provider uses `danger-full-access` inside this constrained container, as
-the networkless Kali probe required for proxy-aware shell traffic.
+the networkless Kali probe required for proxy-aware shell traffic. Its root-owned
+`config.toml` also registers one Playwright MCP process for the actor. The
+launcher uses that actor's private `/evidence/browser` profile and artifact
+directories, with explicit Chromium binary lookup and proxy settings. The
+Playwright process and browser use the same gateway as shell traffic.
 
 App-server `tool_started` and `tool_completed` items become
 `agent_tool_observation` runtime records with only item metadata. They are
@@ -43,31 +47,36 @@ leaves the journal session open for a cleanup retry. A channel-close failure
 after confirmed Docker removal is surfaced after the journal records
 `session_closed`.
 
-Validation on the rebuilt `zero-native-codex-session:candidate` image on Docker
-Desktop arm64:
+Validation on Docker Desktop arm64 used the rebuilt
+`zero-native-browser-supervisor:candidate` image:
 
 ```bash
-uv run pytest tests/e2e/test_native_codex_session.py -q
-uv run pytest -m live_codex tests/feasibility/test_native_codex_supervisor_live.py -q
+ZERO_NATIVE_IMAGE=zero-native-browser-supervisor:candidate uv run pytest tests/e2e/test_native_codex_session.py -q
+ZERO_NATIVE_IMAGE=zero-native-browser-supervisor:candidate uv run pytest -m live_codex tests/feasibility/test_native_codex_supervisor_live.py -q
+ZERO_NATIVE_IMAGE=zero-native-browser-supervisor:candidate uv run pytest -m live_codex tests/feasibility/test_native_codex_browser_supervisor_live.py -q
 ```
 
 The no-token Docker test uses a fake Codex app-server process but the real
 worker, hook client, host review bridge, journal, and egress relay. A reviewed
 synthetic action reached allowed `:8080`, followed an excluded redirect that
 the gateway denied before `:9090` received any request, then tested
-cancellation and container removal. The opt-in real Codex test completed one
-text-only turn through the same supervisor and provider API route. It made no
-target request or native tool call. These tests do not prove Linux bind-mount
-ownership behavior or a real reviewed Bash action through this supervisor;
-the separate combined Kali feasibility test covers that action without this
+cancellation and container removal. The existing opt-in real Codex test
+completed one text-only turn through the same supervisor and provider API
+route. It made no target request or native tool call. The supervised Codex-only
+browser test used local synthetic `:8080` and `:9090` fixtures. Its host
+journal recorded approval for the
+Playwright navigation before the allowed page received a request. The excluded
+iframe and JavaScript image received zero requests, and the actor persisted a
+PNG under its private evidence directory. The Command Validator in that test
+is scripted; it does not measure a model's review judgment. The separate
+combined Kali feasibility test covers a reviewed Bash action without this
 supervisor.
 
 This remains a candidate. The user accepted Codex's normal hook
 crash/timeout fail-open behavior and direct login-file trust model. The
 gateway still cannot give raw-socket tools access to allowed targets, cannot
 inspect HTTPS target SNI behind CONNECT, and has the documented HTTP parser
-limits. The supervisor does not yet install the per-actor Playwright MCP
-configuration. The successful Codex-only browser probe required explicit
-`PLAYWRIGHT_BROWSERS_PATH`, `PLAYWRIGHT_MCP_PROXY_SERVER`, and
-`--proxy-server`; it remains a follow-on wiring step. Findings projection,
-legacy audit, CLI and Studio migration are separate work.
+limits. The browser test proves the normal reviewed hook path on Docker Desktop;
+Linux bind-mount ownership and hook crash/timeout behavior remain outside this
+proof. Findings projection, legacy audit, CLI and Studio migration are separate
+work.
