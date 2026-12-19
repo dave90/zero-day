@@ -436,6 +436,9 @@ class Worker:
             prior = (self.native_terminal_payload or {}).get("lifecycle")
             if prior not in TERMINAL:
                 prior = self.store.session(self.sid)["snapshot"]["lifecycle"]
+            if prior not in TERMINAL:
+                prior = ("failed" if code != 0 and not self.closing else
+                         "closed" if self.closing or code == 0 else "interrupted")
             self.store.append(self.sid, {"kind": "runtime_state", "lifecycle": "stopping",
                                          "activity": "idle", "cleanup_verified": native_clean,
                                          **({"recovery_prior_lifecycle": prior}

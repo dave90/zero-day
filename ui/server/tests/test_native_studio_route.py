@@ -279,6 +279,39 @@ async def test_native_terminal_waits_for_verified_docker_cleanup(
         assert "cleanup could not be verified" in snapshot["error"]
 
 
+async def test_failed_worker_outcome_survives_later_cleanup_retry(tmp_path, monkeypatch):
+    store = Store(tmp_path / "studio")
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {"files_root": "zero_files"})
+    sid = session["id"]
+    store.annotate_session(sid, {"runtime": "native_codex"})
+    worker = Worker(store, sid, scripted=False)
+
+    class Process:
+        returncode = 1
+
+        async def wait(self):
+            return 1
+
+    worker.process = Process()
+    worker.tasks = [asyncio.get_running_loop().create_future()]
+    worker.tasks[0].set_result(None)
+    clean = False
+
+    async def docker(*_args):
+        return (0, "") if clean else (1, "")
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    await worker.watch()
+    snapshot = store.session(sid)["snapshot"]
+    assert snapshot["lifecycle"] == "stopping"
+    assert snapshot["effective"]["recovery_prior_lifecycle"] == "failed"
+    clean = True
+    manager = Manager(store)
+    await manager.reconcile_native()
+    assert store.session(sid)["snapshot"]["lifecycle"] == "failed"
+
+
 async def test_native_cleanup_removes_prejournal_labeled_actor(tmp_path, monkeypatch):
     store = Store(tmp_path / "studio")
     attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
