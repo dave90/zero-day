@@ -54,9 +54,9 @@ def test_render_observation_emits_compact_block_with_hint():
     # Header carries the call_id so the user can grep audit.jsonl.
     assert "abcd1234" in lines[0]
     # Compact block: 6 lines max + a "more lines" hint.
-    body_lines = [l for l in lines if l.startswith("      ") and "more" not in l]
+    body_lines = [line for line in lines if line.startswith("      ") and "more" not in line]
     assert len(body_lines) <= 6
-    assert any("more lines" in l and "audit.jsonl" in l for l in lines)
+    assert any("more lines" in line and "audit.jsonl" in line for line in lines)
 
 
 def test_render_short_output_has_no_truncation_hint():
@@ -65,5 +65,5 @@ def test_render_short_output_has_no_truncation_hint():
     ev = ToolObservation(tool="httpx_tool", call_id="c1", ok=True, output="ok\n")
     lines = list(render_event(ev))
     assert lines  # the observation actually renders
-    assert not any("more lines" in l for l in lines)
-    assert not any("more chars" in l for l in lines)
+    assert not any("more lines" in line for line in lines)
+    assert not any("more chars" in line for line in lines)

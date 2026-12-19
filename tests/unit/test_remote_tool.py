@@ -1,7 +1,6 @@
 """RemoteTool forwards through the RPC client and keeps the local schema."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import httpx
@@ -16,7 +15,6 @@ async def test_wrap_with_remote_preserves_metadata(tmp_path: Path):
     rpc = ContainerRPC(base_url="http://_/")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode())
         return httpx.Response(
             200,
             json={"ok": True, "output": "from-container", "truncated": False, "meta": None},

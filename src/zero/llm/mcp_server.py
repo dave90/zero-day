@@ -14,7 +14,6 @@ variables set by the orchestrator before spawning `claude`:
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from typing import Any
 

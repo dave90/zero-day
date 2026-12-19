@@ -1,5 +1,3 @@
-import pytest
-
 from zero.tools.web_fetch import WebFetchArgs, WebFetchTool
 
 

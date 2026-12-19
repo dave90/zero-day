@@ -19,7 +19,6 @@ import asyncio
 from typing import Any, Awaitable, Callable
 
 import uvicorn
-from pydantic import BaseModel, ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse

@@ -3,9 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from zero.findings.dedup import dedup_hash
-from zero.findings.schema import Finding, FindingRecord, Validation
-from zero.findings.store import FindingsStore, new_finding_id
+from zero.findings.schema import Finding, Validation
+from zero.findings.store import FindingsStore
 from zero.llm.echo import EchoBackend
 from zero.orchestrator.router import AgentRouter
 
