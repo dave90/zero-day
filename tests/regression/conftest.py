@@ -7,11 +7,15 @@ this package — the offline unit suite is untouched.
 """
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from typing import Iterator
 
 import pytest
 
@@ -73,6 +77,124 @@ def _record_skip(spec: TargetSpec, reason: str) -> None:
     )
 
 
+class TargetSetupError(RuntimeError):
+    """A target did not become available; capability scoring is incomplete."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        self.reason = reason
+        super().__init__(reason + (f"\n{detail}" if detail else ""))
+
+
+class TargetCleanupError(RuntimeError):
+    """The published local target may still be running after a test."""
+
+
+def _remove_target_container(name: str) -> None:
+    def present() -> bool:
+        try:
+            result = subprocess.run(
+                ["docker", "ps", "-aq", "--filter", f"name=^/{name}$"],
+                capture_output=True, text=True, timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise TargetCleanupError("could not inspect target container teardown") from exc
+        if result.returncode or any(not re.fullmatch(r"[0-9a-f]{12,64}", value)
+                                    for value in result.stdout.split()):
+            raise TargetCleanupError("could not inspect target container teardown")
+        return bool(result.stdout.strip())
+
+    if not present():
+        return
+    try:
+        removed = subprocess.run(["docker", "rm", "-f", name], capture_output=True,
+                                 text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise TargetCleanupError("could not verify target container teardown") from exc
+    if removed.returncode:
+        raise TargetCleanupError("target container removal failed")
+    if present():
+        raise TargetCleanupError("target container remains after teardown")
+
+
+@contextmanager
+def running_regression_target(spec: TargetSpec) -> Iterator[str]:
+    """Expose a target on the host and remove it after legacy or native runs."""
+    if not _have("docker"):
+        raise TargetSetupError("docker not available")
+    try:
+        if spec.source == "build":
+            if spec.build_context is None or not spec.build_context.exists():
+                raise TargetSetupError(f"build context missing: {spec.build_context}")
+            if not _image_exists(spec.image):
+                build_cmd = ["docker", "build", "-t", spec.image]
+                if spec.platform:
+                    build_cmd += ["--platform", spec.platform]
+                build_cmd.append(str(spec.build_context))
+                result = subprocess.run(
+                    build_cmd, capture_output=True, text=True, timeout=1800,
+                )
+                if result.returncode:
+                    raise TargetSetupError("image build failed", result.stderr[-2000:])
+        else:
+            pull_cmd = ["docker", "pull"]
+            if spec.platform:
+                pull_cmd += ["--platform", spec.platform]
+            pull_cmd.append(spec.image)
+            result = subprocess.run(pull_cmd, capture_output=True, text=True, timeout=900)
+            if result.returncode:
+                raise TargetSetupError("image pull failed", result.stderr[-2000:])
+    except subprocess.TimeoutExpired as exc:
+        raise TargetSetupError("image acquisition timed out") from exc
+
+    cname = f"zero-reg-{spec.name}"
+    _remove_target_container(cname)  # verify no stale target occupies the fixed name
+    run_cmd = ["docker", "run", "-d", "--name", cname]
+    if spec.platform:
+        run_cmd += ["--platform", spec.platform]
+    if spec.host_network:
+        run_cmd += ["--network", "host"]
+    else:
+        run_cmd += ["-p", f"127.0.0.1:{spec.published_port}:{spec.container_port}"]
+    for key, val in spec.env:
+        run_cmd += ["-e", f"{key}={val}"]
+    run_cmd.append(spec.image)
+    try:
+        result = subprocess.run(run_cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        _remove_target_container(cname)
+        raise TargetSetupError("docker run timed out") from exc
+    if result.returncode:
+        _remove_target_container(cname)
+        raise TargetSetupError("docker run failed", result.stderr[-1000:])
+    try:
+        health_url = f"http://127.0.0.1:{spec.published_port}{spec.health_path}"
+        if not _wait_healthy(health_url, spec.health_expect_status, spec.health_timeout_s):
+            logs = subprocess.run(["docker", "logs", cname], capture_output=True, text=True)
+            raise TargetSetupError(
+                "never became healthy",
+                f"{health_url}\n{logs.stdout[-1500:]}\n{logs.stderr[-1500:]}",
+            )
+        for path in spec.initialization_paths:
+            if not path.startswith("/") or path.startswith("//"):
+                raise TargetSetupError("invalid host-side target initialization path")
+            connection = HTTPConnection("127.0.0.1", spec.published_port, timeout=10)
+            try:
+                connection.request("GET", path)
+                status = connection.getresponse().status
+            except OSError as exc:
+                raise TargetSetupError("target initialization request failed") from exc
+            finally:
+                connection.close()
+            if not 200 <= status < 400:
+                raise TargetSetupError("target initialization returned an error")
+        if spec.host_network:
+            yield f"http://127.0.0.1:{spec.published_port}"
+        else:
+            yield f"http://host.docker.internal:{spec.published_port}"
+    finally:
+        _remove_target_container(cname)
+
+
 # -------------------------------------------------------------------- fixtures
 
 @pytest.fixture
@@ -105,74 +227,12 @@ def regression_target(request, regression_backend):
     target-startup problem — only a healthy target that the agent fails to crack
     should redden the suite."""
     spec: TargetSpec = request.param
-    if not _have("docker"):
-        _record_skip(spec, "docker not available")
-        pytest.skip("docker not available")
-
-    # 1) Acquire the image.
-    if spec.source == "build":
-        if spec.build_context is None or not spec.build_context.exists():
-            _record_skip(spec, f"build context missing: {spec.build_context}")
-            pytest.skip(f"{spec.name}: build context missing ({spec.build_context})")
-        if not _image_exists(spec.image):  # HTB images are slow — build once.
-            build_cmd = ["docker", "build", "-t", spec.image]
-            if spec.platform:
-                build_cmd += ["--platform", spec.platform]
-            build_cmd.append(str(spec.build_context))
-            r = subprocess.run(
-                build_cmd, capture_output=True, text=True, timeout=1800,
-            )
-            if r.returncode != 0:
-                _record_skip(spec, "image build failed")
-                pytest.skip(f"{spec.name}: docker build failed\n{r.stderr[-2000:]}")
-    else:  # "pull"
-        pull_cmd = ["docker", "pull"]
-        if spec.platform:
-            pull_cmd += ["--platform", spec.platform]
-        pull_cmd.append(spec.image)
-        r = subprocess.run(pull_cmd, capture_output=True, text=True, timeout=900)
-        if r.returncode != 0:
-            _record_skip(spec, "image pull failed")
-            pytest.skip(f"{spec.name}: docker pull failed\n{r.stderr[-2000:]}")
-
-    # 2) Run it detached.
-    cname = f"zero-reg-{spec.name}"
-    subprocess.run(["docker", "rm", "-f", cname], capture_output=True)  # clear stragglers
-    run_cmd = ["docker", "run", "-d", "--name", cname]
-    if spec.platform:
-        run_cmd += ["--platform", spec.platform]
-    if spec.host_network:
-        run_cmd += ["--network", "host"]
-    else:
-        run_cmd += ["-p", f"{spec.published_port}:{spec.container_port}"]
-    for key, val in spec.env:
-        run_cmd += ["-e", f"{key}={val}"]
-    run_cmd.append(spec.image)
-    r = subprocess.run(run_cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        _record_skip(spec, "docker run failed")
-        pytest.skip(f"{spec.name}: docker run failed\n{r.stderr[-1000:]}")
-
     try:
-        # 3) Health-poll host-side (proves the published port works).
-        health_url = f"http://127.0.0.1:{spec.published_port}{spec.health_path}"
-        if not _wait_healthy(health_url, spec.health_expect_status, spec.health_timeout_s):
-            logs = subprocess.run(
-                ["docker", "logs", cname], capture_output=True, text=True
-            )
-            _record_skip(spec, "never became healthy")
-            pytest.skip(
-                f"{spec.name}: never became healthy at {health_url}\n"
-                f"{logs.stdout[-1500:]}\n{logs.stderr[-1500:]}"
-            )
-        # 4) URL the sandbox container uses to reach the target.
-        if spec.host_network:
-            sandbox_url = f"http://127.0.0.1:{spec.published_port}"
-        else:
-            sandbox_url = f"http://host.docker.internal:{spec.published_port}"
-        yield sandbox_url
-    finally:
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+        with running_regression_target(spec) as sandbox_url:
+            yield sandbox_url
+    except TargetSetupError as exc:
+        _record_skip(spec, exc.reason)
+        pytest.skip(f"{spec.name}: {exc}")
 
 
 # ---------------------------------------------------------------- terminal summary

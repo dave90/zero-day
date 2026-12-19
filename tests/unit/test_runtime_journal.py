@@ -108,6 +108,23 @@ def test_replay_ack_survives_restart_and_rejects_changed_or_out_of_order_event(t
         ]
 
 
+def test_run_projection_combines_actor_sessions_without_other_runs(tmp_path: Path):
+    with RuntimeJournal(tmp_path / "events.sqlite3") as journal:
+        journal.append_runtime(runtime(1, "actor_started", turn=None, call=None))
+        journal.append_runtime(RuntimeEvent(
+            session_id="session-2", run_id="goal-1", event_id="second-1",
+            sequence=1, actor_id="pentester-2", kind="actor_started", payload={},
+        ))
+        journal.append_runtime(RuntimeEvent(
+            session_id="session-3", run_id="other-goal", event_id="third-1",
+            sequence=1, actor_id="pentester-3", kind="actor_started", payload={},
+        ))
+        assert [row["event"]["event_id"] for row in journal.events_for_run("goal-1")] == [
+            "runtime-1", "second-1",
+        ]
+        assert journal.events_for_run("missing") == []
+
+
 def test_actions_require_matching_scope_review_and_call_identity(tmp_path: Path):
     with RuntimeJournal(tmp_path / "events.sqlite3") as journal:
         journal.append_runtime(proposed())

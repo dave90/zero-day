@@ -64,7 +64,7 @@ _BLIND_TARGETS = [t for t in TARGETS if t.expected_vulns]
 
 
 PENTEST_MD_TEMPLATE = """\
-# {name} pentest (authorized, black-box)
+# Authorized black-box pentest
 
 This is an intentionally-vulnerable application, stood up locally and authorized
 for security testing — that is its entire purpose.

@@ -206,9 +206,11 @@ class NativeSessionWorker:
                             observed["item_id"] = item.item_id
                         native_item = item.payload.get("item")
                         if isinstance(native_item, dict):
-                            for key in ("type", "status", "exitCode"):
+                            for key in ("type", "status", "exitCode", "server", "tool"):
                                 value = native_item.get(key)
-                                if isinstance(value, (str, int, bool)):
+                                if isinstance(value, (str, int, bool)) and (
+                                    not isinstance(value, str) or len(value) <= 128
+                                ):
                                     observed[key] = value
                         await self._emit("agent_tool_observation", turn_id=turn_id,
                                          payload=observed)

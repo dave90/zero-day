@@ -1,0 +1,38 @@
+# Native Codex blind regression adapter
+
+This opt-in test starts a known-vulnerable local target and runs the existing
+Codex-only native orchestrated flow in networkless Kali. It pins the allowed
+`host.docker.internal` origin to the target's published host loopback port.
+The generated `pentest.md` contains only the manifest's operational blind note;
+the expected vulnerability checklist remains in the host-side matcher. The
+host launcher initializes sqli-labs before either legacy or native blind runs,
+so its lesson path and vulnerability class stay out of both prompts.
+
+Build the standard image, authenticate the host Codex CLI, then start with one
+target (this spends Codex subscription tokens and may pull the target image):
+
+```bash
+docker build -t zero-sandbox:latest -f docker/Dockerfile .
+uv run pytest -m live tests/regression/test_regression_blind_native.py -k sqli-labs -s
+```
+
+Each test writes `native-blind-observation.json` under its pytest temporary
+directory. The status is `complete` only when the lead finished and the host
+journal recorded an approved native hook and a completed shell, file, or
+Playwright item in the same actor turn. App-server item IDs do not correlate
+to hook call IDs, so this is a run-completeness signal rather than proof that
+the approved hook and completed item were the exact same call. Target setup
+failures, missing prerequisites, cancelled or failed native sessions, and a
+turn without that completed execution are `incomplete` and fail the test. A complete run's
+found/missed IDs use the existing confirmed-finding ground-truth matcher; no
+finding count is asserted because this is a capability benchmark. Raw events
+remain in the referenced host SQLite journal and findings store.
+
+The target is removed after the run; a teardown error fails before a result
+can be recorded. The native deadline first requests cooperative cancellation,
+then force-removes run-labeled actor containers if needed and verifies no such
+container remains before writing an incomplete result.
+
+The observation is a first native capability record, not yet a comparable
+`capability_compare.py` result set. It lacks measured native token usage and a
+matched baseline trial. An incomplete row must not be treated as zero coverage.

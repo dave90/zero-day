@@ -109,6 +109,16 @@ class RuntimeJournal:
             return [{"position": row["position"], "origin": row["origin"],
                      "event": json.loads(row["body"])} for row in rows]
 
+    def events_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        """Read every actor's committed events for a multi-session run."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT position, origin, body FROM events WHERE run_id=? ORDER BY position",
+                (run_id,),
+            )
+            return [{"position": row["position"], "origin": row["origin"],
+                     "event": json.loads(row["body"])} for row in rows]
+
     def append_runtime(self, event: RuntimeEvent) -> int:
         """Commit an observation and return the highest contiguous runtime sequence.
 
