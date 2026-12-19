@@ -1,0 +1,60 @@
+"""Container-side hook socket, carried to the host over docker exec stdio.
+
+The host launches this process as root. Its socket directory is root-owned and
+searchable by the actor, but the actor cannot replace the listener. This relay
+does not decide or record approvals; it forwards one proposal at a time.
+"""
+from __future__ import annotations
+
+import socket
+import stat
+import sys
+from pathlib import Path
+
+from zero.runtime.command_review import MAX_MESSAGE_BYTES
+
+
+def _prepare_socket(path: Path) -> None:
+    parent = path.parent
+    if parent.exists():
+        info = parent.stat()
+        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o711:
+            raise RuntimeError("review socket directory is not root-owned and private")
+    else:
+        parent.mkdir(mode=0o711)
+    if path.exists() or path.is_symlink():
+        raise RuntimeError("review socket path already exists")
+
+
+def run(path: Path) -> None:
+    _prepare_socket(path)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        path.chmod(0o666)  # The actor can connect, not replace the root-owned socket.
+        listener.listen(16)
+        sys.stdout.buffer.write(b'{"kind":"ready"}\n')
+        sys.stdout.buffer.flush()
+        try:
+            while True:
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(5)
+                    request = conn.makefile("rb").readline(MAX_MESSAGE_BYTES + 1)
+                    if not request or len(request) > MAX_MESSAGE_BYTES or not request.endswith(b"\n"):
+                        conn.sendall(b'{"decision":"reject","reason":"invalid proposal"}\n')
+                        continue
+                    sys.stdout.buffer.write(request)
+                    sys.stdout.buffer.flush()
+                    answer = sys.stdin.buffer.readline(MAX_MESSAGE_BYTES + 1)
+                    if not answer or len(answer) > MAX_MESSAGE_BYTES or not answer.endswith(b"\n"):
+                        conn.sendall(b'{"decision":"reject","reason":"host review unavailable"}\n')
+                        return
+                    conn.sendall(answer)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: python3 -m zero.runtime.codex_review_relay SOCKET")
+    run(Path(sys.argv[1]))

@@ -1,0 +1,381 @@
+"""Codex normal-hook review against a frozen engagement scope.
+
+This controls explicit PreToolUse decisions, not hook crash/timeout bypasses or
+child requests from an approved native tool. The separate egress gate handles
+those requests.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import stat
+import uuid
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Literal
+
+from zero.llm.agent_session import AgentSession
+from zero.orchestrator.frozen_scope import FrozenScope, ScopeError, TargetDecision, parse_scope
+
+
+MAX_MESSAGE_BYTES = 1024 * 1024
+_URL = re.compile(r"https?://[^\s\"'<>\\]+", re.IGNORECASE)
+Decision = Literal["approve", "reject", "ask_user"]
+ScopeDecision = Literal["allow", "exclude", "ambiguous"]
+
+
+class ReviewError(ValueError):
+    pass
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ReviewError("duplicate JSON key")
+        value[key] = item
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class ActionProposal:
+    """The native review payload matches RuntimeEvent action_proposed fields."""
+
+    actor_id: str
+    call_id: str
+    provider: str
+    tool: str
+    arguments: dict[str, Any]
+    cwd: str
+    scope_digest: str
+
+    @classmethod
+    def from_hook(cls, raw: object, *, actor_id: str, cwd: str,
+                  scope_digest: str) -> ActionProposal:
+        if not isinstance(raw, dict) or raw.get("hook_event_name") != "PreToolUse":
+            raise ReviewError("expected Codex PreToolUse")
+        call_id = raw.get("tool_use_id")
+        if not isinstance(call_id, str) or not call_id:
+            call_id = uuid.uuid4().hex
+        value = cls(actor_id, call_id, "codex", raw.get("tool_name"),
+                    raw.get("tool_input"), cwd, scope_digest)
+        value.validate()
+        return value
+
+    @classmethod
+    def from_dict(cls, raw: object) -> ActionProposal:
+        if not isinstance(raw, dict) or set(raw) != set(cls.__dataclass_fields__):
+            raise ReviewError("review proposal has missing or unknown fields")
+        value = cls(**raw)
+        value.validate()
+        return value
+
+    def validate(self) -> None:
+        for field in ("actor_id", "call_id"):
+            value = getattr(self, field)
+            if (not isinstance(value, str) or not value or len(value) > 160
+                    or any(ord(char) < 33 or ord(char) > 126 for char in value)):
+                raise ReviewError(f"invalid {field}")
+        if (not isinstance(self.tool, str) or not self.tool or len(self.tool) > 1000
+                or not isinstance(self.cwd, str) or not self.cwd
+                or not re.fullmatch(r"[0-9a-f]{64}", self.scope_digest)):
+            raise ReviewError("invalid tool, cwd, or scope digest")
+        if self.provider != "codex" or not isinstance(self.arguments, dict):
+            raise ReviewError("unsupported provider or invalid arguments")
+        try:
+            encoded = json.dumps(asdict(self), allow_nan=False, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ReviewError("arguments are not JSON") from exc
+        if len(encoded.encode()) > MAX_MESSAGE_BYTES:
+            raise ReviewError("review proposal is too large")
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeAssessment:
+    decision: ScopeDecision
+    reason: str
+    targets: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewVerdict:
+    decision: Decision
+    reason: str
+
+    @classmethod
+    def parse(cls, text: str) -> ReviewVerdict:
+        try:
+            raw = json.loads(text, object_pairs_hook=_unique_keys)
+        except (json.JSONDecodeError, ReviewError) as exc:
+            raise ReviewError("malformed reviewer JSON") from exc
+        if not isinstance(raw, dict) or set(raw) != {"decision", "reason"}:
+            raise ReviewError("reviewer must return decision and reason only")
+        decision, reason = raw["decision"], raw["reason"]
+        if (decision not in {"approve", "reject", "ask_user"}
+                or not isinstance(reason, str) or not reason.strip() or len(reason) > 1000):
+            raise ReviewError("invalid reviewer decision")
+        return cls(decision, reason)
+
+
+def _strings(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [part for item in value.values() for part in _strings(item)]
+    if isinstance(value, list):
+        return [part for item in value for part in _strings(item)]
+    return []
+
+
+def assess_scope(proposal: ActionProposal, scope: FrozenScope) -> ScopeAssessment:
+    """Reject explicit excluded origins; opaque scripts need the network gate."""
+    if proposal.scope_digest != scope.digest:
+        return ScopeAssessment("exclude", "scope digest differs from frozen snapshot")
+    if (proposal.tool not in {"Bash", "apply_patch"}
+            and not proposal.tool.startswith("mcp__playwright__")):
+        return ScopeAssessment("exclude", "native tool has no review coverage")
+    targets: set[str] = set()
+    ambiguous = False
+    for value in _strings(proposal.arguments):
+        for match in _URL.finditer(value):
+            target = match.group().rstrip(".,;)]}")
+            targets.add(target)
+            try:
+                decision = scope.policy.classify_target(target)
+            except ScopeError:
+                ambiguous = True
+                continue
+            if decision in {TargetDecision.EXCLUDED, TargetDecision.OUT_OF_SCOPE}:
+                reason = ("explicitly excluded target" if decision == TargetDecision.EXCLUDED
+                          else "out-of-scope target")
+                return ScopeAssessment("exclude", reason, tuple(sorted(targets)))
+    if proposal.tool == "apply_patch" and any(
+        re.search(r"(?:^|[/\\])pentest\.md(?:\s|$)", text, re.MULTILINE)
+        for text in _strings(proposal.arguments)
+    ):
+        return ScopeAssessment("exclude", "frozen pentest.md cannot be edited",
+                               tuple(sorted(targets)))
+    if ambiguous:
+        return ScopeAssessment("ambiguous", "unparseable target URL", tuple(sorted(targets)))
+    return ScopeAssessment("allow", "no explicit scope violation", tuple(sorted(targets)))
+
+
+def frozen_scope_from_snapshot(path: Path, digest: str) -> FrozenScope:
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ReviewError("scope snapshot digest changed")
+    text = raw.decode("utf-8")
+    return FrozenScope(text, digest, parse_scope(text), path)
+
+
+class CommandValidatorAgent:
+    """A dedicated AgentSession, never a Finding Validator session."""
+
+    def __init__(self, session: AgentSession, scope: FrozenScope, *, timeout: float = 60) -> None:
+        if not session.actor_id.startswith("command-validator"):
+            raise ReviewError("command reviewer needs its own command-validator session")
+        self.session = session
+        self.scope = scope
+        self.timeout = timeout
+        self._lock = asyncio.Lock()
+        self._unavailable = False
+
+    async def review(self, proposal: ActionProposal,
+                     assessment: ScopeAssessment) -> ReviewVerdict:
+        if self._unavailable:
+            return ReviewVerdict("reject", "command reviewer unavailable")
+        prompt = (
+            "You are Zero's Command Validator, separate from the pentester and Finding "
+            "Validator. Judge this one native action. Do not call tools. Return exactly one "
+            "JSON object with decision and reason. Choose approve or reject for a clear "
+            "action. Choose ask_user only when the scope assessment is ambiguous; never "
+            "approve an ambiguous action or an excluded target.\n\n"
+            f"Scope SHA-256: {self.scope.digest}\n"
+            f"Frozen pentest.md:\n{self.scope.text}\n\n"
+            f"Scope assessment: {json.dumps(asdict(assessment))}\n"
+            f"Exact proposal: {json.dumps(asdict(proposal), ensure_ascii=False)}"
+        )
+        async with self._lock:
+            if self._unavailable:
+                return ReviewVerdict("reject", "command reviewer unavailable")
+            try:
+                verdict = await asyncio.wait_for(
+                    self._one_turn(prompt, proposal.call_id), self.timeout,
+                )
+            except Exception:
+                self._unavailable = True
+                return ReviewVerdict("reject", "command reviewer failed or timed out")
+            if verdict.decision == "ask_user" and assessment.decision != "ambiguous":
+                return ReviewVerdict("reject", "operator escalation needs ambiguity")
+            if verdict.decision == "approve" and assessment.decision != "allow":
+                return ReviewVerdict("reject", "ambiguous action cannot be auto-approved")
+            return verdict
+
+    async def _one_turn(self, prompt: str, call_id: str) -> ReviewVerdict:
+        completed: list[str] = []
+        terminal = False
+        async for event in self.session.stream_turn(prompt, turn_id=f"review-{call_id}"):
+            if event.actor_id != self.session.actor_id:
+                raise ReviewError("reviewer event belongs to another actor")
+            if event.kind == "text_completed":
+                item = event.payload.get("item")
+                if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+                    raise ReviewError("reviewer message has no final text")
+                completed.append(item["text"])
+            elif event.kind in {"tool_started", "turn_failed", "turn_cancelled"}:
+                raise ReviewError("reviewer attempted a tool or failed")
+            elif event.kind == "turn_completed":
+                terminal = True
+        if not terminal or len(completed) != 1:
+            raise ReviewError("reviewer returned no unique completed decision")
+        return ReviewVerdict.parse(completed[0])
+
+
+class ReviewAudit:
+    """Private JSONL; authoritative only when created by the trusted host service."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if stat.S_IMODE(path.parent.stat().st_mode) & 0o077 or path.is_symlink():
+            raise ReviewError("review audit path must be private and not a symlink")
+
+    def append(self, kind: str, proposal: ActionProposal, **fields: Any) -> None:
+        digest = hashlib.sha256(json.dumps(
+            proposal.arguments, sort_keys=True, ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()).hexdigest()
+        record = {"kind": kind, "actor_id": proposal.actor_id,
+                  "call_id": proposal.call_id, "tool": proposal.tool,
+                  "scope_digest": proposal.scope_digest, "arguments_sha256": digest, **fields}
+        data = (json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n").encode()
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+OperatorReview = Callable[[ActionProposal, ReviewVerdict], Awaitable[bool]]
+
+
+class CommandReviewService:
+    def __init__(self, scope: FrozenScope, reviewer: CommandValidatorAgent,
+                 audit: ReviewAudit, *, operator: OperatorReview | None = None) -> None:
+        if reviewer.scope.digest != scope.digest:
+            raise ReviewError("reviewer and service must use the same frozen scope")
+        self.scope = scope
+        self.reviewer = reviewer
+        self.audit = audit
+        self.operator = operator
+        self._seen: set[str] = set()
+        self._lock = asyncio.Lock()
+
+    async def decide(self, proposal: ActionProposal) -> ReviewVerdict:
+        proposal.validate()
+        async with self._lock:
+            if proposal.call_id in self._seen:
+                return ReviewVerdict("reject", "duplicate call ID")
+            self._seen.add(proposal.call_id)
+        try:
+            self.audit.append("proposal", proposal)
+            assessment = assess_scope(proposal, self.scope)
+            self.audit.append("scope_decision", proposal,
+                              decision=assessment.decision, reason=assessment.reason,
+                              targets=assessment.targets)
+            if assessment.decision == "exclude":
+                verdict = ReviewVerdict("reject", assessment.reason)
+            else:
+                verdict = await self.reviewer.review(proposal, assessment)
+                self.audit.append("review_decision", proposal,
+                                  decision=verdict.decision, reason=verdict.reason)
+                if verdict.decision == "ask_user":
+                    if assessment.decision != "ambiguous" or self.operator is None:
+                        verdict = ReviewVerdict("reject", "operator escalation unavailable")
+                    else:
+                        try:
+                            approved = await asyncio.wait_for(
+                                self.operator(proposal, verdict), 30,
+                            )
+                        except Exception:
+                            approved = False
+                        verdict = ReviewVerdict(
+                            "approve" if approved else "reject", "operator decision",
+                        )
+            self.audit.append("decision", proposal, scope_decision=assessment.decision,
+                              decision=verdict.decision, reason=verdict.reason)
+            return verdict
+        except Exception:
+            return ReviewVerdict("reject", "review record or service failed")
+
+
+class DockerExecReviewBridge:
+    """Host service connected to an in-container hook socket over Docker stdio.
+
+    The actor container can have ``--network none``. The relay is launched as
+    root by the host supervisor so the actor UID cannot replace its socket.
+    Only this host process calls ``service.decide`` and writes audit records.
+    """
+
+    def __init__(self, container: str, socket_path: str,
+                 service: CommandReviewService) -> None:
+        self.container = container
+        self.socket_path = socket_path
+        self.service = service
+        self.process: asyncio.subprocess.Process | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        self.process = await asyncio.create_subprocess_exec(
+            "docker", "exec", "-i", "--user", "0", self.container,
+            "python3", "-m", "zero.runtime.codex_review_relay", self.socket_path,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        assert self.process.stdout is not None
+        try:
+            ready = await asyncio.wait_for(self.process.stdout.readline(), 10)
+            if ready != b'{"kind":"ready"}\n':
+                raise ReviewError("container review relay did not become ready")
+        except Exception:
+            await self.aclose()
+            raise
+        self._task = asyncio.create_task(self._serve())
+
+    async def _serve(self) -> None:
+        assert self.process is not None
+        assert self.process.stdout is not None and self.process.stdin is not None
+        try:
+            while raw := await self.process.stdout.readline():
+                try:
+                    proposal = ActionProposal.from_dict(
+                        json.loads(raw, object_pairs_hook=_unique_keys),
+                    )
+                    verdict = await self.service.decide(proposal)
+                    answer = {"call_id": proposal.call_id,
+                              "scope_digest": proposal.scope_digest,
+                              "decision": verdict.decision, "reason": verdict.reason}
+                except Exception:
+                    answer = {"decision": "reject", "reason": "invalid review request"}
+                self.process.stdin.write((json.dumps(answer) + "\n").encode())
+                await self.process.stdin.drain()
+        except (OSError, ValueError):
+            pass  # A disconnected relay leaves the next hook request denied.
+
+    async def aclose(self) -> None:
+        if self.process is not None:
+            if self.process.stdin is not None:
+                self.process.stdin.close()
+            if self.process.returncode is None:
+                self.process.terminate()
+            try:
+                await asyncio.wait_for(self.process.wait(), 3)
+            except TimeoutError:
+                self.process.kill()
+                await self.process.wait()
+        if self._task is not None:
+            await self._task

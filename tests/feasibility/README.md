@@ -37,19 +37,17 @@ tests intentionally assert that the side effect must remain absent, so the six
 failures show the current fail-open behavior instead of masking it with expected
 failures.
 
-This is a release blocker for native execution. A Command Validator implemented
-only as a Codex hook cannot guarantee pre-execution review. An app-server approval
-request is conditional and does not repair the failed review path. The candidate
-runtime needs a deny-by-default boundary **outside** the provider process and
-hook. It must keep shell execution, filesystem writes, and target/browser network
-access unavailable until an independent reviewer grants the exact action, and it
-must reject malformed, missing, late, or lost decisions. The provider, shell,
-browser, reviewer, and host event collector need distinct identities and tested
-mount/network permissions. These probes do not implement or verify that boundary.
+The user accepted this Codex hook crash/timeout risk for a future native action
+mode. An app-server approval request is conditional and does not repair that
+path. A normal hook decision can deny an action, but these probes do not show
+fail-closed review when the hook crashes, times out, or is skipped. The separate
+network gate must still block out-of-scope requests from approved commands and
+browser actions. No native production action path is enabled by these probes.
 
 The local MCP probe checks the generic Codex MCP hook path. It does not establish
 Playwright MCP coverage, browser request enforcement, credential isolation, audit
-integrity, or any Kali image behavior. Those remain unverified release gates.
+integrity, or any Kali image behavior. The same-UID Codex credential trust model
+is a user-accepted design decision; the probes do not demonstrate isolation.
 
 Codex's [hook documentation](https://learn.chatgpt.com/docs/hooks) describes hook
 trust and warns that some tool paths can skip hooks. The
@@ -83,3 +81,35 @@ No guard from these probes was added to the runtime or Kali image. No native
 action path is enabled yet. The accepted Codex hook crash/timeout risk applies
 to a future opt-in native action mode. These OS probes do not establish
 fail-closed review, credential isolation, or network scope enforcement.
+
+## Normal-path command review, 2026-12-19
+
+`src/zero/runtime/command_review.py` adds a separate Command Validator
+`AgentSession`. It receives the exact top-level Codex proposal and frozen
+`pentest.md` digest. A deterministic check rejects literal excluded or
+out-of-scope origins and unsupported native tools before model review. Valid
+model decisions are exactly `approve`, `reject`, or `ask_user`; only a proposal
+with an ambiguous parsed URL can ask the operator. Missing, malformed, or failed
+service decisions return an explicit denial while the hook is still running.
+The host review log records proposal digests, scope decisions, reviewer
+decisions, and final decisions, without raw arguments.
+
+The hook client uses an in-container root-owned Unix socket. A separate root
+relay sends its request over host-controlled `docker exec -i` stdio to the host
+review service. This path works with `--network none`; a mounted host Unix socket
+failed on Docker Desktop (`ENOTSUP`). The no-model Docker test uses a synthetic
+reviewer and confirms allow, excluded-target deny, and service-outage deny in
+`zero-sandbox:latest` with this branch's source mounted read-only.
+
+These are component proofs, not native production integration. CLI and Studio
+do not start this review service or hook. The feasibility JSONL is not the
+authoritative `RuntimeJournal` event stream; `action_proposed`, host
+`scope_decision`/`review_decision`, and their `proposal_event_id` still need to
+be wired through the host collector. A real reviewer model session must run in
+a separate restricted container and no-hook `CODEX_HOME`; the offline tests use
+a scripted session. The top-level URL check cannot interpret scripts, encoded
+targets, redirects, browser state, or child processes. The independent egress
+gate covers those requests. An agent shell sharing the hook UID can read hook
+configuration and submit its own review requests, but it cannot author a host
+decision; this is the accepted same-UID trust model, not an isolation proof.
+Codex hook crashes and provider-level hook timeouts still fail open.

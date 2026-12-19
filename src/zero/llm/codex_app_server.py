@@ -10,7 +10,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from typing import Any, AsyncIterator, Protocol
+from typing import Any, AsyncIterator, Awaitable, Callable, Protocol
 
 from zero.llm.agent_session import AgentEvent, AgentSession
 
@@ -45,9 +45,13 @@ class CodexStdioTransport:
 
     @classmethod
     async def start(cls, cwd: Path, *, binary: str = "codex",
-                    env: dict[str, str] | None = None, timeout: float = 30.0) -> CodexStdioTransport:
+                    env: dict[str, str] | None = None, timeout: float = 30.0,
+                    enable_hooks: bool = False) -> CodexStdioTransport:
+        argv = [binary, "app-server", "--listen", "stdio://"]
+        if enable_hooks:
+            argv += ["--enable", "hooks"]
         process = await asyncio.create_subprocess_exec(
-            binary, "app-server", "--listen", "stdio://", cwd=cwd,
+            *argv, cwd=cwd,
             env=env or os.environ.copy(), stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             limit=4_000_000,
@@ -224,12 +228,17 @@ class CodexAppServerSession(AgentSession):
     """
 
     def __init__(self, transport: AppServerTransport, *, actor_id: str, cwd: Path,
-                 model: str | None = None, thread_id: str | None = None) -> None:
+                 model: str | None = None, thread_id: str | None = None,
+                 hook_preflight: Callable[[AppServerTransport], Awaitable[None]] | None = None,
+                 sandbox: str = "read-only") -> None:
         self._transport = transport
         self._actor_id = actor_id
         self.cwd = cwd
         self.model = model
         self.thread_id = thread_id
+        self._hook_preflight = hook_preflight
+        self._hook_ready = False
+        self.sandbox = sandbox
         self._initialized = False
         self._thread_ready = False
         self._active_turn: str | None = None
@@ -247,9 +256,12 @@ class CodexAppServerSession(AgentSession):
             }})
             await self._transport.notify("initialized", {})
             self._initialized = True
+        if self._hook_preflight is not None and not self._hook_ready:
+            await self._hook_preflight(self._transport)
+            self._hook_ready = True
         if self.thread_id is None:
             params: dict[str, Any] = {
-                "cwd": str(self.cwd), "approvalPolicy": "never", "sandbox": "read-only",
+                "cwd": str(self.cwd), "approvalPolicy": "never", "sandbox": self.sandbox,
             }
             if self.model:
                 params["model"] = self.model
@@ -262,7 +274,7 @@ class CodexAppServerSession(AgentSession):
         elif not self._thread_ready:
             reply = await self._transport.request("thread/resume", {
                 "threadId": self.thread_id, "cwd": str(self.cwd),
-                "approvalPolicy": "never", "sandbox": "read-only",
+                "approvalPolicy": "never", "sandbox": self.sandbox,
             })
             thread = reply.get("thread")
             if not isinstance(thread, dict) or thread.get("id") != self.thread_id:

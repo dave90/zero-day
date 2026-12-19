@@ -190,6 +190,25 @@ async def test_stdio_transport_starts_turn_without_feature_flag(tmp_path: Path):
     ]
 
 
+async def test_review_hook_preflight_runs_before_thread_start(tmp_path: Path):
+    transport = ScriptedTransport()
+
+    async def preflight(current):
+        assert current is transport
+        assert [method for method, _ in transport.calls] == ["initialize"]
+        transport.calls.append(("review-hook-trusted", {}))
+
+    await transport.messages.put(msg("turn/completed", status="completed"))
+    session = CodexAppServerSession(transport, actor_id="lead", cwd=tmp_path,
+                                    hook_preflight=preflight)
+    assert [event.kind async for event in session.stream_turn("Check", turn_id="zero-1")] == [
+        "turn_completed",
+    ]
+    assert [method for method, _ in transport.calls] == [
+        "initialize", "review-hook-trusted", "thread/start", "turn/start",
+    ]
+
+
 def test_decoder_drops_other_turns_and_fails_unknown_terminal_status():
     kwargs = {"actor_id": "lead", "turn_id": "zero-1", "provider_turn_id": "codex-1",
               "thread_id": "thread-1"}
