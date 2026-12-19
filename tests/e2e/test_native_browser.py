@@ -1,0 +1,175 @@
+"""Candidate Kali browser checks; no model or native agent action is started.
+
+Build this branch's image first:
+    docker build -t zero-native-browser:candidate -f docker/Dockerfile .
+
+The private host bind mount behavior here is verified on Docker Desktop/macOS.
+Linux needs an explicit UID mapping or ownership plan before this is a release gate.
+"""
+from __future__ import annotations
+
+import platform
+import shutil
+import subprocess
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from zero.container.browser import browser_paths
+
+
+IMAGE = "zero-native-browser:candidate"
+FIXTURE_URL = "http://browser-fixture:8765/"
+_HTML = ("<!doctype html><title>Browser fixture</title>"
+         "<h1 id='state'>starting</h1>"
+         "<a id='download' href='/download'>Download proof</a>"
+         "<script>document.querySelector('#state').textContent='JavaScript ready'</script>")
+_SERVER = "\n".join([
+    "from http.server import BaseHTTPRequestHandler, HTTPServer",
+    f"PAGE = {_HTML!r}.encode()",
+    "class Handler(BaseHTTPRequestHandler):",
+    "    def do_GET(self):",
+    "        if self.path == '/download':",
+    "            body = b'browser evidence from Kali'",
+    "            self.send_response(200)",
+    "            self.send_header('Content-Type', 'text/plain')",
+    "            self.send_header('Content-Disposition', 'attachment; filename=proof.txt')",
+    "        else:",
+    "            body = PAGE",
+    "            self.send_response(200)",
+    "            self.send_header('Content-Type', 'text/html')",
+    "        self.send_header('Content-Length', str(len(body)))",
+    "        self.end_headers()",
+    "        self.wfile.write(body)",
+    "    def log_message(self, *args): pass",
+    "HTTPServer(('0.0.0.0', 8765), Handler).serve_forever()",
+])
+
+
+def _image_exists() -> bool:
+    return (shutil.which("docker") is not None and subprocess.run(
+        ["docker", "image", "inspect", IMAGE], capture_output=True,
+    ).returncode == 0)
+
+
+pytestmark = [
+    pytest.mark.docker,
+    pytest.mark.skipif(platform.system() != "Darwin", reason="browser bind UID mapping needs Linux design"),
+    pytest.mark.skipif(not _image_exists(), reason=(
+        "candidate image absent — docker build -t zero-native-browser:candidate "
+        "-f docker/Dockerfile ."
+    )),
+]
+
+
+def _docker(*args: str) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr[-1000:]
+    return result
+
+
+@pytest.fixture(scope="module")
+def browser_fixture(tmp_path_factory):
+    network = f"zero-browser-test-{uuid.uuid4().hex[:8]}"
+    container = f"zero-browser-fixture-{uuid.uuid4().hex[:8]}"
+    _docker("network", "create", "--internal", network)
+    try:
+        _docker("run", "-d", "--rm", "--network", network, "--name", container,
+                "--network-alias", "browser-fixture", "--entrypoint", "python3",
+                IMAGE, "-u", "-c", _SERVER)
+        for _ in range(50):
+            ready = subprocess.run(
+                ["docker", "exec", container, "python3", "-c",
+                 "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/', timeout=1)"],
+                capture_output=True, timeout=5,
+            )
+            if ready.returncode == 0:
+                break
+            time.sleep(0.2)
+        else:
+            pytest.fail("browser fixture server did not become ready")
+        evidence = tmp_path_factory.mktemp("browser-evidence")
+        yield network, evidence
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        subprocess.run(["docker", "network", "rm", network], capture_output=True)
+
+
+@asynccontextmanager
+async def _actor(actor: str, network: str, evidence: Path):
+    args = [
+        "run", "--rm", "-i", "--init", "--network", network,
+        "--shm-size=1g", "--user", "10001:10001",
+        "-v", f"{evidence}:/evidence:rw",
+        "--entrypoint", "python3", IMAGE, "-m", "zero.container.browser", actor,
+    ]
+    params = StdioServerParameters(command="docker", args=args)
+    async with stdio_client(params) as streams:
+        async with ClientSession(*streams) as session:
+            await session.initialize()
+            yield session
+
+
+def _text(result) -> str:
+    assert not result.isError, result
+    return "\n".join(getattr(item, "text", "") for item in result.content)
+
+
+def test_candidate_image_has_codex_and_browser_user():
+    result = _docker("run", "--rm", "--network", "none", "--user", "10001:10001",
+                     "--entrypoint", "sh", IMAGE, "-c",
+                     "id -u; codex --version; test -x /opt/zero-browser/node_modules/.bin/playwright-mcp")
+    assert result.stdout.splitlines()[0] == "10001"
+    assert "codex-cli 0.173.0" in result.stdout
+
+
+async def test_mcp_javascript_screenshot_download_and_trace(browser_fixture):
+    network, evidence = browser_fixture
+    async with _actor("browser-evidence", network, evidence) as session:
+        tools = {tool.name for tool in (await session.list_tools()).tools}
+        assert {"browser_navigate", "browser_click", "browser_take_screenshot",
+                "browser_start_tracing", "browser_stop_tracing"} <= tools
+        _text(await session.call_tool("browser_start_tracing", {}))
+        _text(await session.call_tool("browser_navigate", {"url": FIXTURE_URL}))
+        rendered = _text(await session.call_tool("browser_evaluate", {
+            "function": "() => document.querySelector('#state').textContent",
+        }))
+        assert "JavaScript ready" in rendered
+        _text(await session.call_tool("browser_take_screenshot", {}))
+        _text(await session.call_tool("browser_click", {
+            "element": "Download proof", "target": "#download",
+        }))
+        _text(await session.call_tool("browser_stop_tracing", {}))
+
+    artifacts = browser_paths("browser-evidence", evidence).artifacts
+    screenshots = list(artifacts.rglob("*.png"))
+    downloads = list(artifacts.rglob("proof.txt"))
+    traces = list(artifacts.rglob("*.trace"))
+    assert screenshots and screenshots[0].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert downloads and downloads[0].read_text() == "browser evidence from Kali"
+    assert traces and traces[0].stat().st_size > 0
+
+
+async def test_actor_cookie_persists_and_is_absent_from_other_profile(browser_fixture):
+    network, evidence = browser_fixture
+    async with _actor("cookie-owner", network, evidence) as session:
+        _text(await session.call_tool("browser_navigate", {"url": FIXTURE_URL}))
+        set_cookie = _text(await session.call_tool("browser_evaluate", {
+            "function": "() => { document.cookie = 'actor=owner; max-age=3600; path=/'; return document.cookie; }",
+        }))
+        assert "actor=owner" in set_cookie
+    async with _actor("cookie-owner", network, evidence) as session:
+        _text(await session.call_tool("browser_navigate", {"url": FIXTURE_URL}))
+        assert "actor=owner" in _text(await session.call_tool("browser_evaluate", {
+            "function": "() => document.cookie",
+        }))
+    async with _actor("cookie-other", network, evidence) as session:
+        _text(await session.call_tool("browser_navigate", {"url": FIXTURE_URL}))
+        assert "actor=owner" not in _text(await session.call_tool("browser_evaluate", {
+            "function": "() => document.cookie",
+        }))

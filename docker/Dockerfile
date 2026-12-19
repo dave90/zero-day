@@ -93,6 +93,28 @@ RUN git clone --depth 1 https://github.com/ticarpi/jwt_tool /opt/jwt_tool \
 # Node toolchain + Claude Code CLI for Mode A inside the sandbox.
 RUN npm install -g @anthropic-ai/claude-code
 
+# Candidate native path. The lockfile pins Codex 0.173.0, Playwright MCP 0.0.88,
+# and its matching Playwright 1.67.0-alpha-2026-12-17 browser revision. Install
+# the actual Chromium binary rather than relying on Kali's moving package.
+# This does not make the browser available to the legacy agent tool registry.
+COPY docker/browser/package.json docker/browser/package-lock.json /opt/zero-browser/
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN npm ci --omit=dev --no-audit --no-fund --prefix /opt/zero-browser \
+    && node /opt/zero-browser/node_modules/playwright/cli.js install-deps chromium \
+    && node /opt/zero-browser/node_modules/playwright/cli.js install chromium \
+    && chmod -R a+rX /opt/ms-playwright \
+    && ln -s /opt/zero-browser/node_modules/.bin/codex /usr/local/bin/codex \
+    && codex --version
+
+# The old tool RPC server still starts as root; a future native actor launches
+# only its Playwright MCP process as this user. The trusted supervisor prepares
+# a writable /evidence mount before that process starts.
+RUN groupadd --gid 10001 zero-browser \
+    && useradd --uid 10001 --gid 10001 --create-home \
+       --shell /usr/sbin/nologin zero-browser \
+    && mkdir -p /evidence \
+    && chown zero-browser:zero-browser /evidence
+
 # Python deps used by the in-container RPC server and the host-side tools we
 # port over (web_search/web_fetch can run in-container too).
 RUN python3 -m pip install --break-system-packages --no-cache-dir \
