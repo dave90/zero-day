@@ -59,6 +59,27 @@ def _setup(tmp_path: Path):
     return layout, auth, routes
 
 
+@pytest.mark.parametrize("location", ["engagement", "work", "symlinked-work"])
+def test_auth_source_cannot_be_inside_actor_or_engagement_mounts(tmp_path: Path, location):
+    layout, _auth, routes = _setup(tmp_path)
+    if location == "engagement":
+        parent = layout.engagement_dir
+    elif location == "work":
+        parent = layout.work_dir
+    else:
+        parent = tmp_path / "work-alias"
+        parent.symlink_to(layout.work_dir, target_is_directory=True)
+    source = parent / "auth.json"
+    source.write_text('{"synthetic":true}', encoding="utf-8")
+    with RuntimeJournal(tmp_path / "host" / "events.sqlite3") as journal:
+        with pytest.raises(ValueError, match="outside engagement and native run"):
+            NativeCodexSessionSupervisor(
+                journal, layout, image="unused", session_id="session", run_id="run",
+                actor_id="lead", reviewer=CommandValidatorAgent(_Agent(), layout.scope),
+                auth_source=source, target_routes=routes,
+            )
+
+
 async def test_failed_docker_start_rolls_back_scope_and_auth_stage(tmp_path: Path, monkeypatch):
     layout, auth, routes = _setup(tmp_path)
 

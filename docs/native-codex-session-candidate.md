@@ -15,7 +15,8 @@ only host writable mounts; their permissions are opened to the actor while the
 private host run root remains 0700, then restored after container removal.
 The Codex login is copied into a private host staging directory outside
 `/work`, streamed into `/codex-home` tmpfs without appearing in Docker argv or
-logs, and the host staging copy is removed after startup. Container removal
+logs. The source path must resolve outside both the engagement and native run
+directories. The host staging copy is removed after startup. Container removal
 destroys the tmpfs copy. `/codex-home` is root-owned sticky 1777. The actor owns
 only `auth.json`; root owns 0444 `hooks.json` and 0644 `config.toml`, so actor
 UID 10001 cannot edit, unlink, or rename the hook and trust configuration.

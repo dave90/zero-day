@@ -77,10 +77,14 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             raise ValueError("Command Validator must use the native frozen scope")
         if auth_source.is_symlink() or not auth_source.is_file():
             raise ValueError("Codex auth source must be a regular file")
+        resolved_auth = auth_source.resolve(strict=True)
+        if (resolved_auth.is_relative_to(layout.engagement_dir)
+                or resolved_auth.is_relative_to(layout.run_root)):
+            raise ValueError("Codex auth source must be outside engagement and native run")
         if not codex_binary or "\x00" in codex_binary:
             raise ValueError("Codex binary path is invalid")
         self.reviewer = reviewer
-        self.auth_source = auth_source
+        self.auth_source = resolved_auth
         self.target_routes = dict(target_routes)
         self.provider_routes = dict(provider_routes or {})
         self.operator = operator
