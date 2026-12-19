@@ -76,11 +76,9 @@ The rebuilt `zero-sandbox:latest` image produced the same three results on
 2026-12-19. The probe found its pinned Codex binary under
 `/opt/zero-browser/node_modules`.
 
-An `LD_PRELOAD` seccomp constructor blocked synthetic Python shell, file, browser
-launch, and socket probes in a disposable image, but it cannot load into this
-static Codex executable. The Landlock launcher refused to start when the kernel
-returned `ENOSYS`, including with Docker's seccomp filter disabled. Neither is
-an independent action boundary for the candidate Codex runtime on this host.
+The probe found a statically linked Codex executable, observed that a missing
+`LD_PRELOAD` library did not stop it, and received `ENOSYS` from Landlock. It
+does not demonstrate an independent action boundary for Codex on this host.
 No guard from these probes was added to the runtime or Kali image. No native
 action path is enabled yet. The accepted Codex hook crash/timeout risk applies
 to a future opt-in native action mode. These OS probes do not establish
