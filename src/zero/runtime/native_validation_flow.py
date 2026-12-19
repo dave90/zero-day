@@ -94,7 +94,12 @@ async def wait_or_cancel_turn(manager: NativeActorManager, cancel: asyncio.Event
 
 def completed_actor_message(manager: NativeActorManager, session_id: str,
                             actor_id: str, turn_id: str) -> str:
-    """Read one completed model message, excluding post-terminal or forged host rows."""
+    """Read the final model message, excluding post-terminal or forged host rows.
+
+    Codex can finish an assistant message before a native tool call and then
+    write a separate final answer in the same turn. Only that final answer is
+    eligible to supply a dispatch plan or Finding Validator decision.
+    """
     rows = manager.journal.events_after(session_id)
     terminal = next((row["position"] for row in rows
                      if row["origin"] == "runtime"
@@ -109,9 +114,9 @@ def completed_actor_message(manager: NativeActorManager, session_id: str,
                 and row["event"]["actor_id"] == actor_id
                 and row["event"]["turn_id"] == turn_id
                 and terminal is not None and row["position"] < terminal]
-    if len(messages) != 1 or not isinstance(messages[0], str):
-        raise NativeValidationOutputError("actor returned no unique completed message")
-    return messages[0]
+    if not messages or not isinstance(messages[-1], str):
+        raise NativeValidationOutputError("actor returned no final completed message")
+    return messages[-1]
 
 
 def validator_prompt(scope_digest: str, record: FindingRecord) -> str:

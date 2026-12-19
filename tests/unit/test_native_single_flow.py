@@ -210,7 +210,7 @@ async def test_candidate_needs_distinct_completed_validator_turn(tmp_path: Path,
     output["validation"]["verdict"] = verdict
     manager, journal, engagement = _manager(tmp_path, {
         "lead": _Plan(candidates=1, texts=("Potential issue described in prose",)),
-        "finding-validator-1": _Plan(texts=(json.dumps(output),)),
+        "finding-validator-1": _Plan(texts=("I will verify with tools", json.dumps(output))),
     })
     try:
         result = await NativeSingleAgentFlow(manager).run("Investigate the scoped app")
@@ -267,9 +267,9 @@ async def test_invalid_validator_output_keeps_candidate_pending(
         journal.close()
 
 
-async def test_multiple_validator_messages_and_failed_turn_do_not_commit(tmp_path: Path):
+async def test_malformed_final_validator_message_and_failed_turn_do_not_commit(tmp_path: Path):
     for index, plan in enumerate((
-        _Plan(texts=(VALIDATION, VALIDATION)),
+        _Plan(texts=(VALIDATION, "not JSON")),
         _Plan(texts=(VALIDATION,), status="failed"),
     )):
         manager, journal, engagement = _manager(

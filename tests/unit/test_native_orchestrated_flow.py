@@ -22,9 +22,9 @@ def _plan(*goals: str) -> str:
     return json.dumps({"pentester_goals": list(goals)})
 
 
-async def test_empty_dispatch_and_no_candidates_is_no_finding(tmp_path: Path):
+async def test_final_empty_dispatch_after_earlier_message_has_no_candidates(tmp_path: Path):
     manager, journal, engagement = _manager(
-        tmp_path, {"lead": _Plan(texts=(_plan(),))},
+        tmp_path, {"lead": _Plan(texts=("I checked the scoped app", _plan()))},
     )
     try:
         result = await NativeOrchestratedFlow(manager).run("Check the scoped app")
@@ -138,7 +138,7 @@ async def test_pentesters_run_with_bounded_concurrency_and_cancel_together(tmp_p
 
 async def test_invalid_lead_dispatch_plan_preserves_pending_candidate(tmp_path: Path):
     manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(candidates=1, texts=("I found a vulnerability",)),
+        "lead": _Plan(candidates=1, texts=(_plan(), "I found a vulnerability")),
     })
     try:
         result = await NativeOrchestratedFlow(manager).run("Investigate")
