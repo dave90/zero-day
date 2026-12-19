@@ -921,13 +921,39 @@ test("Ralph has revision-specific checkpoints and structured historical plans", 
     .click();
   await expect(checkpoint).toHaveCount(0);
   await expect(page.locator(".runtime-card")).toContainText("Session ended");
+  await expect(
+    page.getByLabel("Ralph iteration 1 of 1", { exact: true }),
+  ).toContainText("1 of 1");
+  await page.reload();
+  await expect(
+    page.getByLabel("Ralph iteration 1 of 1", { exact: true }),
+  ).toContainText("1 of 1");
+  await page.screenshot({ path: "test-results/studio-ralph-iteration.png" });
   await page
     .getByRole("button", { name: "Workspace", exact: true })
     .last()
     .click();
-  await page
-    .getByRole("button", { name: "Ralph plan & evidence", exact: true })
-    .click();
+  await page.getByRole("button", { name: "Ralph plan", exact: true }).click();
+  const dashboard = page.getByRole("region", { name: "Ralph plan status" });
+  await expect(dashboard).toBeVisible();
+  await expect(dashboard).toContainText("Closed tasks");
+  await expect(dashboard).toContainText("Closed epics");
+  await expect(dashboard).toContainText("Latest iteration");
+  await expect(dashboard).toContainText("Fixture surface");
+  await expect(dashboard).toContainText("Review fixture");
+  await expect(
+    dashboard.getByLabel("Filter Ralph tasks by priority"),
+  ).toBeVisible();
+  await dashboard.getByLabel("Filter Ralph tasks by priority").selectOption("1");
+  await dashboard.getByLabel("Sort Ralph tasks").selectOption("iterations_desc");
+  await expect(dashboard.getByLabel("Sort Ralph tasks")).toHaveValue(
+    "iterations_desc",
+  );
+  await expect(dashboard.getByRole("button", { name: /^Pending/ })).toHaveCount(
+    0,
+  );
+  await expect(dashboard).toContainText("1 iteration spent");
+  await page.screenshot({ path: "test-results/studio-ralph-dashboard.png" });
   await page
     .locator(".file-row")
     .filter({ hasText: ".ralph/prd.json" })

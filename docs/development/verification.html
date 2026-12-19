@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Verification profiles · Zero docs</title><link rel="stylesheet" href="../assets/docs.css"></head>
+<body><header><nav aria-label="Documentation"><a href="../index.html">Documentation index</a><a href="../glossary.html">Glossary</a><a href="../index.html">Parent component</a></nav></header>
+<main><h1>Verification profiles</h1>
+<h2 id="profiles">Profiles</h2><dl>
+<dt>unit</dt><dd>Core, factory, and service offline tests, frontend unit tests, and Python lint.</dd>
+<dt>e2e</dt><dd>Existing non-live core integration tests, service Docker worker checks,
+the TypeScript/Vite build, and Studio browser tests with scripted model adapters.</dd>
+<dt>all</dt><dd>Both profiles; no live assessment or token-spending model run is selected.</dd></dl>
+<p>Preview commands with <code>factory --repo ROOT verify --suite all --dry-run</code>.
+Run only the profiles the task requires and report that selection explicitly.</p>
+<h2 id="results">Results and evidence</h2><p>Factory creates a fresh artifact folder
+outside the checkout, containing result.json, report.md, command logs, JUnit files,
+and browser artifacts when produced. Source fingerprints include dirty tracked
+and non-ignored untracked files. A changed snapshot makes results stale. A zero
+process exit without a usable test report does not establish test coverage.</p>
+<p>Exit 0 means the requested deterministic checks passed. Exit 1 means checks
+failed. Exit 2 means verification is blocked, incomplete, inconclusive, or stale.
+Dry-run and documentation impact also return 0, but do not mean tests ran.</p>
+<h2 id="blind">Blind observations</h2><p>Attach an externally produced JSON report
+with --blind-report. It must record model, configuration, budget, source revision,
+and observed case results. It is labeled informational, non-deterministic, and
+not independently verified by factory. It does not alter the deterministic status.
+Factory does not execute blind assessment runners or post PR comments.</p>
+<h2 id="journeys">Final journeys</h2><p>The runtime and Studio skills coordinate
+supervised functional user journeys with actual tools. Report actions, outcomes,
+environment, limitations, and cleanup. A single external-host smoke journey
+supports that tested configuration, not overall correctness.</p></main>
+<footer>Maintained HTML source · Starter orientation, November 2026 · Verify claims against the checkout.</footer>
+</body></html>

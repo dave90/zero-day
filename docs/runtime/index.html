@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Runtime and CLI · Zero docs</title><link rel="stylesheet" href="../assets/docs.css"></head>
+<body><header><nav aria-label="Documentation"><a href="../index.html">Documentation index</a><a href="../glossary.html">Glossary</a><a href="../index.html">Parent component</a></nav></header>
+<main><h1>Runtime and CLI</h1>
+<p class="lead">Host-side lifecycle, user control, and session state.</p>
+<h2 id="boundary">Boundary</h2><p>The runtime and model CLI subprocesses execute on the
+host. Docker runs proxied tool calls. Terminal and Studio interfaces use the same
+runtime contracts. UI state should distinguish an idle goal from background work
+and a fully stopped session.</p>
+<h2 id="contracts">Contracts to inspect</h2><p>Changes to shutdown, cancellation,
+budgets, and error recovery must preserve process ownership and surface failures
+through existing events and audit records. Read the current approval policy rather
+than interpreting a convenience flag as universal permission.</p>
+<h2 id="source">Source entry points</h2><ul>
+<li><code data-source="src/zero/cli.py">src/zero/cli.py</code></li>
+<li><code data-source="src/zero/orchestrator">src/zero/orchestrator/</code></li>
+<li><code data-source="src/zero/agents">src/zero/agents/</code></li>
+<li><code data-source="src/zero/ui">src/zero/ui/</code></li></ul>
+<h2 id="verification">Verification</h2><p>Use scripted flow tests for state transitions
+and recovery, then an actual CLI journey for changed user-facing behavior. A help
+command alone does not verify a complete session. Follow
+<a href="../development/verification.html">verification profiles</a>.</p></main>
+<footer>Maintained HTML source · Starter orientation, November 2026 · Verify claims against the checkout.</footer>
+</body></html>

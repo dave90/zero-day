@@ -13,6 +13,7 @@ import { api } from "../api/client";
 import type { Config, Schema, ConfigField } from "../api/types";
 import { ModelSelect } from "../components/ModelSelect";
 import { Dialog, ErrorBox, Loading } from "../components/common";
+import { SwarmSizeField } from "../components/SwarmSizeField";
 const GROUPS: Record<string, string[]> = {
   Execution: ["goal", "execution_mode", "swarm_size", "ralph", "backend"],
   "Scope & context": ["scope_host", "files_root", "burp_dir"],
@@ -39,6 +40,7 @@ const GROUPS: Record<string, string[]> = {
   Approvals: ["auto_approve", "yolo", "i_understand", "allow_host_exec"],
   "Ralph workflow": [
     "ralph_iterations",
+    "ralph_pass_timeout",
     "ralph_resume",
     "ralph_approve_prd",
     "ralph_discussion_rounds",
@@ -51,7 +53,12 @@ export function preset(c: Config, mode: string): Config {
   return {
     ...c,
     execution_mode: mode === "single" ? "a" : "c",
-    swarm_size: mode === "swarm" ? Math.max(2, Number(c.swarm_size) || 2) : 1,
+    swarm_size:
+      mode === "swarm"
+        ? Math.max(2, Number(c.swarm_size) || 2)
+        : mode === "ralph" && c.ralph
+          ? c.swarm_size
+          : 1,
     ralph: mode === "ralph",
     ralph_resume: mode === "ralph" ? c.ralph_resume : false,
   };
@@ -73,46 +80,90 @@ export function ModeCards({
           ? "orchestrated"
           : "";
   return (
-    <div className="mode-grid">
-      {[
-        {
-          id: "orchestrated",
-          title: "Orchestrated",
-          text: "One lead. Focused specialists.",
-          Icon: Layers,
-        },
-        {
-          id: "swarm",
-          title: "Swarm",
-          text: "Peers with shared evidence.",
-          Icon: Users,
-        },
-        {
-          id: "ralph",
-          title: "Ralph",
-          text: "Plan, assess, review, repeat.",
-          Icon: Repeat,
-        },
-        {
-          id: "single",
-          title: "Single agent",
-          text: "One investigator + validators.",
-          Icon: User,
-        },
-      ].map(({ id, title, text, Icon }) => (
-        <button
-          key={id}
-          type="button"
-          className={`mode-card ${selected === id ? "selected" : ""}`}
-          onClick={() => onChange(preset(config, id))}
-          aria-pressed={selected === id}
-        >
-          <Icon size={19} />
-          <strong>{title}</strong>
-          <small>{text}</small>
-          {selected === id && <Check className="mode-check" size={14} />}
-        </button>
-      ))}
+    <>
+      <div className="mode-grid">
+        {[
+          {
+            id: "orchestrated",
+            title: "Orchestrated",
+            text: "One lead. Focused specialists.",
+            Icon: Layers,
+          },
+          {
+            id: "swarm",
+            title: "Swarm",
+            text: "Peers with shared evidence.",
+            Icon: Users,
+          },
+          {
+            id: "ralph",
+            title: "Ralph",
+            text: "Plan, assess, review, repeat.",
+            Icon: Repeat,
+          },
+          {
+            id: "single",
+            title: "Single agent",
+            text: "One investigator + validators.",
+            Icon: User,
+          },
+        ].map(({ id, title, text, Icon }) => (
+          <button
+            key={id}
+            type="button"
+            className={`mode-card ${selected === id ? "selected" : ""}`}
+            onClick={() => onChange(preset(config, id))}
+            aria-pressed={selected === id}
+          >
+            <Icon size={19} />
+            <strong>{title}</strong>
+            <small>{text}</small>
+            {selected === id && <Check className="mode-check" size={14} />}
+          </button>
+        ))}
+      </div>
+      {!!config.ralph && (
+        <RalphSwarmSettings config={config} onChange={onChange} />
+      )}
+    </>
+  );
+}
+
+export function RalphSwarmSettings({
+  config,
+  onChange,
+}: {
+  config: Config;
+  onChange: (c: Config) => void;
+}) {
+  const lastSize = useRef(Math.max(2, Number(config.swarm_size) || 2));
+  const enabled = Number(config.swarm_size) > 1;
+  if (enabled) lastSize.current = Number(config.swarm_size);
+  return (
+    <div className="initial-swarm-size">
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={enabled}
+          onChange={(e) =>
+            onChange({
+              ...config,
+              swarm_size: e.target.checked ? lastSize.current : 1,
+            })
+          }
+        />
+        <span>Use swarm</span>
+      </label>
+      <p className="field-help">
+        Collaborating peers work on approved tasks after planning. Changes apply
+        to the next run or resume.
+      </p>
+      {enabled && (
+        <SwarmSizeField
+          value={Number(config.swarm_size)}
+          onChange={(swarm_size) => onChange({ ...config, swarm_size })}
+        />
+      )}
     </div>
   );
 }
@@ -250,6 +301,8 @@ export function ConfigSheet({
               </p>
             )}
             {GROUPS[group].map((k) => {
+              if (group === "Execution" && k === "swarm_size" && config.ralph)
+                return null;
               const f = schema.fields.find((f) => f.key === k)!;
               const value = config[k];
               return (

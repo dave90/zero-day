@@ -41,6 +41,28 @@ const running = (): SessionState => ({
 });
 
 describe("assessment progress", () => {
+  it("shows an incomplete Ralph result after its worker closes", () => {
+    const state = { ...emptyState(), lifecycle: "closed", phase: "stopped" };
+    expect(runtimeStatus(state)).toMatchObject({
+      label: "Run incomplete",
+      running: false,
+    });
+    expect(runtimeStatus(state).detail).toContain("unfinished tasks");
+  });
+
+  it("keeps a backend error visible after session closure", () => {
+    const state = {
+      ...emptyState(),
+      lifecycle: "closed",
+      error: "Provider rejected the request",
+    };
+    expect(runtimeStatus(state)).toMatchObject({
+      label: "Run failed",
+      detail: "Provider rejected the request",
+      running: false,
+    });
+  });
+
   it("shows actual child work and tools instead of only thinking", () => {
     const status = runtimeStatus(running());
     expect(status.label).toBe("Assessment running");

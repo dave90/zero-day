@@ -21,7 +21,9 @@ automatically.
 from __future__ import annotations
 
 import re
+import hashlib
 import shutil
+import uuid
 from pathlib import Path
 
 # Task ids come from an LLM-authored PRD, so sanitize before using one as a filename.
@@ -68,6 +70,8 @@ def dossier_path(cwd: Path, task_id: str) -> Path:
     `.pentest/` — the fix for Ralph re-picking the same task forever because each
     fresh orchestrator session inherited only a bare claim, not the actual work."""
     name = _UNSAFE_ID.sub("_", task_id.strip()).strip("._-") or "task"
+    if name != task_id:
+        name += "_" + hashlib.sha256(task_id.encode()).hexdigest()[:12]
     return dossiers_dir(cwd) / f"{name}.md"
 
 
@@ -101,7 +105,7 @@ def last_iteration_index(cwd: Path) -> int:
     return best
 
 
-def backup_and_reset(cwd: Path, iteration: int) -> Path:
+def backup_and_reset(cwd: Path, iteration: int, *, preserve_snapshot: bool = False) -> Path:
     """Snapshot `.pentest/` to `.ralph_logs/.pentest_<iteration>/`, then reset it for
     the next pass — preserving `findings/` (carry forward) and the open master logs.
     Returns the snapshot path. A missing `.pentest/` is a no-op (returns the dest)."""
@@ -109,11 +113,18 @@ def backup_and_reset(cwd: Path, iteration: int) -> Path:
     dest = logs_dir(cwd) / f".pentest_{iteration}"
     ensure_dirs(cwd)
     if src.exists():
-        if dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)
         # copytree over an actively-open audit.jsonl/thinking.log is fine — we only
         # read their bytes for the snapshot.
-        shutil.copytree(src, dest, dirs_exist_ok=True)
+        if not (preserve_snapshot and dest.exists()):
+            staging = dest.with_name(f".snapshot_{uuid.uuid4().hex}")
+            try:
+                shutil.copytree(src, staging)
+                if dest.exists():
+                    shutil.rmtree(dest)
+                staging.rename(dest)
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging)
         for child in src.iterdir():
             if child.name in _KEEP:
                 continue

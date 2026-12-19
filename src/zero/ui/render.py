@@ -298,6 +298,8 @@ def ralph_status_label(iteration: int, total: int, phase: str) -> str:
     Shown in the status bar only while mode == 'ralph' (see ZeroUI._status_fragments)."""
     if phase == "complete":
         return f"ralph · done ({total} iters)"
+    if phase in {"stopped", "blocked", "interrupted"}:
+        return f"ralph · {phase} ({iteration} iters)"
     if iteration <= 0:  # analysis / discussion, before the loop starts
         return "ralph · planning"
     return f"ralph · iter {iteration}/{total}"

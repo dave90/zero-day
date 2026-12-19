@@ -125,6 +125,40 @@ async def test_unknown_tool_returns_rpc_error(tmp_path: Path):
         await mgr.stop()
 
 
+async def test_ralph_cleanup_stops_remote_python_sessions(tmp_path: Path):
+    """Ralph must stop yielded interpreters/listeners before resetting their files."""
+    from zero.orchestrator.orchestrator import Orchestrator, OrchestratorConfig
+    from zero.tools.remote import wrap_with_remote
+
+    mgr = ContainerManager(ContainerSpec(cwd=tmp_path, image="zero-sandbox:latest"))
+    orch = Orchestrator(OrchestratorConfig(cwd=tmp_path, backend="echo", ralph=True))
+    await mgr.start()
+    try:
+        async with ContainerRPC(mgr.rpc_base_url()) as rpc:
+            for name in ("python_exec", "python_bg"):
+                orch.registry.replace(wrap_with_remote(orch.registry.get(name), rpc))
+            interpreter = await orch._invoke_tool(orch.registry.get("python_exec"), {
+                "code": "import time; print('started', flush=True); time.sleep(60)",
+                "wait_seconds": 1,
+            }, session_id="ralph-peer")
+            assert "STILL RUNNING" in interpreter.output
+            background = await orch._invoke_tool(orch.registry.get("python_bg"), {
+                "action": "start", "code": "import time; time.sleep(60)", "ttl_seconds": 120,
+            }, session_id="ralph-peer")
+            assert background.ok
+            await orch._close_tool_sessions(strict=True)
+            polled = await rpc.call("python_exec", {"action": "poll", "session_id": "ralph-peer"})
+            assert "nothing to poll" in polled.output
+            logs = await rpc.call("python_bg", {
+                "action": "logs", "job_id": background.meta["job_id"], "session_id": "ralph-peer",
+            })
+            assert "running" not in logs.output
+    finally:
+        await mgr.stop()
+        orch.audit.close()
+        orch.thinking.close()
+
+
 async def test_bind_mount_round_trip(tmp_path: Path):
     """A tool that writes under cwd writes through the bind mount."""
     spec = ContainerSpec(cwd=tmp_path, image="zero-sandbox:latest")

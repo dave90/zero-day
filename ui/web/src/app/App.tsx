@@ -754,6 +754,19 @@ export default function App() {
                         <strong>{progress.label}</strong>
                       </div>
                       <p>{progress.detail}</p>
+                      {state?.ralph &&
+                        state.ralph.iteration > 0 &&
+                        state.ralph.total > 0 && (
+                          <div
+                            className="runtime-iteration"
+                            aria-label={`Ralph iteration ${state.ralph.iteration} of ${state.ralph.total}`}
+                          >
+                            <span>Ralph iteration</span>
+                            <strong>
+                              {state.ralph.iteration} of {state.ralph.total}
+                            </strong>
+                          </div>
+                        )}
                       {state && (
                         <div className="runtime-card-bottom">
                           <span>

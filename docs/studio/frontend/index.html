@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studio frontend · Zero docs</title><link rel="stylesheet" href="../../assets/docs.css"></head>
+<body><header><nav aria-label="Documentation"><a href="../../index.html">Documentation index</a><a href="../../glossary.html">Glossary</a><a href="../index.html">Parent component</a></nav></header>
+<main><h1>Studio frontend</h1>
+<p class="lead">React controls, routing, and observable user journeys.</p>
+<h2 id="contracts">Behavior to verify</h2><p>For changed controls, edit, save, reload,
+and inspect persisted state. For lifecycle changes, observe progress, stop, and
+refresh/reconnection. Capture the triggering action and resulting state, not just
+a final screenshot. During a Ralph run, the Conversation Live Inspector shows the
+latest positive iteration and total as <strong>Ralph iteration N of M</strong>.
+Review phases that omit the total preserve the execution boundary's value, and
+the indicator remains available after refresh or session sealing.</p><h2 id="source">Source entry points</h2><p>
+<code data-source="ui/web/src">ui/web/src/</code>,
+<code data-source="ui/web/tests">ui/web/tests/</code>, and
+<code data-source="ui/tests/browser">ui/tests/browser/</code>.</p>
+<h2 id="verification">Existing browser harness</h2><p>
+<code data-source="ui/web/playwright.config.ts">playwright.config.ts</code> starts a
+dedicated service on port 4320 with its own data root, uses scripted model adapters,
+and refuses to reuse an existing server. Serialize these runs. Factory retains
+JUnit output and browser artifacts in its run directory. Prepare dependencies and
+Chromium explicitly; verification does not install them silently.</p></main>
+<footer>Maintained HTML source · Starter orientation, November 2026 · Verify claims against the checkout.</footer>
+</body></html>

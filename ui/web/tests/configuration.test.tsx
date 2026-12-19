@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { describe, it, expect } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { ModeCards, preset } from "../src/features/configuration";
@@ -41,6 +42,36 @@ describe("mode configuration", () => {
     fireEvent.click(screen.getByRole("button", { name: /Single agent/ }));
     expect(updated.execution_mode).toBe("a");
     expect(updated.backend).toBe("codex");
+    cleanup();
+  });
+  it("toggles Ralph swarm without losing its size or resume preference", () => {
+    function Harness() {
+      const [value, setValue] = useState<Config>({
+        ...config,
+        ralph: true,
+        ralph_resume: true,
+        swarm_size: 3,
+      });
+      return <ModeCards config={value} onChange={setValue} />;
+    }
+    render(<Harness />);
+    const toggle = screen.getByRole("checkbox", { name: "Use swarm" });
+    expect(toggle).toBeChecked();
+    expect(screen.getByRole("spinbutton", { name: "Swarm size" })).toHaveValue(
+      3,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Ralph/ }));
+    expect(toggle).toBeChecked();
+    fireEvent.click(toggle);
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("spinbutton")).toHaveValue(3);
+    expect(
+      preset(
+        { ...config, ralph: true, swarm_size: 4, ralph_resume: true },
+        "ralph",
+      ),
+    ).toMatchObject({ swarm_size: 4, ralph_resume: true });
     cleanup();
   });
 });

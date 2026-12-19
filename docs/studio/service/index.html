@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studio service · Zero docs</title><link rel="stylesheet" href="../../assets/docs.css"></head>
+<body><header><nav aria-label="Documentation"><a href="../../index.html">Documentation index</a><a href="../../glossary.html">Glossary</a><a href="../index.html">Parent component</a></nav></header>
+<main><h1>Studio service</h1>
+<p class="lead">Local API, dedicated workers, and persistence ownership.</p>
+<h2 id="boundary">Boundary</h2><p>The service controls runtime workers; opening a UI
+page does not itself establish that a runtime started. Observe session and worker
+state through the documented API and the user journey. Isolate verification data
+and preserve the user's active service and engagements.</p>
+<h2 id="source">Source entry points</h2><ul>
+<li><code data-source="ui/server/zero_web">ui/server/zero_web/</code></li>
+<li><code data-source="ui/server/tests">ui/server/tests/</code></li>
+<li><code data-source="ui/contracts.md">ui/contracts.md</code></li></ul>
+<h2 id="verification">Verification</h2><p>Service unit tests use the separate uv
+project at ui/server. Browser tests add a real service/worker with scripted model
+adapters. Docker worker tests establish a different integration boundary. Required
+skips leave the result incomplete. Follow
+<a href="../../development/verification.html">the verification guide</a>.</p></main>
+<footer>Maintained HTML source · Starter orientation, November 2026 · Verify claims against the checkout.</footer>
+</body></html>

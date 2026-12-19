@@ -13,11 +13,14 @@ crash the loop.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+from zero.ralph.checkpoint import atomic_write
 
 
 TaskStatus = Literal["pending", "completed"]
@@ -59,6 +62,9 @@ class PRDTask(BaseModel):
     # The epic (attack-surface area) this task decomposes. Empty when the two-phase
     # epic planning is disabled or on a pre-feature PRD (backward-compatible).
     epic_id: str = ""
+    depends_on: list[str] = Field(default_factory=list)
+    # Tasks mutating the same account/resource must not execute concurrently.
+    resource_keys: list[str] = Field(default_factory=list)
 
 
 class PRD(BaseModel):
@@ -77,6 +83,65 @@ class PRD(BaseModel):
 
     def all_done(self) -> bool:
         return bool(self.tasks) and all(t.status == "completed" for t in self.tasks)
+
+    def validate_graph(self) -> None:
+        ids = {t.id for t in self.tasks}
+        if len(ids) != len(self.tasks) or any(not t.id.strip() for t in self.tasks):
+            raise ValueError("PRD task IDs must be non-empty and unique")
+        visited: set[str] = set()
+        visiting: set[str] = set()
+
+        def visit(task: PRDTask) -> None:
+            if task.id in visiting:
+                raise ValueError(f"PRD dependency cycle at {task.id}")
+            if task.id in visited:
+                return
+            visiting.add(task.id)
+            for dependency in task.depends_on:
+                parent = self.by_id(dependency)
+                if parent is None:
+                    raise ValueError(f"{task.id}: unknown dependency {dependency}")
+                visit(parent)
+            visiting.remove(task.id)
+            visited.add(task.id)
+
+        for task in self.tasks:
+            visit(task)
+
+    def ready(self, limit: int, *, exclude: set[str] | None = None) -> list[PRDTask]:
+        """Select independent tasks, respecting reviewed prerequisites and conflicts."""
+        selected: list[PRDTask] = []
+        resources: set[str] = set()
+        for task in self.incomplete():
+            if exclude and task.id in exclude:
+                continue
+            if any(self.by_id(d).status != "completed" for d in task.depends_on):
+                continue
+            if resources.intersection(task.resource_keys):
+                continue
+            selected.append(task)
+            resources.update(task.resource_keys)
+            if len(selected) >= limit:
+                break
+        return selected
+
+    def definition_hashes(self) -> dict[str, str]:
+        """Include prerequisite definitions so edits invalidate downstream evidence."""
+        hashes: dict[str, str] = {}
+
+        def fingerprint(task: PRDTask) -> str:
+            if task.id not in hashes:
+                definition = task.model_dump(exclude={"status", "note", "passes"})
+                definition["prerequisites"] = [fingerprint(self.by_id(d)) for d in task.depends_on]
+                hashes[task.id] = hashlib.sha256(
+                    json.dumps(definition, sort_keys=True).encode()
+                ).hexdigest()
+            return hashes[task.id]
+
+        self.validate_graph()
+        for task in self.tasks:
+            fingerprint(task)
+        return hashes
 
     def by_id(self, task_id: str) -> PRDTask | None:
         for t in self.tasks:
@@ -379,6 +444,8 @@ def parse_task_verdicts(text: str) -> list[TaskVerdict]:
         comp = entry.get("completed", entry.get("complete", False))
         if isinstance(comp, str):
             comp = comp.strip().lower() in ("true", "yes", "completed", "complete", "done")
+        elif not isinstance(comp, bool):
+            comp = False
         out.append(TaskVerdict(task_id=str(tid), completed=bool(comp), reason=str(entry.get("reason", ""))))
     return out
 
@@ -388,7 +455,7 @@ def parse_task_verdicts(text: str) -> list[TaskVerdict]:
 
 def save_prd(prd_path: Path, prd: PRD) -> None:
     prd_path.parent.mkdir(parents=True, exist_ok=True)
-    prd_path.write_text(json.dumps(prd.model_dump(), indent=2), encoding="utf-8")
+    atomic_write(prd_path, json.dumps(prd.model_dump(), indent=2))
 
 
 def load_prd(prd_path: Path) -> PRD | None:

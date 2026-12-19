@@ -11,7 +11,7 @@ from zero_web.config import RunConfig, SCHEMA, command_for, core_config, validat
 def test_every_cli_option_and_effective_default_is_mapped():
     command = main.commands["run"]
     options = {p.name: p for p in command.params}
-    assert len(SCHEMA) == 38
+    assert len(SCHEMA) == 39
     assert options["execution_mode"].type.choices == ("a", "c")
     assert next(f for f in SCHEMA if f["key"] == "execution_mode")["choices"] == ["a", "c"]
     assert {f["key"] for f in SCHEMA} == set(options)
@@ -36,7 +36,7 @@ def test_every_cli_option_and_effective_default_is_mapped():
     [
         {"swarm_size": 0},
         {"swarm_size": 2, "execution_mode": "a"},
-        {"swarm_size": 2, "ralph": True},
+        {"ralph_pass_timeout": 0},
         {"execution_mode": "b", "backend": "codex"},
         {"execution_mode": "b", "backend": "claude"},
         {"ralph": True, "execution_mode": "a"},
@@ -82,3 +82,11 @@ def test_ui_configuration_does_not_change_cli():
     result = CliRunner().invoke(main, ["run", "--help"])
     assert result.exit_code == 0
     assert "--execution-mode" in result.output
+
+
+def test_ralph_swarm_roundtrip():
+    cfg = validate_config({"ralph": True, "swarm_size": 3, "ralph_pass_timeout": 120})
+    runtime = core_config(Path("/tmp/test"), cfg)
+    assert runtime.ralph and runtime.swarm_size == 3
+    assert runtime.ralph_pass_timeout_seconds == 120
+    assert "--swarm-size 3" in command_for(cfg)

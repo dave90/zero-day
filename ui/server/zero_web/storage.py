@@ -26,6 +26,7 @@ def blank_state() -> dict:
         "interactions": {},
         "effective": {},
         "phase": "",
+        "ralph": {"phase": "", "iteration": 0, "total": 0},
         "error": "",
         "findings": {},
         "run_id": "",
@@ -89,7 +90,17 @@ def project(state: dict, event: dict) -> dict:
         }
     elif kind == "status":
         state["status"] = p
-    elif kind in {"ralph_iteration", "swarm_phase"}:
+    elif kind == "ralph_iteration":
+        state["phase"] = p.get("phase", "")
+        ralph = state.setdefault("ralph", {"phase": "", "iteration": 0, "total": 0})
+        ralph["phase"] = p.get("phase") or ralph["phase"]
+        if p.get("iteration", 0) > 0:
+            ralph["iteration"] = p["iteration"]
+        # Reviewing banners intentionally omit the total. Preserve the iteration
+        # boundary's cap rather than replacing it with zero.
+        if p.get("total", 0) > 0:
+            ralph["total"] = p["total"]
+    elif kind == "swarm_phase":
         state["phase"] = p.get("phase", "")
     elif kind == "finding" and p.get("finding_id"):
         state["findings"][p["finding_id"]] = p

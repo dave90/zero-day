@@ -57,7 +57,8 @@ partition the inventory, the tasks decompose the epics.
    drafting, walk your inventory top to bottom and confirm each item is covered or
    consciously skipped — do not let depth on one thread substitute for breadth.
 
-   Why atomic: the loop works **one task per iteration**, and given a broad task it
+   Why atomic: each executor works **one task at a time** (Ralph swarm peers work
+   different tasks concurrently), and given a broad task it
    does the easy part and skips the hard part. So prefer **many small single-surface
    tasks** over a few coarse buckets, and **scale the count to the surface you found**
    (a large app yields dozens of tasks, not a handful).
@@ -115,6 +116,12 @@ When your recon is sufficient, emit a `final` whose `answer` is ONLY a JSON obje
   ]
 }
 ```
+
+Tasks may also include `depends_on: ["t1"]` for prerequisites that must receive
+reviewed completion first, and `resource_keys: ["account:alice"]` for shared mutable
+accounts/resources that must not be tested concurrently. Use the same resource key
+for conflicting tasks; omit both lists when unnecessary. IDs must be unique, all
+dependencies must exist, and the dependency graph must be acyclic.
 
 The `final.answer` must be ONLY the JSON object for the active job, with **top-level**
 `goal` and (`epics` or `tasks`) keys — do NOT wrap it in a `prd` (or any other) key,

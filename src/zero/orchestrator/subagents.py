@@ -246,6 +246,23 @@ class SubagentManager:
             t.cancel()
         if self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        # A cancelled task exits before _run's normal completion bookkeeping.
+        # Retire those records too, so later Ralph waves/UI snapshots cannot
+        # mistake a dead child for running work.
+        for rec in list(self._running.values()):
+            result = SubagentResult(
+                subagent_id=rec.id, kind=rec.kind, target=rec.target, idea=rec.idea,
+                status="INCOMPLETE", summary="Cancelled before completion.",
+                turns=getattr(rec.loop, "turn", 0),
+            )
+            rec.result, rec.status = result, "done"
+            self._completed.append(result)
+            self._update_attempt(rec, result)
+            self._running.pop(rec.id, None)
+            self._done.put_nowait(result)
+            await self._emit(SubagentFinished(
+                subagent_id=rec.id, subkind=rec.kind, target=rec.target, status=result.status,
+            ))
 
     # -------------------------------------------------------------- snapshots
 

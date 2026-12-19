@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from zero.ralph.checkpoint import append_once
+
 
 def read_progress(progress_path: Path) -> str:
     if not progress_path.exists():
@@ -26,6 +28,7 @@ def append_iteration(
     summary: str,
     confirmed_titles: list[str],
     task_notes: list[str] | None = None,
+    checkpoint_id: str = "",
 ) -> None:
     """Append one iteration's record: what the orchestrator did, the findings it
     confirmed, and the per-task completion notes from the analyzer_validator."""
@@ -47,5 +50,5 @@ def append_iteration(
         lines += ["", "### Task completion notes"]
         lines += [f"- {n}" for n in task_notes]
     lines.append("")
-    with progress_path.open("a", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
+    marker = f"<!-- pass:{checkpoint_id or iteration} -->"
+    append_once(progress_path, marker, "\n".join(lines) + "\n")

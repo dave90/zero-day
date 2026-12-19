@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Repository skills and factory CLI · Zero docs</title>
+<link rel="stylesheet" href="../assets/docs.css"></head><body>
+<header><nav aria-label="Documentation"><a href="../index.html">Documentation index</a>
+<a href="index.html">Development</a><a href="../glossary.html">Glossary</a></nav></header>
+<main><h1>Repository skills and factory CLI</h1>
+<p class="lead">Development tools travel with the Zero checkout.</p>
+<h2 id="skills">Skills</h2><p>The maintained skills are in
+<code data-source=".agents/skills">.agents/skills/</code>. Codex discovers them
+as repository skills. <code data-source=".claude/skills">.claude/skills</code> links
+to that same directory for Claude Code. Use $zero-develop in Codex or /zero-develop
+in Claude Code; the other workflows are zero-docs, zero-verify-runtime,
+zero-verify-studio, and zero-review.</p>
+<h2 id="cli">CLI</h2><p>The independent project is
+<code data-source="tools/factory/pyproject.toml">tools/factory/pyproject.toml</code>.
+From the repository root run
+<code>uv run --project tools/factory factory docs check</code>,
+<code>uv run --project tools/factory factory docs impact</code>, or
+<code>uv run --project tools/factory factory verify --suite all --dry-run</code>.
+For the shorter factory command, install with
+<code>uv tool install --editable ./tools/factory</code>.</p>
+<h2 id="verification">Verification</h2><p>The unit profile includes the factory's
+own tests. Directly run them with
+<code>uv run --project tools/factory python -m unittest discover -s tools/factory/tests -v</code>.
+Read <a href="verification.html">result semantics</a> and
+<a href="documentation.html">documentation maintenance</a>. The main repository
+README contains the installation instructions for both agents.</p></main>
+<footer>Maintained HTML source · Verify claims against the checkout.</footer>
+</body></html>

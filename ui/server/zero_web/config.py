@@ -54,8 +54,8 @@ def validate_config(raw: dict) -> dict:
             minimum = 0 if field["key"] == "max_total_subagents" else 1
             if value < minimum or value > 10_000_000:
                 raise ValueError(f"{field['label']} must be between {minimum} and 10000000")
-    if cfg["swarm_size"] > 1 and (cfg["execution_mode"] != "c" or cfg["ralph"]):
-        raise ValueError("Swarm requires orchestrated mode and cannot be combined with Ralph")
+    if cfg["swarm_size"] > 1 and cfg["execution_mode"] != "c":
+        raise ValueError("Swarm requires orchestrated mode")
     if cfg["ralph"] and cfg["execution_mode"] != "c":
         raise ValueError("Ralph requires orchestrated mode")
     if cfg["ralph_resume"] and not cfg["ralph"]:
@@ -77,6 +77,7 @@ RENAMES = {
     "subagent_deadline": "subagent_deadline_seconds",
     "max_subagents": "max_concurrent_subagents",
     "container": "use_container",
+    "ralph_pass_timeout": "ralph_pass_timeout_seconds",
 }
 
 

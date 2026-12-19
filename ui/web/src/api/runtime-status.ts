@@ -26,6 +26,24 @@ export function runtimeStatus(state?: SessionState) {
       detail: "Send the first goal when you’re ready.",
       running: false,
     };
+  // A closed process can have unfinished work or a recorded backend error.
+  // Keep that result visible when reopening an archived Studio session.
+  if ((lifecycle === "closed" || lifecycle === "idle") && state.error)
+    return {
+      label: "Run failed",
+      detail: state.error,
+      running: false,
+    };
+  if (
+    (lifecycle === "closed" || lifecycle === "idle") &&
+    ["stopped", "blocked", "interrupted"].includes(state.phase)
+  )
+    return {
+      label: "Run incomplete",
+      detail:
+        "Ralph stopped with unfinished tasks. Review the conversation and Activity for blockers and backend errors.",
+      running: false,
+    };
   if (lifecycle === "closed")
     return {
       label: "Session ended",

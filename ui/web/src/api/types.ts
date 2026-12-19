@@ -69,6 +69,11 @@ export interface Tool {
   args?: Record<string, unknown>;
   risk_level?: string;
 }
+export interface RalphProgress {
+  phase: string;
+  iteration: number;
+  total: number;
+}
 export interface SessionState {
   seq: number;
   lifecycle: string;
@@ -79,6 +84,7 @@ export interface SessionState {
   interactions: Record<string, Interaction>;
   effective: Record<string, unknown>;
   phase: string;
+  ralph?: RalphProgress;
   error: string;
   findings: Record<string, unknown>;
   run_id: string;

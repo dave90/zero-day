@@ -330,14 +330,11 @@ async def test_transient_top_level_worker_error_is_retried(tmp_path, monkeypatch
     assert '"kind":"swarm_worker_error"' not in audit
 
 
-def test_cli_rejects_swarm_for_non_orchestrated_modes_and_ralph():
+def test_cli_rejects_swarm_for_non_orchestrated_modes():
     runner = CliRunner()
     result = runner.invoke(main, ["run", "--execution-mode", "a", "--swarm-size", "2"])
     assert result.exit_code == 2
     assert "supported only" in result.output
-    result = runner.invoke(main, ["run", "--swarm-size", "2", "--ralph"])
-    assert result.exit_code == 2
-    assert "cannot be combined" in result.output
 
 
 def test_cli_swarm_size_has_no_arbitrary_upper_bound():

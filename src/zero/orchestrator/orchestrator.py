@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 import uuid
 from contextvars import ContextVar
@@ -41,6 +42,7 @@ from zero.orchestrator.rate_limit import RateLimiter
 from zero.orchestrator.subagents import SUMMARY_MAX_CHARS, SubagentManager, SubagentResult
 from zero.tools.base import Tool, ToolResult
 from zero.tools.registry import ToolRegistry, default_registry
+from zero.tools.remote import RemoteTool
 from zero.tools.finding_submit import args_to_finding, is_finding_submit
 from zero.tools.dispatch import (
     AwaitSubagentsArgs,
@@ -238,6 +240,8 @@ class OrchestratorConfig:
     # orchestrator's own `max_turns`). See zero/ralph/.
     ralph: bool = False
     ralph_iterations: int = 5
+    # Hard execution-wave bound, including peer calls, approval waits, and child drain.
+    ralph_pass_timeout_seconds: int = 3600
     # Resume a prior Ralph run from `.ralph/` in the engagement folder: load the
     # existing prd.json (honouring prior task statuses/notes) instead of re-planning,
     # skip the analyzer discussion + PRD checkpoint, and continue iteration numbering
@@ -266,8 +270,8 @@ class Orchestrator:
             raise ValueError("swarm_size must be at least 1")
         if cfg.swarm_size > 1 and cfg.execution_mode != "c":
             raise ValueError("swarm_size > 1 is supported only in execution mode c")
-        if cfg.swarm_size > 1 and cfg.ralph:
-            raise ValueError("swarm_size > 1 cannot be combined with Ralph")
+        if cfg.ralph_pass_timeout_seconds <= 0:
+            raise ValueError("ralph_pass_timeout_seconds must be positive")
         self._context_window_explicit = self.cfg.context_window is not None
         # Resolve the UI context-window denominator now (once) when left on auto, so the
         # ctx% reflects the ACTUAL backend's window — Codex's effective runtime limit
@@ -297,6 +301,7 @@ class Orchestrator:
         self._approval_replies: dict[str, asyncio.Future[Decision]] = {}
         self._ask_user_replies: dict[str, asyncio.Future[str]] = {}
         self._approvals_pending = 0
+        self._operator_prompt_lock = asyncio.Lock()
         self._current_turn_task: asyncio.Task | None = None
         # Set whenever the operator submits text. The orchestrator's blocking
         # `await_subagents` races against this so the user can interject (chat /
@@ -305,6 +310,7 @@ class Orchestrator:
         self._user_input_event = asyncio.Event()
         self._container = None
         self._rpc = None
+        self._stateful_actor_ids: set[str] = set()
 
         self.registry = self._build_registry()
         self.gate = ApprovalGate(
@@ -682,18 +688,56 @@ class Orchestrator:
                 self.audit.close()
                 self.thinking.close()
 
-    async def _close_tool_sessions(self) -> None:
+    async def _close_tool_sessions(self, *, strict: bool = False) -> None:
         """Tear down any persistent tool state (python_exec interpreter workers).
         In `--container` mode the workers live in the sandbox and die with it; in
         host mode they're our child processes and must be reaped here."""
+        # Remote python workers survive individual HTTP calls. Explicitly cancel
+        # actors before Ralph resets files, using the existing tool wire contract.
+        actors, self._stateful_actor_ids = self._stateful_actor_ids, set()
+        for actor in actors:
+            for name in ("python_exec", "python_bg"):
+                if name not in self.registry:
+                    continue
+                tool = self.registry.get(name)
+                if not isinstance(tool, RemoteTool):
+                    continue  # local aclose below closes every worker directly
+                try:
+                    if name == "python_exec":
+                        result = await asyncio.wait_for(tool.run(tool.Args(
+                            action="cancel", session_id=actor
+                        )), timeout=30)
+                        if not result.ok:
+                            raise RuntimeError(result.output)
+                    else:
+                        listing = await asyncio.wait_for(tool.run(tool.Args(
+                            action="list", session_id=actor
+                        )), timeout=30)
+                        if not listing.ok:
+                            raise RuntimeError(listing.output)
+                        for line in listing.output.splitlines():
+                            job_id = line.split()[0] if line.split() else ""
+                            if re.fullmatch(r"bg\d+", job_id):
+                                stopped = await asyncio.wait_for(tool.run(tool.Args(
+                                    action="stop", job_id=job_id, session_id=actor
+                                )), timeout=30)
+                                if not stopped.ok:
+                                    raise RuntimeError(stopped.output)
+                except Exception as exc:  # noqa: BLE001
+                    self.audit.write("tool_session_cleanup_error", actor_id=actor, error=str(exc))
+                    if strict:
+                        # Do not reset files under an unaccounted sandbox writer.
+                        raise RuntimeError("Cannot safely reset Ralph tool sessions") from exc
         for name in self.registry.names():
             tool = self.registry.get(name)
             aclose = getattr(tool, "aclose", None)
             if aclose is not None:
                 try:
                     await aclose()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    self.audit.write("tool_session_cleanup_error", tool=name, error=str(exc))
+                    if strict:
+                        raise RuntimeError("Cannot safely reset Ralph tool sessions") from exc
 
     async def _warn_host_exec(self) -> None:
         """Surface the host-execution posture at startup. After any container
@@ -1825,7 +1869,7 @@ class Orchestrator:
             finding = a.to_finding()
             h = dedup_hash(finding)
             prior = self.findings_store.lookup_by_hash(h)
-            if prior is not None or h in self._inflight_hashes:
+            if (prior is not None and not (self.cfg.ralph and prior["verdict"] == "pending")) or h in self._inflight_hashes:
                 dup = prior["id"] if prior is not None else None
                 return (
                     f"validator NOT dispatched — duplicate of {dup}; already on record/in-flight."
@@ -2437,7 +2481,8 @@ class Orchestrator:
 
         try:
             res = await self.router.handle_finding_submit(
-                finding, drive_validator=driver, extra_user_message=seed_memory
+                finding, drive_validator=driver, extra_user_message=seed_memory,
+                retry_pending=self.cfg.ralph,
             )
         except asyncio.CancelledError:
             raise
@@ -2555,6 +2600,8 @@ class Orchestrator:
             "python_exec", "python_bg", "memory_read", "memory_write", "todo_read", "todo_write",
         ):
             args = {**args, "session_id": session_id}
+        if tool.name in {"python_exec", "python_bg"}:
+            self._stateful_actor_ids.add(session_id)
         try:
             parsed = tool.Args(**args)
         except ValidationError as e:
@@ -2573,7 +2620,7 @@ class Orchestrator:
             # that would silently kill the whole investigation. Return a clean
             # failed observation so the agent sees the error and can adapt.
             self.audit.write("tool_exception", tool=tool.name, error=f"{type(e).__name__}: {e}")
-            return ToolResult(ok=False, output=f"tool error: {type(e).__name__}: {e}")
+            result = ToolResult(ok=False, output=f"tool error: {type(e).__name__}: {e}")
         # Neutralize NUL bytes in tool output BEFORE it enters the transcript. A
         # binary HTTP body / font dumped by python_exec or curl_raw can contain
         # `\x00`; left in, it flows into the next turn's `claude -p <prompt>` argv
@@ -2586,11 +2633,20 @@ class Orchestrator:
             from zero.llm.claude_code import neutralize_nul
 
             result.output = neutralize_nul(result.output)
+        if getattr(self._swarm_runtime, "ralph_mode", False):
+            self._swarm_runtime.record_tool_result(session_id, tool.name, args, result)
         return result
 
     async def _do_ask_user(
         self, env: AskUserEnvelope, *, agent: str = "pentest", actor_id: str = ""
     ) -> str:
+        if self.cfg.ralph:
+            self.audit.write("ask_user_auto_answered", question=env.question, actor_id=actor_id)
+            return (
+                "Ralph execution is unattended. Continue within approved scope using "
+                "available evidence. Record missing information as a blocker; do not assume "
+                "credentials or authorization. Tool approvals still apply."
+            )
         decision = self.ask_governor.evaluate(agent, env)
         if decision.refusal is not None:
             self.audit.write("ask_user_refused", agent=agent, reason=decision.refusal)
@@ -2669,6 +2725,12 @@ class Orchestrator:
         )
 
     async def _prompt_approval(self, req: ApprovalRequest) -> Decision:
+        if self.cfg.ralph:
+            async with self._operator_prompt_lock:
+                return await self._prompt_one_approval(req)
+        return await self._prompt_one_approval(req)
+
+    async def _prompt_one_approval(self, req: ApprovalRequest) -> Decision:
         call_id = req.call_id
         self._approvals_pending += 1
         try:

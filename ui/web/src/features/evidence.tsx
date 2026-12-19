@@ -27,6 +27,7 @@ import type { Artifact, Attack, Finding, Actor, Session } from "../api/types";
 import { useViewState } from "../api/view-state";
 import { findingSeverity, SEVERITIES } from "../api/severity";
 import { PlanOutline } from "../components/PlanOutline";
+import { RalphPlanDashboard } from "./ralph-plan";
 import {
   Badge,
   Dialog,
@@ -898,7 +899,7 @@ const workspaceSections = [
   "Agent memory",
   "Agent todos",
   "Custom tools",
-  "Ralph plan & evidence",
+  "Ralph plan",
   "Swarm coordination",
   "Runs & snapshots",
 ];
@@ -963,13 +964,15 @@ export function Workspace({
       ? a.path.startsWith(".ralph_logs/") ||
         a.path.startsWith(".recordings/") ||
         a.path.startsWith("goals/")
-      : idx === 1
-        ? a.path.startsWith(
-            String(attack.config.files_root || "zero_files") + "/",
-          )
-        : idx === 4
-          ? a.path.includes("/custom_tools/")
-          : a.path.startsWith(roots[idx]),
+      : idx === 5
+        ? a.path.startsWith(".ralph/")
+        : idx === 1
+          ? a.path.startsWith(
+              String(attack.config.files_root || "zero_files") + "/",
+            )
+          : idx === 4
+            ? a.path.includes("/custom_tools/")
+            : a.path.startsWith(roots[idx]),
   );
   async function upload(list: FileList | null) {
     if (!list) return;
@@ -1076,6 +1079,39 @@ export function Workspace({
                 Save context
               </button>
             </div>
+          </>
+        ) : idx === 5 ? (
+          <>
+            <RalphPlanDashboard
+              eid={attack.id}
+              sid={sid}
+              artifacts={artifacts}
+            />
+            <div className="ralph-raw-heading">
+              <div>
+                <div className="eyebrow">RAW STATE</div>
+                <h3>Plan artifacts</h3>
+              </div>
+              <span className="field-help">For export and debugging.</span>
+            </div>
+            {files.map((a) => (
+              <button
+                className="file-row"
+                key={a.id}
+                onClick={() => setViewed(a)}
+              >
+                <FileText size={17} />
+                <span>
+                  <code>{a.path}</code>
+                  <small>
+                    {a.sealed ? "Sealed historical artifact" : "Live artifact"}{" "}
+                    · {new Date(a.modified_at * 1000).toLocaleString()}
+                  </small>
+                </span>
+                <span>{bytes(a.size)}</span>
+                <ChevronRight size={15} />
+              </button>
+            ))}
           </>
         ) : idx === 6 ? (
           <SwarmView eid={attack.id} sid={sid} sessionId={attack.session_id} />

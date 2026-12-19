@@ -132,16 +132,20 @@ def configure(orch):
 
             async def run(self, system_prompt, messages, tools, *, session=None):
                 if system_prompt.startswith("# Analyzer-Validator"):
+                    task_ids = [
+                        f"t{i}" for i in range(1, orch.cfg.swarm_size + 1)
+                        if any(f'"id": "t{i}"' in m.content for m in messages)
+                    ] or ["t1"]
                     data = {
                         "approved": True,
                         "feedback": "Scripted independent review",
                         "missing": [],
                         "verdicts": [
                             {
-                                "task_id": "t1",
+                                "task_id": task_id,
                                 "completed": True,
                                 "reason": "Synthetic coverage evidence reviewed",
-                            }
+                            } for task_id in task_ids
                         ],
                     }
                 elif system_prompt.startswith("# Analyzer"):
@@ -166,6 +170,9 @@ def configure(orch):
                             }
                         ],
                     }
+                    for index in range(2, orch.cfg.swarm_size + 1):
+                        data["tasks"].append({**data["tasks"][0], "id": f"t{index}",
+                                              "title": f"Review fixture boundary {index}"})
                 else:
                     return await self.pass_backend.run(system_prompt, messages, tools)
                 return LLMResponse(text=json.dumps({"type": "final", "answer": json.dumps(data)}))
@@ -175,6 +182,18 @@ def configure(orch):
     if orch.cfg.swarm_size > 1:
 
         def peer_backend(ident):
+            if orch.cfg.ralph:
+                return EchoBackend([
+                    action("swarm_publish_evidence", {
+                        "kind": "observation", "target": "/fixture", "summary": "Task evidence",
+                        "content": f"Isolated fixture observation from {ident.worker_id}",
+                    }),
+                    action("swarm_send", {"to": "broadcast", "body": "Fixture evidence is ready"}),
+                    action("await_swarm_event", {"timeout": 0.05}),
+                    action("dispatch_validator", {**candidate, "endpoint": f"/fixture/{ident.worker_id}"}),
+                    action("await_subagents", {"which": "all"}),
+                    action("finalize", {"summary": "Assigned fixture task independently tested"}),
+                ])
             return EchoBackend(
                 [
                     action("swarm_status", {}),

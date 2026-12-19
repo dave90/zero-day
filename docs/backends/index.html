@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model backends · Zero docs</title><link rel="stylesheet" href="../assets/docs.css"></head>
+<body><header><nav aria-label="Documentation"><a href="../index.html">Documentation index</a><a href="../glossary.html">Glossary</a><a href="../index.html">Parent component</a></nav></header>
+<main><h1>Model backends</h1>
+<p class="lead">The boundary between runtime turns and model subprocesses.</p>
+<h2 id="boundary">Boundary</h2><p>Production CLI adapters and offline scripted
+backends serve different verification needs. Unit tests should not require model
+authentication. Model configuration, session continuation, cancellation, output
+parsing, and subprocess failure handling are software contracts.</p>
+<h2 id="source">Source entry points</h2><p>
+<code data-source="src/zero/llm/codex_cli.py">src/zero/llm/codex_cli.py</code> and
+<code data-source="src/zero/llm/claude_code.py">src/zero/llm/claude_code.py</code> implement
+the model CLI boundary. Inspect
+<code data-source="tests/unit/test_codex_backend.py">tests/unit/test_codex_backend.py</code>
+and <code data-source="ui/server/zero_web/scripted.py">Studio scripted adapters</code>.
+</p><h2 id="access">Configuration and access</h2><p>An installed executable or cached
+model name does not establish account entitlement or the access program used by a
+particular turn. Factory does not change authentication or Daybreak settings. A
+separately requested live connection journey should be benign, bounded, and
+reported independently of deterministic adapter tests.</p>
+<h2 id="verification">Verification</h2><p>Read
+<a href="../development/verification.html">the verification guide</a>. Preserve
+raw observed failures and distinguish mocked boundaries from real subprocesses.</p></main>
+<footer>Maintained HTML source · Starter orientation, November 2026 · Verify claims against the checkout.</footer>
+</body></html>

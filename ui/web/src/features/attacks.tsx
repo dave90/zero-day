@@ -331,7 +331,7 @@ export function NewAttack({
           />
           <span className="block-label">Working style</span>
           <ModeCards config={config} onChange={setConfig} />
-          {Number(config.swarm_size) > 1 && (
+          {Number(config.swarm_size) > 1 && !config.ralph && (
             <SwarmSizeField
               key={"swarm-" + (selected || "blank")}
               value={Number(config.swarm_size)}

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Development workflow · Zero docs</title><link rel="stylesheet" href="../assets/docs.css"></head>
+<body><header><nav aria-label="Documentation"><a href="../index.html">Documentation index</a><a href="../glossary.html">Glossary</a><a href="../index.html">Parent component</a></nav></header>
+<main><h1>Development workflow</h1>
+<p class="lead">Agree on behavior, make a bounded change, and retain actual verification results.</p>
+<ul><li><a href="factory.html">Repository skills and factory CLI</a></li>
+<li><a href="verification.html">Verification profiles and result semantics</a></li>
+<li><a href="documentation.html">Documentation lifecycle and component mappings</a></li></ul>
+<h2 id="skills">Five skills</h2><p>zero-develop resolves requirements and terminology;
+zero-docs maintains this hierarchy; zero-verify-runtime and zero-verify-studio
+exercise their user surfaces; zero-review checks requirements, conventions,
+documentation, and evidence.</p>
+<h2 id="source">Repository guidance</h2><p>Read
+<code data-source="AGENTS.md">AGENTS.md</code> before work. Python commands use uv
+run. Core, service, and frontend have separate dependency projects. Existing
+uncommitted changes are part of the candidate only when deliberately included;
+never clean or reset another person's work to simplify verification.</p>
+<h2 id="limits">Limits</h2><p>Skills guide agent decisions. Factory executes checks
+and reports observations. Neither an HTML link checker nor an all-green test run
+establishes that the requirements and test oracle were correct; review those too.</p></main>
+<footer>Maintained HTML source · Starter orientation, November 2026 · Verify claims against the checkout.</footer>
+</body></html>

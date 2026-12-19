@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Documentation lifecycle · Zero docs</title><link rel="stylesheet" href="../assets/docs.css"></head>
+<body><header><nav aria-label="Documentation"><a href="../index.html">Documentation index</a><a href="../glossary.html">Glossary</a><a href="../index.html">Parent component</a></nav></header>
+<main><h1>Documentation lifecycle</h1>
+<h2 id="before">Before the task</h2><p>Read the root index, relevant component pages,
+glossary, and decisions. Follow source entry points to check whether the docs
+match the checkout. Obtain missing facts from code and tests, not from the user.</p>
+<h2 id="after">After the task</h2><p>Run docs impact, update affected contracts,
+examples, and verification instructions, or explain why unchanged behavior needs
+no edit. Add new pages to component indexes. Run docs check and inspect layout
+when presentation changes.</p>
+<h2 id="map">Component map</h2><p>components.json contains version 1 and a components
+array. Each entry has id, page, sources (repository-relative prefixes), and optional
+related component IDs. Impact includes staged, unstaged, untracked, and deleted
+paths. Unmapped paths remain visible for manual review. Related components are
+review suggestions, not proof that an edit is needed.</p>
+<h2 id="checks">What checks establish</h2><p>docs check verifies local links,
+anchors, explicit HTML structure, navigation, directory indexes, reachability,
+component mappings, and data-source references. It does not fetch external URLs,
+establish prose truth, prove that an agent understood a page, or run documented
+commands. Proposed behavior must not be presented as verified implementation.</p></main>
+<footer>Maintained HTML source · Starter orientation, November 2026 · Verify claims against the checkout.</footer>
+</body></html>

@@ -276,6 +276,10 @@ def main() -> None:
     " With --ralph-resume these are ADDITIONAL iterations on top of the prior run.",
 )
 @click.option(
+    "--ralph-pass-timeout", type=click.IntRange(min=1), default=3600, show_default=True,
+    help="Ralph swarm: hard execution-pass timeout in seconds, including child drain.",
+)
+@click.option(
     "--ralph-resume",
     is_flag=True,
     help="Ralph: resume the prior run from ./.ralph/ — load the existing prd.json"
@@ -347,6 +351,7 @@ def run(
     llm_log: bool,
     ralph: bool,
     ralph_iterations: int,
+    ralph_pass_timeout: int,
     ralph_resume: bool,
     ralph_approve_prd: bool,
     ralph_discussion_rounds: int,
@@ -372,8 +377,6 @@ def run(
 
     if swarm_size > 1 and execution_mode != "c":
         raise click.UsageError("--swarm-size > 1 is supported only with --execution-mode c")
-    if swarm_size > 1 and ralph:
-        raise click.UsageError("--swarm-size > 1 cannot be combined with --ralph")
 
     cfg = OrchestratorConfig(
         cwd=Path.cwd(),
@@ -410,6 +413,7 @@ def run(
         llm_log=llm_log,
         ralph=ralph,
         ralph_iterations=ralph_iterations,
+        ralph_pass_timeout_seconds=ralph_pass_timeout,
         ralph_resume=ralph_resume,
         ralph_approve_prd=ralph_approve_prd,
         ralph_discussion_rounds=ralph_discussion_rounds,

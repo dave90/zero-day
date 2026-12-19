@@ -22,7 +22,7 @@ configured loopback development origin. Request bodies are bounded to 6 MB.
 | Route | Operation |
 | --- | --- |
 | `GET /health`, `/capabilities` | Schema version, binary presence, local CSRF bootstrap, fixture status, context template |
-| `GET /config-schema` | All 38 CLI fields and effective defaults |
+| `GET /config-schema` | All 39 CLI fields and effective defaults |
 | `GET /models?backend=codex` | Dynamic installed-Codex model catalog; `refresh=1` bypasses the short service cache |
 | `POST /config/validate` | Strict types/mode/rate/path validation and quoted command export |
 | `GET/POST /engagements` | List lightweight sidebar state / create dedicated conversation directory |
@@ -46,7 +46,7 @@ configured loopback development origin. Request bodies are bounded to 6 MB.
 | `GET /engagements/{id}/artifacts` | Contained, server-owned artifact inventory |
 | `GET /engagements/{id}/artifacts/{artifact}` | Inert text preview; `download=1` downloads original bytes |
 | `GET /engagements/{id}/runs`, `/conversation` | Immutable sessions/goal records / persistent conversation history |
-| `GET /engagements/{id}/swarm` | Read-only SQLite coordination projection |
+| `GET /engagements/{id}/swarm` | Read-only SQLite coordination projection, including Ralph's durable swarm |
 | `GET /engagements/{id}/logs` | `kind`, `q`, `actor`, `offset`; 100 matching records/page |
 | `POST /engagements/{id}/recordings` | Validate and save recorded JSONL without execution |
 | `POST /engagements/{id}/replay` | Separate reviewed core-replay session from a registered recording |
@@ -98,6 +98,8 @@ lifecycle, activity, actors, proposals/running tools/results, questions, approva
 findings, and actual effective backend/model/location/log root. Terminal states expire interactions.
 Actor snapshots contain source IDs, hierarchy, peer/generation, measured usage, and exact memory/todo
 references. Disk finding verdicts remain authoritative; the journal is not the core audit log.
+The projection also retains the latest positive Ralph iteration and total across intervening
+Swarm and review phases, so refresh and sealed-session views can show `iteration N of M`.
 
 The service starts `sys.executable -m zero_web.worker` with an argument array and structured
 initialization. No goal/config is interpolated into shell text. NDJSON IPC has `version: 1`,

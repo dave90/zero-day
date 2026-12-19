@@ -266,6 +266,13 @@ class ZeroUI:
                     self._ralph_iter, self._ralph_total, self._ralph_phase)),
                 ("class:dim", " · "),
             ]
+            runtime = getattr(self.orch, "_swarm_runtime", None)
+            if runtime is not None:
+                snap = runtime.ui_snapshot()
+                mode_frags.extend([
+                    ("class:accent.b", f"SWARM {snap['size']}"),
+                    ("class:dim", f" · active {snap['active']} · {snap['phase']} · "),
+                ])
         elif st.mode == "swarm":
             runtime = getattr(self.orch, "_swarm_runtime", None)
             snap = runtime.ui_snapshot() if runtime is not None else None

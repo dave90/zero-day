@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from zero.ralph.checkpoint import append_once
+
 # The dossier grows unbounded across iterations; cap what we feed back into a prompt
 # so token cost stays sane. Newest sections are the most relevant (they carry the
 # validator's latest "what's missing"), so we keep the TAIL.
@@ -30,6 +32,7 @@ def append_evidence(
     iteration: int,
     summary: str,
     memory_notes: str = "",
+    evidence_key: str = "",
 ) -> None:
     """Append one iteration's evidence for a task: the orchestrator's finalize
     summary plus the working notes it wrote to its (about-to-be-wiped) memory
@@ -46,8 +49,8 @@ def append_evidence(
     if notes:
         lines += ["", "### Working notes (from the orchestrator's memory scratchpad)", notes]
     lines.append("")
-    with dossier_path.open("a", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
+    marker = f"<!-- evidence:{evidence_key or iteration} -->"
+    append_once(dossier_path, marker, "\n".join(lines) + "\n")
 
 
 def read_dossier(dossier_path: Path, *, max_chars: int = DOSSIER_MAX_CHARS) -> str:

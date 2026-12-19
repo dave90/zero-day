@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zero Studio · Zero docs</title><link rel="stylesheet" href="../assets/docs.css"></head>
+<body><header><nav aria-label="Documentation"><a href="../index.html">Documentation index</a><a href="../glossary.html">Glossary</a><a href="../index.html">Parent component</a></nav></header>
+<main><h1>Zero Studio</h1>
+<p class="lead">The browser and local service provide a user interface to the shared runtime.</p>
+<ul><li><a href="frontend/index.html">Frontend</a> — controls and visible lifecycle state.</li>
+<li><a href="service/index.html">Service</a> — API, workers, persistence, and ownership.</li></ul>
+<h2 id="boundary">Boundary</h2><p>Saved configuration and the configuration of an
+already running session are different observations. Persistence, refresh, and
+reconnection must be checked through real user actions. A completed report alone
+does not establish that all background work stopped.</p>
+<h2 id="source">Existing contracts</h2><p>Inspect
+<code data-source="ui/README.md">ui/README.md</code> and
+<code data-source="ui/contracts.md">ui/contracts.md</code>. These remain detailed
+source references until their verified content is migrated.</p>
+<h2 id="verification">Verification</h2><p>Root pytest does not run the complete
+Studio suite. Use service tests, frontend tests, the build, and browser journeys
+according to <a href="../development/verification.html">the profile guide</a>.</p></main>
+<footer>Maintained HTML source · Starter orientation, November 2026 · Verify claims against the checkout.</footer>
+</body></html>

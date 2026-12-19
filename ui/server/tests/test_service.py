@@ -228,9 +228,10 @@ def test_restart_marks_unrecovered_sessions_interrupted(tmp_path: Path):
     s.db.close()
 
 
-async def test_ralph_revision_checkpoint_pass_and_resume(client):
+@pytest.mark.parametrize("swarm_size", [1, 2, 10])
+async def test_ralph_revision_checkpoint_pass_and_resume(client, swarm_size):
     a = await create(client)
-    sid = await start(client, a["id"], "c", ralph=True, ralph_iterations=1)
+    sid = await start(client, a["id"], "c", ralph=True, ralph_iterations=1, swarm_size=swarm_size)
     session = await eventually(
         client,
         sid,
@@ -286,6 +287,18 @@ async def test_ralph_revision_checkpoint_pass_and_resume(client):
         await client.get(API + f"/engagements/{a['id']}/artifacts/{prd['id']}?session_id={sid}")
     ).json()["content"]
     assert "completed" in content
+    if swarm_size > 1:
+        import json
+
+        assert all(t["status"] == "completed" for t in json.loads(content)["tasks"])
+        ledger = (await client.get(API + f"/engagements/{a['id']}/swarm?session_id={sid}")).json()
+        assert len(ledger["workers"]) == swarm_size
+        assert {w["prd_task_id"] for w in ledger["work_items"]} == {
+            f"t{i}" for i in range(1, swarm_size + 1)
+        }
+        assert len(json.loads(content)["tasks"]) == swarm_size
+        assert len({worker["actor_id"] for worker in ledger["workers"]}) == swarm_size
+        assert all(worker["state"] != "working" for worker in ledger["workers"])
     cfg = RunConfig().model_dump()
     cfg.update(
         container=False, ralph=True, ralph_resume=True, ralph_iterations=1, goal="Continue review"

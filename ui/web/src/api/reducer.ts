@@ -9,6 +9,7 @@ export const emptyState = (): SessionState => ({
   interactions: {},
   effective: {},
   phase: "",
+  ralph: { phase: "", iteration: 0, total: 0 },
   error: "",
   findings: {},
   run_id: "",
@@ -80,8 +81,15 @@ export function reduceEvent(
       state: k === "subagent_finished" ? "done" : "running",
     };
   } else if (k === "status") s.status = p;
-  else if (k === "ralph_iteration" || k === "swarm_phase")
+  else if (k === "ralph_iteration") {
     s.phase = p.phase || "";
+    const ralph = (s.ralph ||= { phase: "", iteration: 0, total: 0 });
+    ralph.phase = p.phase || ralph.phase;
+    if (Number(p.iteration) > 0) ralph.iteration = Number(p.iteration);
+    // Reviewing banners intentionally omit the total. Preserve the iteration
+    // boundary's cap rather than replacing it with zero.
+    if (Number(p.total) > 0) ralph.total = Number(p.total);
+  } else if (k === "swarm_phase") s.phase = p.phase || "";
   else if (k === "finding" && p.finding_id) s.findings[p.finding_id] = p;
   else if (k === "runtime_error") s.error = p.error;
   if (["closed", "failed", "interrupted"].includes(s.lifecycle)) {

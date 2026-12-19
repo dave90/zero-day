@@ -74,10 +74,11 @@ class AgentRouter:
         *,
         drive_validator: "ValidatorDriver",
         extra_user_message: str | None = None,
+        retry_pending: bool = False,
     ) -> HandoffResult:
         h = dedup_hash(finding)
         prior = self.store.lookup_by_hash(h)
-        if prior is not None:
+        if prior is not None and not (retry_pending and prior["verdict"] == "pending"):
             return HandoffResult(
                 duplicate=True,
                 duplicate_of=prior["id"],
@@ -127,7 +128,7 @@ class AgentRouter:
                 }
             )
             rec = FindingRecord(
-                id=new_finding_id(),
+                id=prior["id"] if prior is not None else new_finding_id(),
                 finding=finding_with_note,
                 validation=None,
                 dedup_hash=h,
@@ -142,7 +143,7 @@ class AgentRouter:
             )
 
         rec = FindingRecord(
-            id=new_finding_id(),
+            id=prior["id"] if prior is not None else new_finding_id(),
             finding=finding,
             validation=validation,
             dedup_hash=h,

@@ -119,7 +119,9 @@ def findings(store: Store, eid: str, sid: str | None = None):
 
 def swarm(store: Store, eid: str, sid: str | None = None):
     root = base_for(store, eid, sid)
-    path = contained(root, root / ".pentest/swarm/state.sqlite3")
+    path = contained(root, root / ".ralph/swarm/state.sqlite3")
+    if not path.exists():
+        path = contained(root, root / ".pentest/swarm/state.sqlite3")
     if not path.exists():
         return {}
     db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)

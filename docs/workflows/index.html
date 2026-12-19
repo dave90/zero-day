@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workflow lifecycle and state · Zero docs</title><link rel="stylesheet" href="../assets/docs.css"></head>
+<body><header><nav aria-label="Documentation"><a href="../index.html">Documentation index</a><a href="../glossary.html">Glossary</a><a href="../index.html">Parent component</a></nav></header>
+<main><h1>Workflow lifecycle and state</h1>
+<p class="lead">Planning, durable state, and coordinated runtime lifecycle.</p>
+<h2 id="boundaries">Boundaries</h2><p>Ralph planning and pass state, and Swarm peer
+coordination, add persistence and concurrency to the shared runtime. When changing
+these components, inspect state transitions, checkpoint handling, ownership,
+recovery, and UI representation together. Do not infer current behavior only from
+an older architecture summary.</p><h2 id="source">Source entry points</h2><p>
+<code data-source="src/zero/ralph">src/zero/ralph/</code> and
+<code data-source="src/zero/swarm">src/zero/swarm/</code>.</p>
+<h2 id="verification">Verification</h2><p>Use deterministic tests for transition,
+resume, and failure-handling contracts. For changed user-facing lifecycle, check
+the matching CLI or Studio journey. Separate data ownership before running
+concurrent verification jobs. See
+<a href="../development/verification.html">verification profiles</a>.</p></main>
+<footer>Maintained HTML source · Starter orientation, November 2026 · Verify claims against the checkout.</footer>
+</body></html>

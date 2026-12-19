@@ -46,7 +46,11 @@ def _user_text(raw: str) -> str:
 
 
 def deterministic_summary(snapshot: dict) -> str:
-    parts = ["Swarm assessment complete."]
+    incomplete = bool(snapshot.get("missing_workers")) or any(
+        item.get("status", "complete") != "complete"
+        for item in snapshot.get("contributions", [])
+    )
+    parts = ["Swarm response incomplete." if incomplete else "Swarm contributions collected."]
     for item in snapshot.get("contributions", []):
         label = item.get("worker_id", "peer")
         status = item.get("status", "complete")

@@ -77,8 +77,8 @@ uv run zero run --execution-mode c --swarm-size 4 \
 Peers have separate model sessions, memory, tool state, turn budgets, and focused children. They
 coordinate through `.pentest/swarm/state.sqlite3`, share one sandbox and approval policy, hand off
 content-addressed evidence, and produce one consolidated response and report. `--swarm-size 1`
-keeps the original mode-c runtime. Swarms are intentionally unavailable with single-agent mode (`a`) and
-Ralph.
+keeps the original mode-c runtime. Swarms are unavailable with single-agent mode (`a`).
+Combine `--ralph --swarm-size N` to execute Ralph's reviewed PRD with collaborating peers.
 
 The first swarm cycle has a mandatory ownership bootstrap. Each peer inspects the shared ledger,
 publishes and atomically claims lane-specific work, announces its boundaries, waits for peer
@@ -217,6 +217,36 @@ uv run zero run \
 
 Resume it with `--ralph --ralph-resume`. `--yolo` still does not approve exploit or destructive
 actions.
+
+For parallel task execution after planning:
+
+```bash
+uv run zero run --ralph --swarm-size 3 --ralph-iterations 5 --goal "Assess the scoped app"
+uv run zero run --ralph --ralph-resume --swarm-size 1
+```
+
+The default size `1` disables the swarm. Each swarm iteration runs up to `N` ready PRD tasks,
+one owner per task. Peers share evidence and request help; independent finding Validators and
+Ralph's per-task completion reviewer retain their separate roles. Fewer ready tasks start fewer
+peers. Optional PRD `depends_on` task IDs wait for reviewed completion; matching `resource_keys`
+serialize tasks that mutate the same account or resource. Child/turn caps apply per peer per pass.
+
+`--ralph-pass-timeout 3600` bounds swarm execution, including child drain and approval waits.
+Timed-out/cancelled peers retain partial evidence and leave tasks pending. A pass interrupted by
+operator cancellation or timeout stops the run; peer failures do not stop healthy peers in that wave.
+Three passes without new observations stall a task rather than force completion; other ready
+tasks continue. Revise the task or its prerequisites to reset stalled coverage.
+
+Coordination lives in `.ralph/swarm/state.sqlite3`, pass checkpoints in `.ralph/passes/`, and
+task evidence in `.ralph/dossiers/`. Resume finishes incomplete bookkeeping before adding the
+requested new iterations, and supports a different swarm size or the single orchestrator.
+Changing task definitions invalidates their and their dependents' completion/evidence; prior
+dossiers are archived. Finish an interrupted checkpoint before editing its PRD definitions.
+New surface is proposed for plan revision rather than silently added during execution.
+The final `.ralph_logs/ralph_report.md` includes unsuccessful attempts and unresolved tasks.
+
+The host request limiter is shared by Ralph peers and children; requests made inside scripts
+or external scanning tools are not individually rate-limited by this mechanism.
 
 For external capability evaluation, see the
 [BountyBench integration](benchmarks/bountybench/README.md).

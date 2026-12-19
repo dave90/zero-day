@@ -73,6 +73,31 @@ describe("durable event projection", () => {
       reduceEvent(s, { ...event(101, "status"), schema_version: 2 }).error,
     ).toContain("Unsupported event version");
   });
+  it("keeps the current Ralph iteration and total across swarm and review phases", () => {
+    let s = reduceEvent(
+      emptyState(),
+      event(1, "ralph_iteration", {
+        phase: "iteration",
+        iteration: 3,
+        total: 50,
+      }),
+    );
+    s = reduceEvent(s, event(2, "swarm_phase", { phase: "working" }));
+    s = reduceEvent(
+      s,
+      event(3, "ralph_iteration", {
+        phase: "reviewing",
+        iteration: 3,
+        total: 0,
+      }),
+    );
+    expect(s.phase).toBe("reviewing");
+    expect(s.ralph).toEqual({
+      phase: "reviewing",
+      iteration: 3,
+      total: 50,
+    });
+  });
 });
 
 it("preserves the active run when an older validator completes, and expires live actor/tool state on close", () => {

@@ -1,11 +1,11 @@
 """Versioned domain contracts for the durable swarm control plane."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class WorkState(StrEnum):
@@ -61,3 +61,23 @@ class EvidenceRecord:
     content_hash: str
     visibility: str
     work_id: str | None = None
+
+
+@dataclass
+class RalphTaskOutcome:
+    task_id: str
+    worker_id: str
+    summary: str = ""
+    evidence_ids: list[str] = field(default_factory=list)
+    finding_ids: list[str] = field(default_factory=list)
+    interrupted: bool = False
+    evidence_fingerprint: str = ""
+    attempted: bool = True
+
+
+@dataclass
+class RalphPassResult:
+    iteration: int
+    outcomes: list[RalphTaskOutcome]
+    summary: str = ""
+    interrupted: bool = False

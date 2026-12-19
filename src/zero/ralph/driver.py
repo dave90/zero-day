@@ -63,6 +63,21 @@ class RalphDriver:
         prd = await self._load_or_build_prd(goal)
         if prd is None or not prd.tasks:
             return
+        try:
+            prd.validate_graph()
+        except ValueError as exc:
+            await self._banner("blocked", 0, f"Invalid PRD: {exc}")
+            self.orch.audit.write("ralph_invalid_prd", error=str(exc))
+            return
+        from zero.ralph.execution import RalphExecution, archive_execution
+
+        if not self.cfg.ralph_resume:
+            archive_execution(self.cwd)
+        if self.cfg.swarm_size > 1 or (
+            self.cfg.ralph_resume and (state.ralph_dir(self.cwd) / "passes").exists()
+        ) or any(t.depends_on or t.resource_keys for t in prd.tasks):
+            await RalphExecution(self).run(prd)
+            return
 
         # ------------------------------------------------------------- loop
         # Resume continues iteration numbering from the last snapshot so backups
@@ -186,6 +201,8 @@ class RalphDriver:
             )
         # Phase 1b: decompose the epics into atomic tasks.
         prd = await self._build_prd(goal, epics)
+        for task in prd.tasks:
+            task.status, task.passes = "pending", 0
         save_prd(state.prd_path(self.cwd), prd)
         if not prd.tasks:
             await self._banner(
@@ -205,6 +222,11 @@ class RalphDriver:
                 await self._banner("analysis", 0, "PRD rejected by operator — aborting Ralph run.")
                 return None
             prd = load_prd(state.prd_path(self.cwd)) or prd
+        # A planning agent cannot pre-complete work by emitting status=completed.
+        # Completion is decided only after execution and independent review.
+        for task in prd.tasks:
+            task.status, task.passes = "pending", 0
+        save_prd(state.prd_path(self.cwd), prd)
         return prd
 
     async def _build_epics(self, goal: str) -> list[Epic]:
@@ -364,13 +386,15 @@ class RalphDriver:
 
     # ----------------------------------------------- phase 2: completion check
 
-    async def _judge_completion(self, iteration, prd, progress_text, summary):
+    async def _judge_completion(
+        self, iteration, prd, progress_text, summary, *, session_suffix=""
+    ):
         orch = self.orch
         recon = orch._recon_catalog()
         judge = build_analyzer_validator_loop(
             orch.backend, recon, project_context=self.project_ctx,
             max_turns=self.cfg.analyzer_validator_max_turns,
-            session=orch._make_session(f"analyzer_validator_iter_{iteration}"),
+            session=orch._make_session(f"analyzer_validator_iter_{iteration}_{session_suffix}"),
         )
         incomplete_json = json.dumps(
             [t.model_dump() for t in prd.incomplete()], indent=2
@@ -401,17 +425,26 @@ class RalphDriver:
             ' {"verdicts":[{"task_id":"...","completed":true|false,"reason":"..."}]}'
         )
         text = await orch._drive_agent_to_final(
-            judge, agent_label="analyzer_validator", session_id=f"analyzer_validator_iter_{iteration}"
+            judge, agent_label="analyzer_validator",
+            session_id=f"analyzer_validator_iter_{iteration}_{session_suffix}",
         )
         return parse_task_verdicts(text)
 
     # ------------------------------------------------------- phase 3: report
 
-    async def _final_report(self, iterations_run: int) -> None:
+    async def _final_report(self, iterations_run: int, *, attempts=None, prd=None) -> None:
         store = self.orch.findings_store
         report_path = ""
         try:
-            p = write_report(store, state.final_report_path(self.cwd))
+            p = write_report(store, state.final_report_path(self.cwd), attempts=attempts)
+            if prd is not None:
+                from zero.ralph.checkpoint import atomic_write
+
+                pending = "\n".join(
+                    f"- {t.id}: {t.title} — {t.note or 'not yet tested'}"
+                    for t in prd.incomplete()
+                ) or "_(all PRD tasks completed)_"
+                atomic_write(p, p.read_text() + "\n## Unresolved PRD tasks\n\n" + pending + "\n")
             report_path = str(p)
         except Exception as e:  # noqa: BLE001
             self.orch.audit.write("ralph_report_error", error=str(e))
@@ -420,9 +453,10 @@ class RalphDriver:
         rejected = store.all_records("rejected")
         pending = store.all_records("pending")
         await self._banner(
-            "complete", iterations_run,
+            "stopped" if prd is not None and not prd.all_done() else "complete", iterations_run,
             f"Ralph finished after {iterations_run} iteration(s): "
-            f"{len(confirmed)} confirmed · {len(rejected)} rejected · {len(pending)} pending.",
+            f"{len(confirmed)} confirmed · {len(rejected)} rejected · {len(pending)} pending."
+            + (f" {len(prd.incomplete())} PRD task(s) still pending." if prd is not None else ""),
             total=iterations_run,
         )
         self.orch.audit.write(

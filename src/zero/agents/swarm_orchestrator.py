@@ -54,6 +54,29 @@ and only an independent Validator may confirm a finding. Use `swarm_finish_cycle
 focused Pentester and Validator children do not receive swarm tools.
 """
 
+RALPH_PROTOCOL = """
+
+## Ralph swarm execution
+
+This is an EXECUTION pass, not a read-only follow-up. The runtime has already
+atomically assigned and announced one approved PRD task to each active peer.
+Do not invent bootstrap hypotheses or call swarm_finish_bootstrap. Work your
+assigned task deeply, starting with its dossier and the reviewer's missing evidence.
+Inspect swarm_status for ownership. Coordinate overlap and mutable target state
+before testing; use direct requests and evidence IDs for useful collaboration.
+Helpers and child hypotheses stay within approved task scope. Report new surface
+as a proposal in your contribution rather than expanding the approved PRD.
+
+Publish concrete reusable evidence promptly. You may attach evidence to another
+peer's work_id when helping them, but never claim or complete their root task.
+Only the runtime assigns PRD root tasks. Child work is linked to your assigned task.
+Keep messages concise and task-specific; do not broadcast full transcripts.
+Finding candidates require independent Validators. Ralph's separate completion
+judge decides whether task acceptance criteria are satisfied; completing swarm work
+or finalizing is a request for review, never permission to complete the PRD yourself.
+Finish with a contribution naming your task ID, evidence, findings, and remaining gaps.
+"""
+
 
 def build_swarm_orchestrator_loop(
     backend: LLMBackend,
@@ -62,10 +85,13 @@ def build_swarm_orchestrator_loop(
     project_context: str | None,
     max_turns: int,
     session: Session | None,
+    ralph: bool = False,
 ) -> AgentLoop:
     return AgentLoop(
         backend=backend,
-        system_prompt=load_system_prompt(project_context) + SWARM_PROTOCOL,
+        system_prompt=load_system_prompt(project_context) + (
+            RALPH_PROTOCOL if ralph else SWARM_PROTOCOL
+        ),
         tools=tools,
         max_turns=max_turns,
         reminder_text=ORCHESTRATOR_REMINDER,

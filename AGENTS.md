@@ -192,3 +192,25 @@ append a `TargetSpec` (verify the image is pullable first).
   the stream. Single-line input (`Enter` submits).
 - Don't hand-edit `uv.lock` — regenerate via `uv lock` / `uv sync`. It IS committed
   (this is an application).
+
+
+## Development skills and HTML docs
+
+Repository development skills live in `.agents/skills`; `.claude/skills` links to
+the same files. Read `docs/index.html`, relevant component guides, and decisions
+before a software task, then check their claims against the source. After work,
+update affected HTML documentation or give a specific no-change rationale.
+
+The development CLI is independent of the application package. From the root:
+
+```bash
+uv run --project tools/factory factory docs check
+uv run --project tools/factory factory docs impact
+uv run --project tools/factory factory verify --suite all --dry-run
+uv run --project tools/factory python -m unittest discover -s tools/factory/tests -v
+```
+
+Run the relevant unit/E2E profiles for implementation changes. Required skipped,
+blocked, inconclusive, and stale checks leave verification incomplete. Imported
+blind observations are informational and non-deterministic. Structural HTML
+checks do not prove factual correctness. See `tools/factory/README.md` for details.

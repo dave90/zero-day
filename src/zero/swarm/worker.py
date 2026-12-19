@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from zero.agents.swarm_orchestrator import build_swarm_orchestrator_loop
@@ -79,7 +80,11 @@ class SwarmWorker:
         self._lease_claims: dict[str, tuple[str, float]] = {}
         self._lease_changed = asyncio.Event()
         self._lease_task: asyncio.Task | None = None
-        self.rate_limiter = RateLimiter(default_rate=self.services.cfg.rate_limit)
+        self.assignment = runtime.assignments.get(identity.worker_id)
+        self._runner_task: asyncio.Task | None = None
+        self.rate_limiter = runtime.shared_limiter if runtime.ralph_mode else RateLimiter(
+            default_rate=self.services.cfg.rate_limit
+        )
         self.services._actor_rate_limiters[self.identity.actor_id] = self.rate_limiter
         self.subagents = SubagentManager(
             max_concurrent=self.services.cfg.max_concurrent_subagents,
@@ -90,6 +95,7 @@ class SwarmWorker:
         )
 
     async def run(self, goal: str, cycle_id: str) -> str:
+        self._runner_task = asyncio.current_task()
         self.cycle_id = cycle_id
         ident = self.identity
         self.runtime.store.set_worker_state(ident.worker_id, "working")
@@ -99,6 +105,7 @@ class SwarmWorker:
             project_context=self.runtime.project_context,
             max_turns=self.services.cfg.max_turns,
             session=self.services._make_session(ident.actor_id),
+            ralph=self.runtime.ralph_mode,
         )
         directory = ", ".join(
             f"{w['worker_id']}={w['name']} ({w['lane']})" for w in self.runtime.store.workers()
@@ -110,6 +117,25 @@ class SwarmWorker:
             f"CYCLE MODE: {'INITIAL BOOTSTRAP REQUIRED' if self._bootstrap_required else 'FOLLOW-UP; REUSE EXISTING STATE'}\n\n"
             f"OPERATOR GOAL: {goal}"
         )
+        if self.assignment is not None:
+            self.runtime.store.start_task(
+                self.runtime.iteration, self.assignment["task"]["id"], ident.worker_id
+            )
+            self._lease_claims[self.assignment["work_id"]] = (
+                self.assignment["lease_token"], _DEFAULT_LEASE_SECONDS
+            )
+            self._lease_changed.set()
+            self._capture("attempt_started", f"iteration {self.runtime.iteration}: {ident.actor_id}")
+            self.loop.add_user_message(
+                "## Your assigned PRD task (already claimed)\n"
+                + json.dumps(self.assignment, indent=2)
+            )
+            self.runtime.store.send_message(
+                ident.worker_id, kind="coordination", to="broadcast",
+                body=f"I own PRD task {self.assignment['task']['id']} this pass.",
+                work_id=self.assignment["work_id"],
+            )
+            self.runtime.signal_event()
         prior_memory = read_memory(ident.actor_id)
         if prior_memory:
             self.loop.add_user_message(
@@ -184,7 +210,17 @@ class SwarmWorker:
                             "candidate findings still need one independent Validator each",
                         )
                 elif isinstance(env, AskUserEnvelope):
-                    answer = await self.services._do_ask_user(env, agent=ident.actor_id)
+                    if self.runtime.ralph_mode:
+                        answer = (
+                            "Ralph execution is unattended. Use approved scope and available "
+                            "evidence; record blockers instead of assuming missing credentials "
+                            "or authorization. Tool approvals still apply."
+                        )
+                        self.services.audit.write(
+                            "ask_user_auto_answered", question=env.question, actor_id=ident.actor_id
+                        )
+                    else:
+                        answer = await self.services._do_ask_user(env, agent=ident.actor_id)
                     self.loop.add_ask_user_answer(answer)
                 elif isinstance(env, ActionsEnvelope):
                     # Coordination and dispatch mutate shared state; preserve model order.
@@ -206,13 +242,32 @@ class SwarmWorker:
             if self._lease_task is not None:
                 self._lease_task.cancel()
                 await asyncio.gather(self._lease_task, return_exceptions=True)
+            if self.assignment is not None:
+                self._capture("memory", read_memory(ident.actor_id))
             self.services._actor_rate_limiters.pop(ident.actor_id, None)
             self.runtime.store.set_worker_state(ident.worker_id, "idle")
 
     async def _run_child(self, record):
         self.services._actor_rate_limiters[record.id] = self.rate_limiter
+        if self.assignment is not None:
+            self.runtime.actor_assignments[record.id] = self.assignment
+            self.runtime.store.record_attempt(
+                self.assignment["task"]["id"], self.runtime.iteration,
+                {"subagent_id": record.id, "kind": record.kind, "target": record.target,
+                 "idea": record.idea, "status": "running", "outcome": ""},
+            )
         try:
-            return await self.services._run_subagent(record)
+            result = await self.services._run_subagent(record)
+            self._capture("child_result", json.dumps(asdict(result)), target=record.target)
+            if self.assignment is not None:
+                for finding_id in result.finding_ids:
+                    self.runtime.store.link_finding(self.assignment["task"]["id"], finding_id)
+                self.runtime.store.record_attempt(
+                    self.assignment["task"]["id"], self.runtime.iteration,
+                    {"subagent_id": record.id, "kind": record.kind, "target": record.target,
+                     "idea": record.idea, "status": result.status, "outcome": result.summary},
+                )
+            return result
         finally:
             self.services._actor_rate_limiters.pop(record.id, None)
 
@@ -263,6 +318,19 @@ class SwarmWorker:
                         worker_id=self.identity.worker_id,
                         work_id=work_id,
                     )
+                    if self.assignment and work_id == self.assignment["work_id"]:
+                        if self._runner_task is not None:
+                            self._runner_task.cancel()
+
+    def _capture(self, kind: str, content: str, *, target: str = "") -> None:
+        if self.assignment is None or not content.strip():
+            return
+        self.runtime.store.publish_evidence(
+            self.identity.worker_id, kind=kind,
+            target=target or self.assignment["task"]["id"],
+            summary=f"{self.identity.name}: {kind}", content=content[:100_000],
+            work_id=self.assignment["work_id"],
+        )
 
     async def _inject_inbox(self) -> None:
         messages = self.runtime.store.inbox(self.identity.worker_id)
@@ -271,16 +339,44 @@ class SwarmWorker:
         if any(m["sender_id"] != self.identity.worker_id for m in messages):
             self._bootstrap_peer_input = True
         blocks = []
+        presented = []
+        size = 0
         for m in messages:
             refs = ", ".join(m["evidence_ids"]) or "none"
-            blocks.append(
+            block = (
                 f"[{m['message_id']}] from {m['sender_name']} ({m['sender_id']}); "
-                f"kind={m['kind']}; evidence={refs}\n{m['body']}"
+                f"kind={m['kind']}; evidence={refs[:2000]}\n{m['body'][:16000]}"
             )
+            if size + len(block) > 20_000:
+                break
+            blocks.append(block)
+            presented.append(m)
+            size += len(block)
         self.loop.add_observation("swarm_inbox", True, "\n\n".join(blocks))
-        self.runtime.store.acknowledge(self.identity.worker_id, [m["message_id"] for m in messages])
+        if self.assignment is not None:
+            for message in presented:
+                for eid in message["evidence_ids"]:
+                    if self.runtime.store.query_evidence(self.identity.worker_id, evidence_id=eid):
+                        self.runtime.store.link_evidence(eid, self.assignment["work_id"])
+        self.runtime.store.acknowledge(self.identity.worker_id, [m["message_id"] for m in presented])
 
     async def _handle_action(self, call: ActionEnvelope) -> None:
+        if self.assignment is not None and not self.runtime.store.owns_work(
+            self.identity.worker_id, self.assignment["work_id"], self.assignment["lease_token"]
+        ):
+            raise RuntimeError("PRD task ownership was lost; stopping stale worker")
+        try:
+            await self._execute_action(call)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - malformed tool args are correctable
+            self.services.audit.write(
+                "swarm_action_error", worker_id=self.identity.worker_id,
+                tool=call.tool, error=f"{type(exc).__name__}: {exc}",
+            )
+            self.loop.add_observation(call.tool, False, f"{type(exc).__name__}: {exc}")
+
+    async def _execute_action(self, call: ActionEnvelope) -> None:
         if is_swarm_tool(call.tool):
             output = await self._handle_swarm(call.tool, call.args)
             self.loop.add_observation(call.tool, True, output)
@@ -347,7 +443,11 @@ class SwarmWorker:
             return "group updated"
         if tool == "swarm_create_work":
             a = SwarmCreateWorkArgs(**args)
+            if self.assignment and a.kind == "prd_task":
+                return "PRD tasks can only be created by Ralph; report proposed additions in your summary"
             create_args = a.model_dump(exclude={"claim"})
+            if self.assignment is not None:
+                create_args["prd_task_id"] = self.assignment["task"]["id"]
             work_id, created = store.create_work(wid, **create_args)
             claim = store.claim_work(wid, work_id) if a.claim else None
             if claim is not None:
@@ -367,6 +467,12 @@ class SwarmWorker:
             return json.dumps(store.list_work(state=a.state, owner=wid if a.mine else None))
         if tool == "swarm_claim_work":
             a = SwarmClaimWorkArgs(**args)
+            if self.assignment is not None:
+                item = next((w for w in store.list_work() if w["work_id"] == a.work_id), None)
+                if item is None or item["kind"] == "prd_task" or (
+                    item["prd_task_id"] != self.assignment["task"]["id"]
+                ):
+                    return "claim refused: Ralph assigns PRD task ownership"
             claim = store.claim_work(wid, a.work_id, lease_seconds=a.lease_seconds)
             if claim is not None:
                 self._bootstrap_claims.add(a.work_id)
@@ -374,6 +480,10 @@ class SwarmWorker:
             return json.dumps(claim.__dict__) if claim else "claim failed: work is not ready"
         if tool == "swarm_update_work":
             a = SwarmUpdateWorkArgs(**args)
+            if self.assignment and a.work_id == self.assignment["work_id"] and a.action not in {
+                "start", "renew"
+            }:
+                return "PRD root transitions require Ralph review; finalize with evidence/gaps"
             ok = store.update_work(wid, **a.model_dump())
             if ok and a.action in {"release", "complete", "fail", "cancel"}:
                 self._forget_claim(a.work_id)
@@ -383,7 +493,11 @@ class SwarmWorker:
             return "work updated" if ok else "work update rejected: owner or lease token mismatch"
         if tool == "swarm_publish_evidence":
             a = SwarmPublishEvidenceArgs(**args)
+            if self.assignment and a.work_id is None:
+                a.work_id = self.assignment["work_id"]
             evidence = store.publish_evidence(wid, **a.model_dump())
+            if self.assignment:
+                store.link_evidence(evidence.evidence_id, self.assignment["work_id"])
             self.runtime.signal_event()
             return f"published immutable evidence {evidence.evidence_id} ({evidence.content_hash})"
         if tool == "swarm_query_evidence":
@@ -448,10 +562,13 @@ class SwarmWorker:
             self.services.audit.write(
                 "dispatch_pentester", worker_id=self.identity.worker_id,
                 subagent_id=sid, target=a.target, idea=a.attack_idea,
+                prd_task_id=self.assignment["task"]["id"] if self.assignment else None,
             )
             return f"dispatched {sid}"
         if tool == "dispatch_validator":
             a = DispatchValidatorArgs(**args)
+            if self.subagents.at_total_capacity():
+                return "peer subagent budget reached; record candidate as pending"
             finding = a.to_finding()
             digest = dedup_hash(finding)
             candidate_id, acquired = self.runtime.store.reserve_candidate(
@@ -461,7 +578,10 @@ class SwarmWorker:
             # when another peer already owns the single Validator attempt.
             self._validator_count += 1
             prior = self.services.findings_store.lookup_by_hash(digest)
-            if prior is not None:
+            if prior is not None and prior["verdict"] in {"confirmed", "rejected"}:
+                if self.assignment:
+                    store = self.runtime.store
+                    store.link_finding(self.assignment["task"]["id"], prior["id"])
                 self.runtime.store.commit_candidate_verdict(
                     candidate_id, prior["verdict"], self.identity.actor_id
                 )
@@ -523,6 +643,7 @@ class SwarmWorker:
                 f"\n\nPending reason: turn budget ended with "
                 f"{self._candidate_count - self._validator_count} unvalidated candidate(s)."
             )
+        self._capture("contribution", contribution)
         self.runtime.store.contribute(
             self.cycle_id, self.identity.worker_id, contribution,
             status="unavailable" if unavailable else "complete",

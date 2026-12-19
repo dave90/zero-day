@@ -94,6 +94,8 @@ async def main():
                     name=ident.name,
                     peer_id=ident.worker_id,
                     generation=ident.generation,
+                    prd_task_id=peer.assignment["task"]["id"] if peer.assignment else "",
+                    idea=peer.assignment["task"]["title"] if peer.assignment else "",
                 )
                 managers.append((peer.subagents, ident.actor_id))
         for manager, parent in managers:

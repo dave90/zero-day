@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tools and execution · Zero docs</title><link rel="stylesheet" href="../assets/docs.css"></head>
+<body><header><nav aria-label="Documentation"><a href="../index.html">Documentation index</a><a href="../glossary.html">Glossary</a><a href="../index.html">Parent component</a></nav></header>
+<main><h1>Tools and execution</h1>
+<p class="lead">Registry contracts and the host/container execution boundary.</p>
+<h2 id="boundary">Boundary</h2><p>Tools declare argument models and execution metadata.
+Some run on the host; others are proxied to Docker. Changing code embedded in an
+image requires rebuilding that image before integration evidence applies to it.</p>
+<h2 id="source">Source entry points</h2><ul>
+<li><code data-source="src/zero/tools/registry.py">src/zero/tools/registry.py</code></li>
+<li><code data-source="src/zero/tools/base.py">src/zero/tools/base.py</code></li>
+<li><code data-source="src/zero/container">src/zero/container/</code></li>
+<li><code data-source="docker">docker/</code></li></ul>
+<h2 id="verification">Verification</h2><p>Pure unit tests cannot establish that an
+image contains the right dependency or binary. Existing
+<code data-source="tests/e2e/test_tools_in_sandbox.py">sandbox integration checks</code>
+cover that boundary. Missing Docker/image prerequisites cause incomplete
+verification; skipped checks must remain visible. Factory runs existing offline
+software checks and does not add assessment tooling.</p></main>
+<footer>Maintained HTML source · Starter orientation, November 2026 · Verify claims against the checkout.</footer>
+</body></html>

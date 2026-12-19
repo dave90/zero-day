@@ -27,6 +27,7 @@ and your authenticated Codex or Claude CLI.
 - [Data and reports](#data-and-reports)
 - [Architecture and tech stack](#architecture-and-tech-stack)
 - [Project structure](#project-structure)
+- [Development skills and factory CLI](#development-skills-and-factory-cli)
 - [Development](#development)
 - [Troubleshooting](#troubleshooting)
 - [Documentation](#documentation)
@@ -185,11 +186,13 @@ other code or binary tools from the wider mounted engagement directory.
 | --- | --- | --- |
 | **Orchestrated** | `--execution-mode c` (default) | One lead agent investigates and assigns focused pentesters and independent validators. |
 | **Swarm** | `--execution-mode c --swarm-size 2` | Two or more collaborating leads share work and evidence; each has its own budgets and child-agent limits. |
-| **Ralph** | `--ralph` | Reviewed planning followed by bounded orchestrated passes, durable progress, and resume support. |
+| **Ralph** | `--ralph` | Reviewed planning followed by bounded passes; add `--swarm-size 3` for collaborating peers. Durable progress and resume support. |
 | **Single agent** | `--execution-mode a` | One pentester with background validators. |
 
-Both model backends support these styles. Swarm cannot be combined with Ralph or Single agent.
+Both model backends support these styles. Swarm works with Ralph in orchestrated mode;
+it cannot be combined with Single agent. In Studio, select Ralph and enable **Use swarm**.
 Ralph's plan checkpoint is enabled by default; `--ralph --ralph-resume` continues prior progress.
+Use `--swarm-size 1` to disable peers, including on resume.
 
 ![Backend, model, investigation budgets, and approvals in the new-assessment form](docs/images/studio-new-attack.png)
 
@@ -390,13 +393,83 @@ boundaries, and the distinction between implemented behavior and roadmap items.
 ├── docker/                    # Sandbox image, entrypoint, tool RPC server
 ├── tests/                     # Core unit, Docker/e2e, and capability regression tests
 ├── benchmarks/bountybench/    # External capability evaluation integration
-├── docs/images/               # Studio screenshots
+├── docs/                      # HTML component guides and Studio screenshots
+├── .agents/skills/            # Repository development skills (Codex)
+├── .claude/skills             # Link to the same skills for Claude Code
+├── tools/factory/             # Independent development CLI and tests
 ├── pyproject.toml             # Core dependencies, CLI entry point, pytest/Ruff settings
 ├── uv.lock                    # Locked core Python dependencies
 ├── AGENTS.md                  # Repository development guidance
 ├── CLI.md                     # Detailed terminal guide
 └── architecture.md            # As-built architecture reference
 ```
+
+## Development skills and factory CLI
+
+The development skills and `factory` CLI are included in this repository:
+
+- [`.agents/skills/`](.agents/skills/) contains the five skills for Codex.
+- [`.claude/skills`](.claude/skills) links to those same skills for Claude Code.
+- [`tools/factory/`](tools/factory/) contains the CLI and its own tests.
+- [`docs/index.html`](docs/index.html) is the hierarchical HTML component index.
+
+### Use the skills in Codex
+
+Open Codex in this checkout. The repository skills are already in `.agents/skills`;
+there is nothing to copy into your home directory. Start a new session if they do
+not appear, then use `/skills` or type:
+
+```text
+$zero-develop Discuss this software change and agree on its acceptance criteria.
+$zero-docs Update the affected HTML component documentation.
+$zero-verify-runtime Verify the changed CLI behavior.
+$zero-verify-studio Verify the changed Studio journey.
+$zero-review Review the change against its requirements, docs, and test results.
+```
+
+### Use the skills in Claude Code
+
+Open Claude Code in this checkout. `.claude/skills` points to the same maintained
+skill files. In a new local session, invoke `/zero-develop`, `/zero-docs`,
+`/zero-verify-runtime`, `/zero-verify-studio`, or `/zero-review`.
+
+These are repository-scoped skills. If you previously copied same-named personal
+skills into your home directory, remove or disable those copies deliberately to
+avoid duplicate or stale workflows. The repository does not change personal
+settings automatically. On systems where Git checks out symlinks as text files,
+copy `.agents/skills` into `.claude/skills` locally instead.
+
+### Run or install the factory CLI
+
+From the repository root, no global installation is needed:
+
+```bash
+uv run --project tools/factory factory --help
+uv run --project tools/factory factory docs check
+uv run --project tools/factory factory docs impact
+uv run --project tools/factory factory verify --suite all --dry-run
+uv run --project tools/factory factory verify --suite unit
+```
+
+To make the shorter `factory` command available to your terminal and local agents:
+
+```bash
+uv tool install --editable ./tools/factory
+factory --help
+```
+
+If your shell cannot find it, run `uv tool update-shell` and reopen the terminal.
+The skills can use either invocation. `factory verify` selects existing unit and
+deterministic E2E suites, retains logs/JUnit results, and creates a local PR-ready
+report. Required skipped checks remain incomplete. Blind results can be attached
+as informational, non-deterministic observations; this CLI does not run autonomous
+blind assessments or post PR comments.
+
+Read the [factory reference](tools/factory/README.md) for profiles, artifact paths,
+exit statuses, and blind-report format. Before development, read the HTML index
+and relevant component pages; after a task, update affected docs or explain why
+no documentation change was needed. `docs check` validates structure and links;
+source review and execution evidence establish factual accuracy.
 
 ## Development
 

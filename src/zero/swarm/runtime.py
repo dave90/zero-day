@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hashlib
 import uuid
+import time
+from dataclasses import asdict, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from zero.findings.report import write_report
-from zero.swarm.models import WorkerIdentity
+from zero.swarm.models import RalphPassResult, RalphTaskOutcome, WorkerIdentity
+from zero.orchestrator.rate_limit import RateLimiter
 from zero.swarm.store import SwarmStore
 from zero.swarm.summarizer import SwarmSummarizer, deterministic_summary
 from zero.swarm.worker import SwarmWorker
@@ -36,14 +41,26 @@ _LANES = (
 class SwarmRuntime:
     """Deterministic lifecycle coordinator; offensive decisions stay in peer loops."""
 
-    def __init__(self, services: "Orchestrator", project_context: str | None) -> None:
+    def __init__(
+        self, services: "Orchestrator", project_context: str | None,
+        *, store_path: Path | None = None,
+    ) -> None:
         self.services = services
         self.project_context = project_context
         # Existing focused-child runners read this engagement context from their
         # shared service owner. There is still only one container/router/store.
         self.services._project_ctx = project_context
         self.size = services.cfg.swarm_size
-        self.store = SwarmStore(services.cfg.cwd / ".pentest" / "swarm" / "state.sqlite3")
+        self.store = SwarmStore(
+            store_path or services.cfg.cwd / ".pentest" / "swarm" / "state.sqlite3"
+        )
+        self.ralph_mode = store_path is not None and services.cfg.ralph
+        self.assignments: dict[str, dict] = {}
+        self.actor_assignments: dict[str, dict] = {}
+        self.iteration = 0
+        self.shared_limiter = RateLimiter(default_rate=services.cfg.rate_limit)
+        self._closed = False
+        self._cycle_interrupted = False
         self.identities: list[WorkerIdentity] = []
         self.lanes: dict[str, str] = {}
         self.workers: list[SwarmWorker] = []
@@ -96,12 +113,19 @@ class SwarmRuntime:
             goal = None
 
     async def run_cycle(self, goal: str) -> str:
+        self._cycle_interrupted = False
         await self.services._emit(RuntimeState(lifecycle="active", activity="thinking"))
-        initial_cycle = self._cycle_count == 0
+        initial_cycle = self._cycle_count == 0 and not self.ralph_mode
+        identities = [
+            ident for ident in self.identities
+            if not self.ralph_mode or ident.worker_id in self.assignments
+        ]
         findings_before = self._findings_fingerprint()
-        cycle_id = self.store.start_cycle(goal, [i.worker_id for i in self.identities])
+        cycle_id = self.store.start_cycle(goal, [i.worker_id for i in identities])
         self._current_cycle_id = cycle_id
-        self._phase = "bootstrap" if initial_cycle else "follow-up"
+        self._phase = "working" if self.ralph_mode else (
+            "bootstrap" if initial_cycle else "follow-up"
+        )
         await self.services._emit(GoalBanner(text=goal))
         self.workers = [
             SwarmWorker(
@@ -110,17 +134,20 @@ class SwarmRuntime:
                 self._backend_for(ident),
                 bootstrap_required=initial_cycle,
             )
-            for ident in self.identities
+            for ident in identities
         ]
-        await self.services._emit(Status(turn=0, mode="swarm"))
+        await self.services._emit(Status(turn=0, mode="ralph" if self.ralph_mode else "swarm"))
         await self.services._emit(SwarmPhase(
             phase=self._phase,
             size=self.size,
             text=(
                 "Peers are negotiating ownership before target testing.\n"
                 "Live coordination: /agents · /work · /messages · /groups"
-                if initial_cycle else
-                "All peers are reviewing the new operator message against shared state."
+                if initial_cycle else (
+                    "Peers are executing approved PRD tasks and sharing evidence."
+                    if self.ralph_mode else
+                    "All peers are reviewing the new operator message against shared state."
+                )
             ),
         ))
         tasks = {
@@ -128,11 +155,28 @@ class SwarmRuntime:
             worker for worker in self.workers
         }
         self._tasks.update(tasks)
+        deadline = asyncio.get_running_loop().time() + self.services.cfg.ralph_pass_timeout_seconds
         try:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            gathering = asyncio.gather(*tasks, return_exceptions=True)
+            if self.ralph_mode:
+                try:
+                    results = await asyncio.wait_for(
+                        asyncio.shield(gathering), self.services.cfg.ralph_pass_timeout_seconds
+                    )
+                except asyncio.TimeoutError:
+                    self.cancel_turns()
+                    results = await gathering
+                    self.services.audit.write("ralph_swarm_pass_timeout", iteration=self.iteration)
+            else:
+                results = await gathering
+        except asyncio.CancelledError:
+            self.cancel_turns()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         finally:
             self._tasks.difference_update(tasks)
         for worker, result in zip(self.workers, results):
+            worker._finished = True
             if isinstance(result, BaseException):
                 self.services.audit.write(
                     "swarm_worker_error", worker_id=worker.identity.worker_id,
@@ -172,22 +216,119 @@ class SwarmRuntime:
             ],
             "candidates": self.store.candidates(),
         }
-        summary = await self._summarize(snapshot)
+        if self.ralph_mode:
+            remaining = deadline - asyncio.get_running_loop().time()
+            try:
+                summary = await asyncio.wait_for(self._summarize(snapshot), max(0.01, remaining))
+            except asyncio.TimeoutError:
+                summary = deterministic_summary(snapshot)
+        else:
+            summary = await self._summarize(snapshot)
         self.store.complete_cycle(cycle_id, summary)
         findings_changed = self._findings_fingerprint() != findings_before
-        if initial_cycle or findings_changed:
+        if not self.ralph_mode and (initial_cycle or findings_changed):
             await self._write_report()
-        else:
+        elif not self.ralph_mode:
             self.services.audit.write(
                 "swarm_followup_response", cycle_id=cycle_id, report_unchanged=True
             )
         await self.services._emit(AgentTextDelta(text=f"\n{summary}\n"))
         await self.services._emit(AgentTextEnd())
         self._phase = "ready"
-        await self.services._emit(RuntimeState(lifecycle="idle", activity="idle"))
-        await self.services._emit(Status(turn=0, mode="swarm"))
+        if not self.ralph_mode:
+            await self.services._emit(RuntimeState(lifecycle="idle", activity="idle"))
+            await self.services._emit(Status(turn=0, mode="swarm"))
         self._cycle_count += 1
         return summary
+
+    async def run_ralph_pass(self, iteration: int, tasks: list, context: str) -> RalphPassResult:
+        """One finite execution wave. PRD completion belongs to the caller's judge."""
+        self.iteration = iteration
+        self.assignments = {}
+        self.actor_assignments = {}
+        work = {row["prd_task_id"]: row for row in self.store.list_work()
+                if row["kind"] == "prd_task" and row["state"] != "cancelled"}
+        generation = time.time_ns()
+        self.identities = [replace(i, generation=generation) for i in self.identities]
+        for identity, task in zip(self.identities, tasks):
+            self.store.register_worker(
+                identity.worker_id, identity.actor_id, identity.name,
+                generation=generation, lane=f"PRD task {task.id}: {task.title}",
+            )
+            self.lanes[identity.worker_id] = f"PRD task {task.id}: {task.title}"
+            work_id = work[task.id]["work_id"]
+            claim = self.store.claim_work(identity.worker_id, work_id)
+            if claim is None:
+                continue
+            self.assignments[identity.worker_id] = {
+                "task": task.model_dump(), "work_id": work_id,
+                "lease_token": claim.lease_token,
+            }
+            self.actor_assignments[identity.actor_id] = self.assignments[identity.worker_id]
+        self.store.retire_workers_except(self.assignments)
+        summary = await self.run_cycle(context)
+        cycle = self.store.cycle(self._current_cycle_id)
+        outcomes = []
+        for worker in self.workers:
+            assignment = self.assignments[worker.identity.worker_id]
+            task_id = assignment["task"]["id"]
+            contribution = next(
+                (c for c in cycle["contributions"] if c["worker_id"] == worker.identity.worker_id),
+                {"body": "peer unavailable", "status": "unavailable"},
+            )
+            evidence = self.store.task_evidence(task_id)
+            observations = set()
+            for record in evidence:
+                if record["kind"] in {"contribution", "memory", "attempt_started"}:
+                    continue
+                content = record["content"]
+                if record["kind"] == "child_result":
+                    try:
+                        child = json.loads(content)
+                    except json.JSONDecodeError:
+                        pass  # a large result may have been truncated for storage
+                    else:
+                        for field in ("subagent_id", "turns", "duration"):
+                            child.pop(field, None)
+                        content = json.dumps(child, sort_keys=True)
+                observations.add(content)
+            finding_ids = self.store.task_findings(task_id)
+            outcomes.append(RalphTaskOutcome(
+                task_id=task_id, worker_id=worker.identity.worker_id,
+                summary=contribution["body"], evidence_ids=[
+                    e["evidence_id"] for e in evidence
+                    if e["kind"] not in {"contribution", "memory", "attempt_started"}
+                ],
+                finding_ids=sorted(finding_ids),
+                interrupted=contribution["status"] != "complete",
+                evidence_fingerprint=hashlib.sha256(
+                    json.dumps(sorted(observations)).encode()
+                ).hexdigest(),
+            ))
+            for attempt in worker.subagents.attempts:
+                self.store.record_attempt(task_id, iteration, asdict(attempt))
+        self.store.release_claims()
+        self._phase = "reviewing"
+        await self.services._emit(Status(turn=0, mode="ralph"))
+        return RalphPassResult(
+            iteration, outcomes, summary, interrupted=self._cycle_interrupted
+        )
+
+    def record_tool_result(self, actor_id: str, tool: str, args: dict, result) -> None:
+        assignment = self.actor_assignments.get(actor_id)
+        if assignment is None or tool in {
+            "memory_read", "memory_write", "todo_read", "todo_write"
+        }:
+            return
+        content = json.dumps({
+            "tool": tool, "args": {k: v for k, v in args.items() if k != "session_id"},
+            "ok": result.ok, "output": result.output,
+        }, default=str)
+        self.store.publish_evidence(
+            actor_id, kind="tool_result", target=assignment["task"]["id"],
+            summary=f"{actor_id}: {tool}", content=content[:100_000],
+            work_id=assignment["work_id"],
+        )
 
     def ui_snapshot(self) -> dict[str, int | str]:
         """Small live projection for the toolbar; authoritative data stays in SQLite."""
@@ -275,6 +416,8 @@ class SwarmRuntime:
             if not task.done():
                 task.cancel()
                 active = True
+        if active:
+            self._cycle_interrupted = True
         return active
 
     def respond_now(self) -> bool:
@@ -310,6 +453,9 @@ class SwarmRuntime:
         return [f"unknown swarm view {view!r}"]
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self._stopping = True
         self.cancel_turns()
         if self._tasks:

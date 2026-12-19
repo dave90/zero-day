@@ -217,7 +217,8 @@ A response cycle freezes its expected peers, collects one contribution or explic
 unavailable result from each, and passes an immutable snapshot to a dedicated
 tool-less summarizer. The coordinator writes one atomic report. Candidate dedup is
 global to the swarm and only an independent Validator result can commit a terminal
-verdict. Single-agent execution and Ralph reject swarm sizes above one.
+verdict. Single-agent execution rejects swarm sizes above one; Ralph composes a
+bounded task-execution variant of this runtime (§3.15).
 
 The initial response cycle is guarded by an ownership bootstrap. A peer must inspect
 the shared ledger, atomically claim at least one work item, announce its boundary,
@@ -738,6 +739,35 @@ Resume loads a usable saved PRD, retains task status/progress, skips the initial
 planning/checkpoint, and continues snapshot numbering. If no usable plan exists,
 it falls back to fresh planning. Each pass has a fresh subagent manager, so its
 total-subagent cap is per pass rather than a cumulative Ralph budget.
+
+**Ralph swarm:** `--ralph --swarm-size N` uses `ralph/execution.py` after the same
+planning/checkpoint. Each wave selects up to N ready tasks, respecting optional
+`depends_on` prerequisites and conflicting `resource_keys`, and atomically leases
+one PRD root per peer. Ralph-specific prompts replace the generic ownership bootstrap
+and read-only follow-up protocol. Peers retain messaging, evidence sharing, and focused
+children. A fresh session generation prevents cross-pass conversation reuse.
+
+The coordination database is `.ralph/swarm/state.sqlite3`; `prd.json` remains the
+single-writer authority for reviewed completion. Root work only completes when Ralph
+commits the judge's verdict. Task-linked tool/child evidence is persisted during
+execution and projected into dossiers before independent per-task review. Evidence
+links support reuse across tasks, while finding reservations deduplicate validation
+across waves. Schemas migrate existing v1 swarm databases to v2.
+
+Atomic `.ralph/passes/<iteration>.json` checkpoints track executing, reviewing,
+committed, and snapshotted phases. Recovery reapplies committed values and journals
+idempotently, retaining partial evidence after interrupted execution. Conversations,
+leases, children, and persistent Python workers stop before reset. SQLite backup
+captures WAL state in each snapshot. Resume can change size or switch executor.
+Definition hashes include prerequisites; changed definitions invalidate downstream
+completion and archive obsolete dossiers. New runs archive prior coordination/checkpoints.
+
+`--ralph-pass-timeout` defaults to 3600 seconds for swarm execution. Cancelled or
+timed-out peers remain pending; successful peers still receive independent review.
+Repeated waves without new observations stall work without accepting coverage.
+The host per-host limiter is shared across Ralph peers/children, but cannot count
+individual requests inside arbitrary scripts or scanning tools. Budgets remain per
+peer/pass; these controls are not a token or monetary allowance.
 
 ---
 

@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "components": [
+    {
+      "id": "runtime",
+      "page": "runtime/index.html",
+      "sources": [
+        "src/zero/cli.py",
+        "src/zero/agents",
+        "src/zero/orchestrator",
+        "src/zero/ui"
+      ],
+      "related": [
+        "backends",
+        "development"
+      ]
+    },
+    {
+      "id": "backends",
+      "page": "backends/index.html",
+      "sources": [
+        "src/zero/llm"
+      ],
+      "related": [
+        "runtime",
+        "development"
+      ]
+    },
+    {
+      "id": "tools",
+      "page": "tools/index.html",
+      "sources": [
+        "src/zero/tools",
+        "src/zero/container",
+        "docker"
+      ],
+      "related": [
+        "runtime",
+        "development"
+      ]
+    },
+    {
+      "id": "studio",
+      "page": "studio/index.html",
+      "sources": [
+        "ui/contracts.md",
+        "ui/README.md",
+        "ui/dev.sh"
+      ],
+      "related": [
+        "studio-service",
+        "studio-frontend"
+      ]
+    },
+    {
+      "id": "studio-service",
+      "page": "studio/service/index.html",
+      "sources": [
+        "ui/server"
+      ],
+      "related": [
+        "studio",
+        "development"
+      ]
+    },
+    {
+      "id": "studio-frontend",
+      "page": "studio/frontend/index.html",
+      "sources": [
+        "ui/web",
+        "ui/tests/browser"
+      ],
+      "related": [
+        "studio",
+        "development"
+      ]
+    },
+    {
+      "id": "workflows",
+      "page": "workflows/index.html",
+      "sources": [
+        "src/zero/ralph",
+        "src/zero/swarm"
+      ],
+      "related": [
+        "runtime",
+        "studio"
+      ]
+    },
+    {
+      "id": "findings",
+      "page": "findings/index.html",
+      "sources": [
+        "src/zero/findings"
+      ],
+      "related": [
+        "runtime",
+        "studio"
+      ]
+    },
+    {
+      "id": "development",
+      "page": "development/index.html",
+      "sources": [
+        "tests",
+        ".github",
+        "pyproject.toml",
+        "uv.lock",
+        "README.md",
+        "AGENTS.md",
+        "CLI.md",
+        "architecture.md",
+        "benchmarks",
+        "docs"
+      ],
+      "related": []
+    },
+    {
+      "id": "factory",
+      "page": "development/factory.html",
+      "sources": [
+        "tools/factory",
+        ".agents/skills",
+        ".claude/skills"
+      ],
+      "related": [
+        "development"
+      ]
+    }
+  ]
+}

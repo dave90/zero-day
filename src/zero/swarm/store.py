@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -67,6 +68,158 @@ class SwarmStore:
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+    def backup(self, destination: Path) -> None:
+        """Capture a consistent database, including changes still in the WAL."""
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staging = destination.with_name(f".{uuid.uuid4().hex}.sqlite3")
+        try:
+            with self._lock:
+                target = sqlite3.connect(staging)
+                try:
+                    self._db.backup(target)
+                finally:
+                    target.close()
+                os.replace(staging, destination)
+        finally:
+            staging.unlink(missing_ok=True)
+
+    def sync_prd(self, prd) -> dict[str, str]:
+        """Project reviewed PRD state; only this host path completes root work."""
+        prd.validate_graph()
+        hashes = prd.definition_hashes()
+        changed: set[str] = set()
+        mapping: dict[str, str] = {}
+        with self._lock, self._db:
+            for task in prd.tasks:
+                digest = hashes[task.id]
+                prior = self._db.execute(
+                    "SELECT * FROM ralph_tasks WHERE task_id=?", (task.id,)
+                ).fetchone()
+                if prior is not None and prior["definition_hash"] != digest:
+                    changed.add(task.id)
+                    self._db.execute(
+                        "UPDATE work_items SET state='cancelled' WHERE work_id=?",
+                        (prior["work_id"],),
+                    )
+                work_id = f"prd_{hashlib.sha256(task.id.encode()).hexdigest()[:12]}_{digest[:12]}"
+                mapping[task.id] = work_id
+                now = self._clock()
+                self._db.execute(
+                    """INSERT OR IGNORE INTO work_items(
+                       work_id,kind,title,target,hypothesis,normalized_work_key,state,priority,
+                       creator_id,created_at,updated_at,prd_task_id)
+                       VALUES(?,'prd_task',?,?,?,?,'ready',?,'ralph',?,?,?)""",
+                    (work_id, task.title, task.id, task.description, work_id,
+                     -task.priority, now, now, task.id),
+                )
+                self._db.execute(
+                    "INSERT OR REPLACE INTO ralph_tasks VALUES(?,?,?)",
+                    (task.id, work_id, digest),
+                )
+            # A changed prerequisite invalidates dependent completion too.
+            while True:
+                expanded = changed | {
+                    t.id for t in prd.tasks if changed.intersection(t.depends_on)
+                }
+                if expanded == changed:
+                    break
+                changed = expanded
+            for task in prd.tasks:
+                if task.id in changed:
+                    task.status = "pending"
+                    task.passes = 0
+                    task.note = "Task definition or prerequisite changed; verify coverage again."
+                blocked = any(prd.by_id(d).status != "completed" for d in task.depends_on)
+                status = "completed" if task.status == "completed" else (
+                    "blocked" if blocked else "ready"
+                )
+                self._db.execute(
+                    """UPDATE work_items SET state=?,owner_worker_id=NULL,lease_token=NULL,
+                       lease_expires_at=NULL,version=version+1,updated_at=? WHERE work_id=?""",
+                    (status, self._clock(), mapping[task.id]),
+                )
+                self._db.execute("DELETE FROM work_dependencies WHERE work_id=?", (mapping[task.id],))
+                self._db.executemany(
+                    "INSERT INTO work_dependencies VALUES(?,?)",
+                    [(mapping[task.id], mapping[d]) for d in task.depends_on],
+                )
+            current_ids = {task.id for task in prd.tasks}
+            for row in self._db.execute("SELECT task_id,work_id FROM ralph_tasks").fetchall():
+                if row["task_id"] not in current_ids:
+                    self._db.execute(
+                        "UPDATE work_items SET state='cancelled' WHERE work_id=?", (row["work_id"],)
+                    )
+                    self._db.execute("DELETE FROM ralph_tasks WHERE task_id=?", (row["task_id"],))
+        return mapping
+
+    def release_claims(self) -> None:
+        """Called only after all previous actors have stopped (or process recovery)."""
+        with self._lock, self._db:
+            self._db.execute(
+                """UPDATE work_items SET state='ready',owner_worker_id=NULL,lease_token=NULL,
+                   lease_expires_at=NULL,version=version+1 WHERE state IN ('claimed','running')"""
+            )
+
+    def owns_work(self, worker_id: str, work_id: str, token: str) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM work_items WHERE work_id=? AND owner_worker_id=? AND lease_token=? "
+            "AND lease_expires_at>=? AND state IN ('claimed','running')",
+            (work_id, worker_id, token, self._clock()),
+        ).fetchone() is not None
+
+    def link_evidence(self, evidence_id: str, work_id: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO evidence_links VALUES(?,?)", (evidence_id, work_id)
+            )
+
+    def task_evidence(self, task_id: str) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._db.execute(
+            "SELECT e.* FROM evidence e JOIN evidence_links l USING(evidence_id) "
+            "JOIN ralph_tasks t ON t.work_id=l.work_id WHERE t.task_id=? ORDER BY e.created_at",
+            (task_id,),
+        )]
+
+    def record_attempt(self, task_id: str, iteration: int, attempt: dict) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO ralph_attempts VALUES(?,?,?,?)",
+                (attempt["subagent_id"], task_id, iteration, json.dumps(attempt)),
+            )
+
+    def attempts(self) -> list[dict]:
+        return [json.loads(row[0]) for row in self._db.execute(
+            "SELECT document FROM ralph_attempts ORDER BY iteration,subagent_id"
+        )]
+
+    def task_definitions(self) -> dict[str, str]:
+        return {row["task_id"]: row["definition_hash"] for row in self._db.execute(
+            "SELECT task_id,definition_hash FROM ralph_tasks"
+        )}
+
+    def start_task(self, iteration: int, task_id: str, worker_id: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO ralph_task_runs VALUES(?,?,?)",
+                (iteration, task_id, worker_id),
+            )
+
+    def started_tasks(self, iteration: int) -> set[str]:
+        return {row[0] for row in self._db.execute(
+            "SELECT task_id FROM ralph_task_runs WHERE iteration=?", (iteration,)
+        )}
+
+    def link_finding(self, task_id: str, finding_id: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO ralph_finding_links VALUES(?,?)", (task_id, finding_id)
+            )
+
+    def task_findings(self, task_id: str) -> list[str]:
+        return [row[0] for row in self._db.execute(
+            "SELECT finding_id FROM ralph_finding_links WHERE task_id=?", (task_id,)
+        )]
 
     def _migrate(self) -> None:
         with self._lock, self._db:
@@ -172,11 +325,41 @@ class SwarmStore:
                     event_id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL,
                     actor_id TEXT, payload TEXT NOT NULL, created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS ralph_tasks(
+                    task_id TEXT PRIMARY KEY, work_id TEXT UNIQUE NOT NULL,
+                    definition_hash TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS evidence_links(
+                    evidence_id TEXT NOT NULL REFERENCES evidence(evidence_id),
+                    work_id TEXT NOT NULL REFERENCES work_items(work_id),
+                    PRIMARY KEY(evidence_id, work_id)
+                );
+                CREATE TABLE IF NOT EXISTS ralph_attempts(
+                    subagent_id TEXT PRIMARY KEY, task_id TEXT NOT NULL,
+                    iteration INTEGER NOT NULL, document TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ralph_task_runs(
+                    iteration INTEGER NOT NULL, task_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+                    PRIMARY KEY(iteration,task_id)
+                );
+                CREATE TABLE IF NOT EXISTS ralph_finding_links(
+                    task_id TEXT NOT NULL, finding_id TEXT NOT NULL,
+                    PRIMARY KEY(task_id,finding_id)
+                );
                 """
+            )
+            columns = {r["name"] for r in self._db.execute("PRAGMA table_info(work_items)")}
+            if "prd_task_id" not in columns:
+                self._db.execute("ALTER TABLE work_items ADD COLUMN prd_task_id TEXT")
+            self._db.execute(
+                "INSERT OR IGNORE INTO evidence_links SELECT evidence_id,work_id FROM evidence "
+                "WHERE work_id IN (SELECT work_id FROM work_items)"
             )
             row = self._db.execute("SELECT version FROM schema_meta LIMIT 1").fetchone()
             if row is None:
                 self._db.execute("INSERT INTO schema_meta(version) VALUES (?)", (SCHEMA_VERSION,))
+            elif row["version"] == 1:
+                self._db.execute("UPDATE schema_meta SET version=?", (SCHEMA_VERSION,))
             elif row["version"] != SCHEMA_VERSION:
                 raise RuntimeError(
                     f"unsupported swarm schema {row['version']}; expected {SCHEMA_VERSION}"
@@ -207,7 +390,7 @@ class SwarmStore:
             )
             self._db.execute(
                 """UPDATE finding_candidates SET state='retryable'
-                   WHERE state!='terminal'"""
+                   WHERE state!='terminal' OR verdict='pending'"""
             )
 
     def _event(self, kind: str, actor_id: str | None, payload: dict[str, Any]) -> int:
@@ -485,8 +668,11 @@ class SwarmStore:
     def create_work(
         self, creator_id: str, *, kind: str, title: str, target: str, hypothesis: str,
         priority: int = 0, dependency_ids: Iterable[str] = (), group_id: str | None = None,
+        prd_task_id: str | None = None,
     ) -> tuple[str, bool]:
         key, now = normalized_work_key(kind, target, hypothesis), self._clock()
+        if prd_task_id is not None:
+            key = f"{prd_task_id}:{key}"
         wid = "work_" + uuid.uuid4().hex[:12]
         deps = list(dict.fromkeys(dependency_ids))
         state = "blocked" if deps else "ready"
@@ -506,6 +692,9 @@ class SwarmStore:
             self._db.executemany(
                 "INSERT INTO work_dependencies VALUES(?,?)", [(wid, d) for d in deps]
             )
+            self._db.execute(
+                "UPDATE work_items SET prd_task_id=? WHERE work_id=?", (prd_task_id, wid)
+            )
             self._event(
                 "work_created", self._actor_for(creator_id),
                 {"work_id": wid, "state": state},
@@ -515,6 +704,7 @@ class SwarmStore:
     def _unblock_work(self) -> None:
         self._db.execute(
             """UPDATE work_items SET state='ready',updated_at=? WHERE state='blocked'
+               AND kind!='prd_task'
                AND NOT EXISTS (
                  SELECT 1 FROM work_dependencies d JOIN work_items p
                  ON p.work_id=d.dependency_id WHERE d.work_id=work_items.work_id
@@ -562,8 +752,8 @@ class SwarmStore:
             raise ValueError(f"unknown work action {action!r}")
         now, state = self._clock(), states[action]
         if action == "renew":
-            sql = "UPDATE work_items SET lease_expires_at=?,updated_at=? WHERE work_id=? AND owner_worker_id=? AND lease_token=?"
-            vals = (now + lease_seconds, now, work_id, worker_id, lease_token)
+            sql = "UPDATE work_items SET lease_expires_at=?,updated_at=? WHERE work_id=? AND owner_worker_id=? AND lease_token=? AND lease_expires_at>=? AND state IN ('claimed','running','blocked')"
+            vals = (now + lease_seconds, now, work_id, worker_id, lease_token, now)
         elif action == "release":
             sql = "UPDATE work_items SET state=?,owner_worker_id=NULL,lease_token=NULL,lease_expires_at=NULL,outcome=?,version=version+1,updated_at=? WHERE work_id=? AND owner_worker_id=? AND lease_token=?"
             vals = (state, outcome, now, work_id, worker_id, lease_token)
@@ -571,6 +761,11 @@ class SwarmStore:
             sql = "UPDATE work_items SET state=?,outcome=?,version=version+1,updated_at=? WHERE work_id=? AND owner_worker_id=? AND lease_token=?"
             vals = (state, outcome, now, work_id, worker_id, lease_token)
         with self._lock, self._db:
+            current = self._db.execute(
+                "SELECT lease_expires_at FROM work_items WHERE work_id=?", (work_id,)
+            ).fetchone()
+            if current is None or (current[0] is not None and current[0] < now):
+                return False
             cur = self._db.execute(sql, vals)
             if cur.rowcount:
                 self._event(
@@ -604,6 +799,11 @@ class SwarmStore:
                     {"evidence_id": eid, "work_id": work_id},
                 )
                 row = self._db.execute("SELECT * FROM evidence WHERE evidence_id=?", (eid,)).fetchone()
+            if work_id is not None:
+                self._db.execute(
+                    "INSERT OR IGNORE INTO evidence_links VALUES(?,?)",
+                    (row["evidence_id"], work_id),
+                )
         return EvidenceRecord(
             evidence_id=row["evidence_id"], producer_id=row["producer_id"], kind=row["kind"],
             target=row["target"], summary=row["summary"], content=row["content"],
@@ -614,8 +814,10 @@ class SwarmStore:
         self, viewer_id: str, *, evidence_id: str | None = None, work_id: str | None = None
     ) -> list[dict[str, Any]]:
         rows = self._db.execute(
-            "SELECT * FROM evidence WHERE (? IS NULL OR evidence_id=?) AND (? IS NULL OR work_id=?) ORDER BY created_at",
-            (evidence_id, evidence_id, work_id, work_id),
+            "SELECT * FROM evidence WHERE (? IS NULL OR evidence_id=?) AND "
+            "(? IS NULL OR work_id=? OR evidence_id IN "
+            "(SELECT evidence_id FROM evidence_links WHERE work_id=?)) ORDER BY created_at",
+            (evidence_id, evidence_id, work_id, work_id, work_id),
         ).fetchall()
         visible = []
         for r in rows:
@@ -708,9 +910,9 @@ class SwarmStore:
             raise ValueError(f"invalid validator verdict {verdict!r}")
         with self._lock, self._db:
             cur = self._db.execute(
-                """UPDATE finding_candidates SET state='terminal',verdict=?
+                """UPDATE finding_candidates SET state=?,verdict=?
                    WHERE candidate_id=? AND state!='terminal'""",
-                (verdict, candidate_id),
+                ("retryable" if verdict == "pending" else "terminal", verdict, candidate_id),
             )
             if cur.rowcount:
                 self._db.execute(

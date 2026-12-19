@@ -311,6 +311,15 @@
     "help": "Ralph: number of loop iterations (stops early when all PRD tasks complete). With --ralph-resume these are ADDITIONAL iterations on top of the prior run."
   },
   {
+    "key": "ralph_pass_timeout",
+    "flag": "--ralph-pass-timeout",
+    "label": "Swarm pass timeout (seconds)",
+    "type": "number",
+    "default": 3600,
+    "choices": [],
+    "help": "Ralph swarm: hard execution-pass timeout in seconds, including child drain."
+  },
+  {
     "key": "ralph_resume",
     "flag": "--ralph-resume",
     "label": "Ralph resume",

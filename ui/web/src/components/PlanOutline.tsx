@@ -8,6 +8,8 @@ type Task = {
   passes?: number;
   note?: string;
   epic_id?: string;
+  depends_on?: string[];
+  resource_keys?: string[];
 };
 export function PlanOutline({ plan }: { plan: Record<string, unknown> }) {
   const tasks = (Array.isArray(plan.tasks) ? plan.tasks : []) as Task[],
@@ -47,6 +49,12 @@ export function PlanOutline({ plan }: { plan: Record<string, unknown> }) {
           </div>
           <h3>{t.title}</h3>
           {t.description && <p>{t.description}</p>}
+          {Array.isArray(t.depends_on) && t.depends_on.length > 0 && (
+            <p className="field-help">Depends on: {t.depends_on.join(", ")}</p>
+          )}
+          {Array.isArray(t.resource_keys) && t.resource_keys.length > 0 && (
+            <p className="field-help">Shared resources: {t.resource_keys.join(", ")}</p>
+          )}
           <div className="task-criteria">
             <small>ACCEPTANCE CRITERIA</small>
             <p>{t.acceptanceCriteria || "No criteria recorded"}</p>
