@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 import uuid
@@ -9,7 +10,7 @@ import uuid
 import pytest
 
 
-IMAGE = "zero-sandbox:latest"
+IMAGE = os.environ.get("ZERO_NATIVE_IMAGE", "zero-sandbox:latest")
 
 
 def _image_exists() -> bool:
@@ -22,7 +23,7 @@ pytestmark = [
     pytest.mark.docker,
     pytest.mark.skipif(
         not _image_exists(),
-        reason="zero-sandbox:latest image not built — run `docker build -t zero-sandbox:latest -f docker/Dockerfile .`",
+        reason=f"{IMAGE} image not built — run `docker build -t {IMAGE} -f docker/Dockerfile .`",
     ),
 ]
 
