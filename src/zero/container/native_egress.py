@@ -14,6 +14,7 @@ import ipaddress
 import json
 import select
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -25,6 +26,7 @@ from urllib.parse import urlsplit
 from zero.orchestrator.frozen_scope import (
     FrozenScope, Origin, ScopeError, TargetDecision, parse_scope, target_origin,
 )
+from zero.container.native_tls import TargetTLSAuthority
 
 
 MAX_DATA = 64 * 1024
@@ -49,6 +51,23 @@ class GatewayEndpoint:
     def __post_init__(self) -> None:
         if not self.host or not 1 <= self.port <= 65535:
             raise ValueError("gateway endpoint requires a host and valid port")
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Verify the scoped hostname while connecting only to its pinned address."""
+
+    def __init__(self, origin: Origin, endpoint: GatewayEndpoint,
+                 context: ssl.SSLContext) -> None:
+        super().__init__(origin.host, origin.port, timeout=10, context=context)
+        self._endpoint = endpoint
+
+    def connect(self) -> None:
+        raw = socket.create_connection((self._endpoint.host, self._endpoint.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except BaseException:
+            raw.close()
+            raise
 
 
 class _GatewayHandler(BaseHTTPRequestHandler):
@@ -129,7 +148,33 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             body.extend(chunk)
         return bytes(body)
 
-    def _forward_headers(self, body: bytes) -> dict[str, str] | None:
+    def _target_url(self) -> str | None:
+        origin: Origin | None = getattr(self, "_tls_origin", None)
+        if origin is None:
+            return self.path
+        # Inside CONNECT, only origin-form HTTP/1.1 with the original
+        # authority is accepted. An absolute URL or second Host must not
+        # change the selected virtual host after the TLS handshake.
+        hosts = self.headers.get_all("Host", [])
+        if (not self.path.startswith("/") or self.path.startswith("//")
+                or "#" in self.path or len(hosts) != 1):
+            return None
+        try:
+            authority = urlsplit("https://" + hosts[0])
+            canonical = urlsplit(origin.url).netloc
+            short = (f"[{origin.host}]" if ":" in origin.host else origin.host)
+            accepted = {canonical} | ({short} if origin.port == 443 else set())
+            if (hosts[0] not in accepted or authority.path or authority.query
+                    or authority.fragment or authority.username is not None
+                    or authority.password is not None):
+                return None
+            if target_origin("https://" + hosts[0]) != origin:
+                return None
+        except (ScopeError, ValueError):
+            return None
+        return origin.url + self.path
+
+    def _forward_headers(self, body: bytes, url: str) -> dict[str, str] | None:
         nominated = {item.strip().lower()
                      for field in ("Connection", "Proxy-Connection")
                      for value in self.headers.get_all(field, [])
@@ -147,7 +192,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         # Route authorization canonicalizes the origin, so forward that same
         # authority. A DNS trailing dot or mixed-case URL may otherwise reach
         # a different virtual host on the pinned endpoint.
-        headers["host"] = urlsplit(target_origin(self.path).url).netloc
+        headers["host"] = urlsplit(target_origin(url).url).netloc
         if self.headers.get_all("Content-Length") or body or self.command in {"POST", "PUT", "PATCH"}:
             headers["content-length"] = str(len(body))
         return headers
@@ -155,22 +200,28 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     def _forward_http(self) -> None:
         server: ScopeGateway = self.server
         self.close_connection = True
-        endpoint = server.http_route(self.path)
-        server.observe(self.command, self.path, endpoint is not None)
+        url = self._target_url()
+        origin: Origin | None = getattr(self, "_tls_origin", None)
+        endpoint = (server.http_route(url) if origin is None else server.https_route(url)) if url else None
+        server.observe(self.command, url or self.path, endpoint is not None)
         if endpoint is None:
             self._deny()
             return
         body = self._request_body()
         if body is None:
             return
-        headers = self._forward_headers(body)
+        assert url is not None
+        headers = self._forward_headers(body, url)
         if headers is None:
             return
-        parts = urlsplit(self.path)
+        parts = urlsplit(url)
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
-        upstream = http.client.HTTPConnection(endpoint.host, endpoint.port, timeout=10)
+        upstream = (
+            http.client.HTTPConnection(endpoint.host, endpoint.port, timeout=10)
+            if origin is None else _PinnedHTTPSConnection(origin, endpoint, server.upstream_tls_context)
+        )
         upstream_socket: socket.socket | None = None
         try:
             # Connect first; closing the gateway may win while this dial waits.
@@ -223,6 +274,14 @@ class _GatewayHandler(BaseHTTPRequestHandler):
 
     def do_CONNECT(self) -> None:
         server: ScopeGateway = self.server
+        if getattr(self, "_tls_origin", None) is not None:
+            self._deny()
+            return
+        target_origin_ = server.target_tls_origin(self.path)
+        if target_origin_ is not None:
+            server.observe("CONNECT", self.path, True)
+            self._serve_target_tls(target_origin_)
+            return
         endpoint = server.connect_route(self.path)
         server.observe("CONNECT", self.path, endpoint is not None)
         if endpoint is None:
@@ -260,6 +319,44 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             server.unregister_tunnel(self.connection, upstream)
             upstream.close()
 
+    def _serve_target_tls(self, origin: Origin) -> None:
+        server: ScopeGateway = self.server
+        assert server.target_tls is not None
+        raw = self.connection
+        # wrap_socket takes ownership of the original descriptor. Keep a dup
+        # registered so gateway.close can interrupt even a stalled handshake.
+        monitor = raw.dup()
+        if not server.register_tunnel(monitor, monitor):
+            monitor.close()
+            return
+        self.close_connection = True
+        try:
+            self.send_response(200, "Connection Established")
+            self.end_headers()
+            self.wfile.flush()
+            clear_rfile, clear_wfile = self.rfile, self.wfile
+            raw.settimeout(10)
+            tls = server.target_tls.context(origin).wrap_socket(raw, server_side=True)
+            self.connection = tls
+            self.rfile = tls.makefile("rb", self.rbufsize)
+            self.wfile = tls.makefile("wb", self.wbufsize)
+            clear_rfile.close()
+            clear_wfile.close()
+            self._tls_origin = origin
+            self.close_connection = False
+            while not self.close_connection and not server.is_closing():
+                self.handle_one_request()
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.close_connection = True
+            server.unregister_tunnel(monitor, monitor)
+            try:
+                monitor.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            monitor.close()
+
     def _deny(self) -> None:
         self.close_connection = True
         body = b"egress denied"
@@ -287,6 +384,7 @@ class ScopeGateway(ThreadingHTTPServer):
         provider_routes: Mapping[Origin, GatewayEndpoint] | None = None,
         *,
         observer: DecisionObserver | None = None,
+        upstream_tls_context: ssl.SSLContext | None = None,
     ) -> None:
         raw = scope.snapshot_path.read_bytes()
         if (raw != scope.text.encode("utf-8")
@@ -306,14 +404,13 @@ class ScopeGateway(ThreadingHTTPServer):
             raise ScopeError("provider CONNECT route conflicts with scope")
         if set(providers) & set(target_routes):
             raise ScopeError("provider route must not override a scoped target route")
-        if any(origin.scheme == "https" for origin in target_routes):
-            # CONNECT exposes only the requested proxy authority. TLS SNI and
-            # HTTP Host can name another vhost on the same pinned endpoint.
-            raise ScopeError("HTTPS target routes need trusted TLS inspection")
         self.policy = scope.policy
         self.target_routes = dict(target_routes)
         self.provider_routes = providers
         self.observer = observer
+        https_origins = tuple(origin for origin in target_routes if origin.scheme == "https")
+        self.target_tls = TargetTLSAuthority(https_origins) if https_origins else None
+        self.upstream_tls_context = upstream_tls_context or ssl.create_default_context()
         self._thread: threading.Thread | None = None
         self._tunnels: set[socket.socket] = set()
         self._tunnels_lock = threading.Lock()
@@ -368,6 +465,30 @@ class ScopeGateway(ThreadingHTTPServer):
         except (ScopeError, ValueError):
             return None
 
+    def https_route(self, url: str) -> GatewayEndpoint | None:
+        try:
+            parts = urlsplit(url)
+            if (parts.scheme != "https" or self.policy.classify_target(url)
+                    != TargetDecision.ALLOWED):
+                return None
+            return self.target_routes.get(target_origin(url))
+        except (ScopeError, ValueError):
+            return None
+
+    def target_tls_origin(self, authority: str) -> Origin | None:
+        try:
+            parts = urlsplit("https://" + authority)
+            if (not parts.hostname or not parts.port or parts.path or parts.query
+                    or parts.fragment or parts.username is not None
+                    or parts.password is not None):
+                return None
+            origin = target_origin("https://" + authority)
+        except (ScopeError, ValueError):
+            return None
+        if authority != urlsplit(origin.url).netloc:
+            return None
+        return origin if origin in self.target_routes and origin.scheme == "https" else None
+
     def connect_route(self, authority: str) -> GatewayEndpoint | None:
         url = "https://" + authority
         try:
@@ -409,6 +530,8 @@ class ScopeGateway(ThreadingHTTPServer):
             self.shutdown()
             self._thread.join(timeout=5)
         self.server_close()
+        if self.target_tls is not None:
+            self.target_tls.close()
 
     def __enter__(self) -> ScopeGateway:
         return self.start()

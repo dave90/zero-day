@@ -47,9 +47,13 @@ continuation request fails that actor and leaves submitted findings pending.
 The run root must be new, private, and outside the engagement. The target route
 pins every allowed origin to a host-reachable IP and port; routes are checked
 before Codex starts. The Kali actors have no direct network and the host gateway
-enforces the frozen scope. All HTTPS target routes fail at preflight because an
-opaque CONNECT tunnel cannot verify the encrypted Host, SNI, or path. An HTTP alias or relay
-can change origin semantics, so it requires separate scope review before use.
+enforces the frozen scope. Target HTTPS uses a temporary certificate authority
+inside the actor, inspects SNI, Host, and path in the gateway, and verifies the
+upstream certificate while dialing the pinned IP. Opaque provider CONNECT
+remains a separate exception. An HTTP alias or relay can change origin semantics,
+so it requires separate scope review before use. Upstream certificates must
+chain to the host's trusted roots; untrusted local certificates fail the run's
+target request.
 
 `native-run` reports the run ID, scope digest, journal path, mode, pentester
 statuses, outcome, and any host findings. It does not replace the existing

@@ -124,28 +124,25 @@ uses a different spelling. An HTTP fixture test confirms that a sibling
 instance, an encoded traversal, and a redirect follow-up cause no out-of-scope
 upstream request.
 
-For a path-scoped **HTTPS** origin, `ScopeGateway` refuses `CONNECT` with 403.
-The gateway cannot see the path in an opaque TLS tunnel. This prevents an
-origin-wide tunnel from silently broadening an instance-only engagement, but
-it also means native curl and browser requests to the original HTTPS URL do
-not work yet. An HTTP alias that forwards to HTTPS can exercise the upstream
-instance, but it changes the browser origin. Cookies, same-origin checks,
-relative URLs, CSP, and client-side behavior can therefore differ from the
-original site. That alias is a limited validation fixture, not transparent
-path enforcement for the original URL.
+The candidate inspected **HTTPS** lane terminates target CONNECT with an
+ephemeral CA whose private key remains host-side. Native Kali curl and Chromium
+trust only its public certificate. The gateway rejects a mismatched SNI, Host,
+CONNECT authority, or decrypted path, dials only the pinned literal IP, and
+verifies the upstream certificate for the allowed hostname. Provider CONNECT
+remains a separate opaque exception. Local no-model Docker tests showed curl
+and Chromium reaching the allowed HTTPS instance path, while a sibling path,
+excluded private path, and another virtual host caused zero upstream requests.
+A redirect to the excluded virtual host was denied. The supervisor also staged
+the CA bundle and browser NSS trust in a real Kali container before a successful
+curl request. A read-only direct HTTPS GET to the exact supplied Gruyere
+instance returned 200; a different instance path returned 403.
 
-Native HTTPS support requires a separately proved TLS-inspecting gateway:
-terminate client TLS with a per-engagement CA trusted only by the actor's curl
-and browser, reject CONNECT/SNI/HTTP authority disagreements, classify every
-decrypted request path before forwarding to the pinned target IP, and verify
-the upstream certificate for the original hostname. The gateway must refuse
-HTTP versions and framing it cannot parse safely. Redirects and browser
-subrequests then pass through the same per-request check. A release test needs
-curl and Chromium against two synthetic HTTPS instance IDs, including
-redirects, JavaScript and iframe requests, altered Host/SNI, direct-network
-bypass attempts, and a normal trusted-certificate path. The current version 2
-rule and fail-closed CONNECT behavior are an enforcement guard, not that TLS
-implementation.
+An earlier HTTP alias validation changed the browser origin and was therefore
+limited evidence for the original HTTPS site. More release evidence is still
+needed for JavaScript and iframe requests, malformed HTTP framing, concurrent
+shutdown, direct-network bypass attempts, and full Codex action review on the
+new HTTPS route. Targets with an untrusted upstream certificate fail TLS
+verification; there is no operator-supplied CA configuration yet.
 
 `--network none` also prevents raw-socket tools from reaching the **allowed**
 fixture. Browser and proxy-aware HTTP tools work, but CLI tools that cannot use

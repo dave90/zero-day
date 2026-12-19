@@ -14,9 +14,6 @@ export function nativeRunError(config: Config, routes: string): string {
   }
   const parsed = pinnedRoutes(routes);
   if (!parsed.length) return "Add a pinned route for every allowed target origin.";
-  if (parsed.some((route) => /^https:\/\//i.test(route))) {
-    return "HTTPS target routes require trusted TLS inspection and are unavailable.";
-  }
   if (parsed.length > 32 || parsed.some((route) => route.length > 500)) {
     return "Use at most 32 pinned routes, each under 500 characters.";
   }
@@ -84,8 +81,8 @@ export function NativeRunSelector({
           />
           <p className="field-help">
             Include exactly the allowed origins from <code>zero-scope</code>.
-            Use a literal IP for each reachable endpoint. HTTPS target routes
-            require trusted TLS inspection and cannot run through this gateway.
+            Use a literal IP for each reachable endpoint. The gateway inspects
+            HTTPS target Host and path before forwarding to the pinned endpoint.
           </p>
           {error && <p className="native-run-error" role="status">{error}</p>}
         </div>

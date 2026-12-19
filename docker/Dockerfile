@@ -106,6 +106,11 @@ RUN npm ci --omit=dev --no-audit --no-fund --prefix /opt/zero-browser \
     && ln -s /opt/zero-browser/node_modules/.bin/codex /usr/local/bin/codex \
     && codex --version
 
+# Native HTTPS target interception installs an ephemeral CA only into the
+# actor's private browser NSS database at runtime. No CA key enters the image.
+RUN apt-get update && apt-get install -y --no-install-recommends libnss3-tools \
+    && rm -rf /var/lib/apt/lists/*
+
 # The old tool RPC server still starts as root; a future native actor launches
 # only its Playwright MCP process as this user. The trusted supervisor prepares
 # a writable /evidence mount before that process starts.

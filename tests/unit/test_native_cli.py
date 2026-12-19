@@ -60,10 +60,14 @@ def test_target_routes_require_exact_pinned_coverage(tmp_path):
 
 
 @pytest.mark.parametrize("version", [1, 2])
-def test_https_target_scope_fails_before_actor_start(tmp_path, version):
+def test_https_target_scope_requires_pinned_tls_inspection_route(tmp_path, version):
     scope = _scope(tmp_path, version=version, scheme="https")
-    with pytest.raises(NativeCLIError, match="opaque CONNECT"):
-        parse_target_routes(scope, ("https://fixture.test:8080=127.0.0.1:8080",))
+    route = "https://fixture.test:8080=127.0.0.1:8080"
+    assert parse_target_routes(scope, (route,)) == {
+        Origin("https", "fixture.test", 8080): GatewayEndpoint("127.0.0.1", 8080),
+    }
+    with pytest.raises(NativeCLIError, match="exactly cover"):
+        parse_target_routes(scope, ())
 
 
 def _settings(tmp_path: Path) -> NativeRunSettings:

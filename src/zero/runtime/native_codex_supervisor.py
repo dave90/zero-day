@@ -36,6 +36,8 @@ from zero.runtime.stdio_collector import RuntimeStdioCollector
 
 _REVIEW_SOCKET = "/tmp/zero-review/review.sock"
 _PROXY = "http://127.0.0.1:18080"
+_TARGET_CA = "/tmp/zero-target-ca.pem"
+_TARGET_CA_BUNDLE = "/tmp/zero-target-ca-bundle.pem"
 
 
 def _playwright_config(actor_id: str) -> str:
@@ -74,6 +76,17 @@ _READ_AUTH = (
     " raw=source.read(int(sys.argv[1])+1)\n"
     " assert len(raw)<=int(sys.argv[1])\n"
     " sys.stdout.buffer.write(raw)\n"
+)
+_STAGE_TARGET_CA = (
+    "import os,pathlib,sys\n"
+    "ca=sys.stdin.buffer.read(100000)\n"
+    "assert ca.startswith(b'-----BEGIN CERTIFICATE-----') and len(ca)<100000\n"
+    f"ca_path=pathlib.Path({_TARGET_CA!r})\n"
+    f"bundle_path=pathlib.Path({_TARGET_CA_BUNDLE!r})\n"
+    "system=pathlib.Path('/etc/ssl/certs/ca-certificates.crt').read_bytes()\n"
+    "for path,data in ((ca_path,ca),(bundle_path,system+b'\\n'+ca)):\n"
+    " fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o644)\n"
+    " with os.fdopen(fd,'wb') as output: output.write(data)\n"
 )
 _PROBE_ACCESS = (
     "import hashlib,os,pathlib,stat,sys\n"
@@ -229,6 +242,35 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             raise NativeSessionError("actor cannot read frozen scope or write work/evidence")
         self._actor_home_staged = True
 
+    async def _stage_target_ca(self) -> None:
+        if self._gateway is None or self._gateway.target_tls is None:
+            return
+        process = await asyncio.create_subprocess_exec(
+            "docker", "exec", "-i", "--user", "0:0", self.name,
+            "/usr/bin/python3", "-I", "-c", _STAGE_TARGET_CA,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(process.communicate(self._gateway.target_tls.ca_pem), 30)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            raise NativeSessionError("target CA staging timed out") from None
+        if process.returncode:
+            raise NativeSessionError("could not stage the scoped target CA")
+        nss_home = "/home/zero-browser/.pki/nssdb"
+        if await _docker(
+            "exec", "--user", "10001:10001", self.name,
+            "/bin/sh", "-c", (
+                f"mkdir -p {nss_home} && "
+                f"certutil -N --empty-password -d sql:{nss_home} && "
+                f"certutil -A -d sql:{nss_home} -n zero-native-target-ca "
+                f"-t 'C,,' -i {_TARGET_CA}"
+            ),
+        ):
+            raise NativeSessionError("could not trust the scoped target CA in Chromium")
+
     async def _checkpoint_codex_auth(self) -> None:
         """Read only auth.json from tmpfs into an atomic host-private checkpoint."""
         if not self._actor_home_staged or not self._container_started:
@@ -259,6 +301,14 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             "https_proxy": _PROXY, "http_proxy": _PROXY,
             "all_proxy": _PROXY, "no_proxy": "",
         }
+        if self._gateway is not None and self._gateway.target_tls is not None:
+            env.update({
+                "CURL_CA_BUNDLE": _TARGET_CA_BUNDLE,
+                "REQUESTS_CA_BUNDLE": _TARGET_CA_BUNDLE,
+                "SSL_CERT_FILE": _TARGET_CA_BUNDLE,
+                "GIT_SSL_CAINFO": _TARGET_CA_BUNDLE,
+                "NODE_EXTRA_CA_CERTS": _TARGET_CA,
+            })
         args = ["docker", "exec", "-i", "--user", "0:0", "-w", "/work"]
         for key, value in env.items():
             args.extend(("-e", f"{key}={value}"))
@@ -285,6 +335,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
                 raise NativeSessionError("Docker could not start the native Codex container")
             self._container_started = True
             await self._stage_actor_home()
+            await self._stage_target_ca()
             self._egress_relay = DockerExecEgressRelay(self.name, self._gateway)
             await asyncio.to_thread(self._egress_relay.start)
             binding = JournalReviewBinding(

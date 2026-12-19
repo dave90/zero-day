@@ -7,9 +7,9 @@ exercise. The test was limited to the supplied
 instance's home and `snippets.gtl?uid` endpoint. It did not log in or change
 target data.
 
-The current native gateway enforces HTTP origins and rejects HTTPS target
-routes because an opaque CONNECT tunnel cannot verify the encrypted Host, SNI,
-or request path. The opt-in test therefore ran a GET-only host
+At the first validation revision, the native gateway rejected HTTPS target
+routes because an opaque CONNECT tunnel could not verify the encrypted Host,
+SNI, or request path. The opt-in test therefore ran a GET-only host
 relay. Kali's only target route was `http://host.docker.internal:8080`;
 separate provider API routes kept Codex connected. The relay forwarded only
 the exact instance home and snippets paths over HTTPS. Another
@@ -64,3 +64,11 @@ the review gate, so it does not validate real-reviewer target approval or
 finding ability.
 The scratch run is retained at
 `/private/tmp/zero-gruyere-native-cli-3utj90yq`.
+
+The later inspected HTTPS gateway candidate made a separate read-only GET to
+the exact supplied instance **without** the HTTP alias. It pinned the resolved
+target IP, verified the upstream certificate for `google-gruyere.appspot.com`,
+and returned `200 OK`. A different instance path on the same origin returned
+403 at the gateway. This check used a direct HTTP client through the gateway;
+it did not run a Codex model turn or submit a finding. The local Kali curl and
+Chromium TLS tests passed separately against synthetic HTTPS fixtures.

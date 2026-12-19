@@ -631,7 +631,7 @@ describe("default first goal and creation actions", () => {
     });
     fillIdentity();
     fireEvent.change(screen.getByLabelText("Engagement context pentest.md"), {
-      target: { value: '# Scope\n```zero-scope\n{"version":1,"allow":["http://app.example:8080"],"exclude":[]}\n```' },
+      target: { value: '# Scope\n```zero-scope\n{"version":1,"allow":["https://app.example:443"],"exclude":[]}\n```' },
     });
     fireEvent.change(screen.getByLabelText("Run with"), {
       target: { value: "native_codex" },
@@ -644,13 +644,6 @@ describe("default first goal and creation actions", () => {
     fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
       target: { value: "https://app.example:443=127.0.0.1:443" },
     });
-    expect(screen.getByText(
-      "HTTPS target routes require trusted TLS inspection and are unavailable.",
-    )).toBeVisible();
-    expect(screen.getByRole("button", { name: "Create attack and run" })).toBeDisabled();
-    fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
-      target: { value: " http://app.example:8080=127.0.0.1:8080 \n" },
-    });
     fireEvent.click(screen.getByRole("button", { name: "Create attack and run" }));
     await waitFor(() => expect(created).toHaveBeenCalledOnce());
     const start = apiMock.mock.calls.find(
@@ -658,7 +651,7 @@ describe("default first goal and creation actions", () => {
     );
     expect(start?.[2]).toMatchObject({
       runtime: "native_codex",
-      target_routes: ["http://app.example:8080=127.0.0.1:8080"],
+      target_routes: ["https://app.example:443=127.0.0.1:443"],
       config: { backend: "codex", execution_mode: "a", swarm_size: 1,
                 ralph: false, container: true },
     });

@@ -7,9 +7,9 @@
     ```
 
 Version 1 entries name a scheme, host, and port and cover all paths. Version 2
-rules name an origin and a slash-terminated path prefix. A path-scoped HTTPS
-origin cannot be opened through an opaque CONNECT tunnel. The gateway refuses
-it until a trusted TLS inspection path exists. This module prepares a policy
+rules name an origin and a slash-terminated path prefix. HTTPS target traffic
+requires the trusted TLS-inspecting gateway; opaque CONNECT remains provider
+only. This module prepares a policy
 and host-owned snapshot; it does not enforce network access or change the
 existing runtime's advisory scope.
 """

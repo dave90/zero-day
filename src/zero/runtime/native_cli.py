@@ -104,10 +104,6 @@ def parse_target_routes(scope: FrozenScope, specs: tuple[str, ...]
                         ) -> dict[Origin, GatewayEndpoint]:
     """Require one pinned route per allowed origin before starting any model."""
     expected = set(scope.policy.allowed) - set(scope.policy.excluded)
-    if any(origin.scheme == "https" for origin in expected):
-        raise NativeCLIError(
-            "HTTPS target scope cannot run through opaque CONNECT; use a trusted TLS-aware route"
-        )
     routes: dict[Origin, GatewayEndpoint] = {}
     for spec in specs:
         origin, endpoint = _route(spec)
