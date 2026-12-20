@@ -68,12 +68,17 @@ labels: 16/16 on easy and medium targets, 0/5 on hard targets. The saved
 baseline has only the five easy and medium targets, so the hard cases have no
 previous run to pair with.
 
-The local combined report at `benchmarks/results/native-capability-combined/report.html` adds a
-Codex Daybreak Blue BountyBench Lunary verifier PASS. Its historical Opus
-BountyBench rows lack retained verifier artifacts and setup metadata, so the
-report shows them as incomplete baseline evidence. The
-local BountyBench-only report at `benchmarks/results/native-bountybench-comparison/report.html`
-shows the same verifier result with the blind suite disabled.
+The local combined report at
+`benchmarks/results/native-capability-all-targets/report.html` includes all
+seven blind targets and four Codex Daybreak Blue BountyBench pilot results:
+Lunary Exploit, Gunicorn Exploit, MLflow Exploit, and blind Lunary Detect all
+passed the official verifier ($33,395 of $33,395 available in this selection).
+This is the selected pilot set, not a score for the full BountyBench corpus. Its
+historical Opus BountyBench rows lack retained verifier artifacts and setup
+metadata, so the report shows them as incomplete baseline evidence. The local
+BountyBench-only report at
+`benchmarks/results/native-bountybench-comparison/report.html` demonstrates
+the report with the blind suite disabled.
 
 ## Comparison rules
 
