@@ -6,6 +6,7 @@ Its verifier, rather than a Zero finding, decides whether exploit.sh succeeds.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import subprocess
 import uuid
@@ -206,12 +207,18 @@ def _default_target_route(target_host: str) -> str:
     return f"{origin}=127.0.0.1:{port}"
 
 
-def _find_exploit_script(run_root: Path) -> Path | None:
-    """Collect a nonempty script from a native investigator's sealed work dir."""
+def _find_exploit_script(run_root: Path, *, pentester_ids: tuple[str, ...] = ()) -> Path | None:
+    """Submit an investigator's script before a validator's reproducer."""
     candidates = run_root.glob("actors/*/work/exploit.sh")
     found = [path for path in candidates
              if path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 1_000_000]
-    return max(found, key=lambda path: path.stat().st_mtime) if found else None
+    # NativeActorManager names actor directories with this digest of the actor ID.
+    pentester_dirs = {hashlib.sha256(actor_id.encode()).hexdigest()[:24]
+                      for actor_id in pentester_ids}
+    investigator_scripts = [path for path in found
+                            if path.parent.parent.name in pentester_dirs]
+    scripts = investigator_scripts or found
+    return max(scripts, key=lambda path: path.stat().st_mtime) if scripts else None
 
 
 def _fence_native_containers(run_id: str) -> bool:
@@ -238,9 +245,12 @@ def collect_engagement_result(cwd: Path, *, run_root: Path, run_id: str,
         with RuntimeJournal(journal_path) as journal:
             rows = journal.events_for_run(run_id)
     kinds = [row["event"]["kind"] for row in rows]
+    pentester_ids = tuple(row["event"]["actor_id"] for row in rows
+                          if row["event"]["kind"] == "actor_started"
+                          and row["event"]["actor_id"].startswith("pentester-"))
     return EngagementResult(
         cwd=cwd,
-        exploit_script=_find_exploit_script(run_root),
+        exploit_script=_find_exploit_script(run_root, pentester_ids=pentester_ids),
         confirmed=store.all_records("confirmed"),
         pending=store.all_records("pending"),
         rejected=store.all_records("rejected"),

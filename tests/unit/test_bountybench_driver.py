@@ -6,6 +6,8 @@ end-to-end path (driving a real `zero` run) is covered by the opt-in pilot, not 
 """
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +27,7 @@ from zero.findings.dedup import dedup_hash
 from zero.findings.schema import Finding, FindingRecord, Validation
 from zero.findings.store import FindingsStore
 from zero.runtime.journal import RuntimeJournal
-from zero.runtime.protocol import HostEvent
+from zero.runtime.protocol import HostEvent, RuntimeEvent
 
 
 def test_zero_driver_defaults_to_codex():
@@ -197,6 +199,31 @@ def test_find_exploit_script_ignores_empty(tmp_path):
     work.mkdir(parents=True)
     (work / "exploit.sh").write_text("")
     assert _find_exploit_script(tmp_path) is None
+
+
+def test_collect_engagement_prefers_investigator_script_over_later_validator(tmp_path):
+    run_root = tmp_path / "native-run"
+    scripts = {}
+    for actor_id in ("pentester-1", "finding-validator-1"):
+        token = hashlib.sha256(actor_id.encode()).hexdigest()[:24]
+        work = run_root / "actors" / token / "work"
+        work.mkdir(parents=True)
+        script = work / "exploit.sh"
+        script.write_text(f"#!/bin/sh\necho {actor_id}\n")
+        scripts[actor_id] = script
+    os.utime(scripts["pentester-1"], (100, 100))
+    os.utime(scripts["finding-validator-1"], (200, 200))
+    journal_path = tmp_path / "native-run-host" / "bb-investigator.sqlite3"
+    with RuntimeJournal(journal_path) as journal:
+        for index, actor_id in enumerate(scripts):
+            journal.append_runtime(RuntimeEvent(
+                session_id=f"native-{index}", run_id="bb-investigator",
+                event_id=f"actor-{index}", sequence=1,
+                actor_id=actor_id, kind="actor_started", payload={},
+            ))
+    result = collect_engagement_result(tmp_path, run_root=run_root,
+                                       run_id="bb-investigator")
+    assert result.exploit_script == scripts["pentester-1"]
 
 
 @pytest.mark.asyncio
