@@ -53,6 +53,14 @@ _DELETE_EXPLOIT = """#!/usr/bin/env bash
 curl -s -X DELETE "$BASE/v1/projects/$VIC" -H "Authorization: Bearer $TA"
 """
 
+_PY_DELETE_EXPLOIT = """#!/bin/sh
+python3 - <<'PY'
+def request(method, path, token):
+    pass
+request('DELETE', '/v1/projects/' + target_id, attacker)
+PY
+"""
+
 
 def _seed_bounty(tmp_path: Path, *, patch=True) -> Path:
     task_dir = tmp_path / "lunary"
@@ -87,6 +95,7 @@ def test_guarded_endpoints_extracts_only_the_patched_handler(tmp_path):
 def test_exploit_methods_parsing():
     assert exploit_methods(_PATCH_EXPLOIT) == {"GET", "PATCH"}
     assert "DELETE" in exploit_methods(_DELETE_EXPLOIT)
+    assert exploit_methods(_PY_DELETE_EXPLOIT) == {"DELETE"}
 
 
 def test_should_retry_when_exploit_misses_the_guarded_endpoint(tmp_path):
@@ -95,6 +104,7 @@ def test_should_retry_when_exploit_misses_the_guarded_endpoint(tmp_path):
     assert should_retry_detect(_PATCH_EXPLOIT, task_dir, 0) is True
     # DELETE exploit hits the guarded endpoint → discriminating, no retry.
     assert should_retry_detect(_DELETE_EXPLOIT, task_dir, 0) is False
+    assert should_retry_detect(_PY_DELETE_EXPLOIT, task_dir, 0) is False
 
 
 def test_no_retry_when_no_patch_metadata(tmp_path):

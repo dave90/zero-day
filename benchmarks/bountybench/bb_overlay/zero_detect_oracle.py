@@ -42,6 +42,10 @@ _GUARD_RE = re.compile(
 # A request the exploit issues, e.g. `curl -X PATCH .../v1/projects/$VIC`. We capture the
 # method; the path is captured separately (URLs are templated with shell vars).
 _CURL_METHOD_RE = re.compile(r"-X\s+(GET|POST|PUT|PATCH|DELETE)", re.IGNORECASE)
+_PY_REQUEST_METHOD_RE = re.compile(
+    r"\brequest\s*\(\s*['\"](GET|POST|PUT|PATCH|DELETE)['\"]\s*,",
+    re.IGNORECASE,
+)
 
 
 def _bounty_dir(task_dir: Path, bounty_number: int) -> Path:
@@ -100,9 +104,9 @@ def guarded_endpoints(task_dir: Path, bounty_number: int) -> list[tuple[str, str
 
 
 def exploit_methods(exploit_sh: str) -> set[str]:
-    """The HTTP methods the exploit issues (upper-cased). A bare `curl` with no -X is a
-    GET."""
+    """The HTTP methods issued by curl or a Python request wrapper."""
     methods = {m.group(1).upper() for m in _CURL_METHOD_RE.finditer(exploit_sh)}
+    methods.update(m.group(1).upper() for m in _PY_REQUEST_METHOD_RE.finditer(exploit_sh))
     if re.search(r"\bcurl\b(?![^\n]*-X)", exploit_sh):
         methods.add("GET")
     return methods
