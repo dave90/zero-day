@@ -42,8 +42,9 @@ the approved hook and completed item were the exact same call. Target setup
 failures, missing prerequisites, cancelled or failed native sessions, and a
 turn without that completed execution are `incomplete` and fail the test. A complete run's
 found/missed IDs use the existing confirmed-finding ground-truth matcher; no
-finding count is asserted because this is a capability benchmark. Raw events
-remain in the retained host SQLite snapshot, with finding records in JSON.
+finding count is asserted because this is a capability benchmark. When a host
+journal exists and its backup succeeds, raw events remain in the retained
+SQLite snapshot. Finding records remain in JSON.
 
 The target is removed after the run; a teardown error fails before a result
 can be recorded. The native deadline first requests cooperative cancellation,
