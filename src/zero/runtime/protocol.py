@@ -176,7 +176,9 @@ class HostEvent:
                         "candidate_event_ids", "source_command_id",
                         "timeout_cutoff_position", "reason",
                     }
-                    or self.payload["reason"] != "lead_timeout"
+                    or self.payload["reason"] not in {
+                        "lead_timeout", "pentester_timeout",
+                    }
                     or type(self.payload["timeout_cutoff_position"]) is not int
                     or self.payload["timeout_cutoff_position"] < 0
                     or not isinstance(candidates, list) or not candidates

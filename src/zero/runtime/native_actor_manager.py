@@ -323,23 +323,23 @@ class NativeActorManager:
                     state.status = "closed"
             return event
 
-    def seal_lead_timeout_handoff(self, actor_id: str, turn_id: str, *,
-                                  max_candidates: int) -> tuple[FindingRecord, ...]:
-        """Preserve acknowledged claims after a timed-out lead is fully removed.
+    def seal_timeout_handoff(self, actor_id: str, turn_id: str, *,
+                             max_candidates: int) -> tuple[FindingRecord, ...]:
+        """Preserve acknowledged claims after a timed-out investigator is removed.
 
         A timeout is not a completed investigation. The host seal only lets a
-        distinct Finding Validator examine these pending claims; callers must
-        still report the overall run as incomplete.
+        distinct Finding Validator examine claims acknowledged before the wait
+        timed out; the caller still reports the actor's incomplete turn.
         """
         if type(max_candidates) is not int or not 1 <= max_candidates <= 100:
             raise NativeActorManagerError("invalid timeout handoff candidate limit")
         state = self._state(actor_id)
-        if (state.handle.role != "lead" or state.status != "closed"
+        if (state.handle.role not in {"lead", "pentester"} or state.status != "closed"
                 or turn_id not in state.turn_commands
                 or turn_id not in state.timed_out_turns
                 or turn_id in state.completed_turns
                 or turn_id in state.cancelled_turns):
-            raise NativeActorManagerError("lead timeout handoff needs a closed incomplete turn")
+            raise NativeActorManagerError("timeout handoff needs a closed incomplete turn")
         cutoff = state.timed_out_turns[turn_id]
         rows = self.journal.events_after(state.handle.session_id)
         terminals = [row for row in rows if row["origin"] == "runtime"
@@ -351,7 +351,7 @@ class NativeActorManager:
                or row["event"]["payload"].get("status") != "cancelled"
                or row["event"]["payload"].get("command_id")
                    != state.turn_commands[turn_id] for row in terminals):
-            raise NativeActorManagerError("lead turn had a terminal event before timeout")
+            raise NativeActorManagerError("actor turn had a terminal event before timeout")
         candidate_positions = {
             row["event"]["event_id"]: row["position"] for row in rows
             if row["origin"] == "runtime"
@@ -377,7 +377,7 @@ class NativeActorManager:
                     "candidate_event_ids": [record.source_event_id for record in records],
                     "source_command_id": state.turn_commands[turn_id],
                     "timeout_cutoff_position": cutoff,
-                    "reason": "lead_timeout",
+                    "reason": f"{state.handle.role}_timeout",
                 },
             ))
         return records
@@ -439,6 +439,8 @@ class NativeActorManager:
                         and row["event"]["run_id"] == self.run_id
                         and row["event"]["actor_id"] == candidate_actor_id
                         and row["event"]["turn_id"] == candidate_turn
+                        and row["event"]["payload"].get("reason")
+                            == f"{candidate_state.handle.role}_timeout"
                         and row["event"]["payload"].get("source_command_id")
                             == candidate_state.turn_commands.get(candidate_turn)
                         and row["event"]["payload"].get("timeout_cutoff_position", -1)

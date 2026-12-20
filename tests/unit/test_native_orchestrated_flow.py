@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from zero.findings.schema import Finding
+from zero.findings.schema import Finding, Validation
 from zero.findings.store import FindingsStore
+from zero.runtime.native_actor_manager import NativeActorManagerError
 from zero.runtime.native_orchestrated_flow import (
     NativeDispatchPlanError,
     NativeOrchestratedFlow,
@@ -396,30 +397,54 @@ async def test_failed_peer_does_not_cancel_earlier_completed_turn_validation(tmp
         journal.close()
 
 
-async def test_peer_wait_timeout_keeps_completed_investigation_and_pending_timeout_claim(
+async def test_peer_wait_timeout_seals_xss_and_rejects_post_cutoff_claim(
     tmp_path: Path, monkeypatch,
 ):
     manager, journal, engagement = _manager(tmp_path, {
         "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
-        "pentester-1": _Plan(candidates=1),
+        "pentester-1": _Plan(),
         "pentester-2": _Plan(),
         "finding-validator-1": _Plan(texts=(VALIDATION,)),
+        "finding-validator-2": _Plan(texts=(VALIDATION,)),
     }, max_concurrent=2)
     original_wait = _Supervisor.wait_turn
+    original_close = _Supervisor.close
 
     async def timeout_after_unfinished_claim(self, turn_id, *, timeout=30):
+        if self.actor_id == "pentester-1":
+            finding = Finding(
+                title="Login SQL injection", summary="Quoted input changed login query",
+                endpoint="/login", method="POST", cwe="CWE-89",
+                payload_shape="quote in username", evidence="Response changed with quote",
+            )
+            self._emit("candidate_finding", turn_id,
+                       {"finding": finding.model_dump(mode="json")}, 0)
         if self.actor_id == "pentester-2":
             finding = Finding(
-                title="Unfinished peer claim", summary="Unverified response difference",
-                endpoint="/profile", method="GET", cwe="CWE-639",
-                payload_shape="profile", evidence="Peer did not finish the turn",
+                title="Reflected search XSS", summary="Search reflected a marker",
+                endpoint="/search", method="GET", cwe="CWE-79",
+                payload_shape="search marker", evidence="Marker reflected in HTML",
             )
             self._emit("candidate_finding", turn_id,
                        {"finding": finding.model_dump(mode="json")}, 0)
             raise NativeSessionTimeout("pentester wait timed out")
         return await original_wait(self, turn_id, timeout=timeout)
 
+    async def teardown_after_timeout(self):
+        if self.actor_id == "pentester-2":
+            late = Finding(
+                title="Late forged search claim", summary="Arrived during teardown",
+                endpoint="/late-search", method="GET", cwe="CWE-79",
+                payload_shape="late marker", evidence="After the timeout cutoff",
+            )
+            self._emit("candidate_finding", "pentest-2",
+                       {"finding": late.model_dump(mode="json")}, 99)
+            self._emit("actor_finished", "pentest-2",
+                       {"status": "cancelled", "command_id": self.command.command_id}, 1)
+        await original_close(self)
+
     monkeypatch.setattr(_Supervisor, "wait_turn", timeout_after_unfinished_claim)
+    monkeypatch.setattr(_Supervisor, "close", teardown_after_timeout)
     try:
         result = await NativeOrchestratedFlow(manager, max_pentesters=2).run("Investigate")
         assert result.outcome == "candidates" and result.lead_status == "completed"
@@ -428,17 +453,139 @@ async def test_peer_wait_timeout_keeps_completed_investigation_and_pending_timeo
         ]
         assert "pentester-2: NativeTurnTimeout" in result.error
         assert "timed out during wait" in result.error
-        assert len(result.records) == 2 and len(result.attempts) == 1
-        completed = next(record for record in result.records
-                         if record.submitted_by == "pentester-1")
-        unfinished = next(record for record in result.records
-                          if record.submitted_by == "pentester-2")
-        assert completed.validation is not None and result.attempts[0].outcome == "confirmed"
-        assert unfinished.validation is None
+        assert len(result.records) == 3 and len(result.attempts) == 2
+        sql = next(record for record in result.records if record.finding.cwe == "CWE-89")
+        xss = next(record for record in result.records
+                   if record.finding.title == "Reflected search XSS")
+        late = next(record for record in result.records
+                    if record.finding.title == "Late forged search claim")
+        assert sql.validation is not None and xss.validation is not None
+        assert {attempt.outcome for attempt in result.attempts} == {"confirmed"}
+        assert late.validation is None
+        rows = journal.events_for_run(manager.run_id)
+        handoff = next(row for row in rows if row["event"]["kind"] == "candidate_handoff")
+        assert handoff["event"]["payload"]["reason"] == "pentester_timeout"
+        assert handoff["event"]["payload"]["candidate_event_ids"] == [xss.source_event_id]
+        late_position = next(row["position"] for row in rows
+                             if row["event"]["kind"] == "candidate_finding"
+                             and row["event"]["event_id"] == late.source_event_id)
+        assert handoff["event"]["payload"]["timeout_cutoff_position"] < late_position
+        validator_terminal = next(row["position"] for row in rows
+                                  if row["event"]["kind"] == "actor_finished"
+                                  and row["event"]["actor_id"] == xss.validated_by)
+        assert handoff["position"] < validator_terminal
+        with pytest.raises(NativeActorManagerError, match="completed manager actor turn"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="pentester-2", candidate_event_id=late.source_event_id,
+                validator_actor_id=xss.validated_by,
+                validator_turn_id=xss.validator_turn_id,
+                validation=Validation.model_validate(json.loads(VALIDATION)["validation"]),
+            )
         store = FindingsStore(engagement / ".pentest" / "findings")
-        assert len(store.all_records("confirmed")) == 1
+        assert len(store.all_records("confirmed")) == 2
         assert len(store.all_records("pending")) == 1
         assert manager.active_count == 0
+    finally:
+        journal.close()
+
+
+@pytest.mark.parametrize("unsafe_case", [
+    "operator_cancel", "pre_cutoff_terminal", "teardown_failure",
+])
+async def test_pentester_timeout_handoff_requires_safe_teardown_and_cutoff(
+    tmp_path: Path, monkeypatch, unsafe_case: str,
+):
+    manager, journal, engagement = _manager(tmp_path, {
+        "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
+        "pentester-1": _Plan(),
+        "pentester-2": _Plan(),
+    }, max_concurrent=2)
+    original_wait = _Supervisor.wait_turn
+    original_close = _Supervisor.close
+    flow = NativeOrchestratedFlow(manager, max_pentesters=2)
+
+    async def unsafe_wait(self, turn_id, *, timeout=30):
+        if self.actor_id != "pentester-2":
+            return await original_wait(self, turn_id, timeout=timeout)
+        finding = Finding(
+            title="Unfinished timeout claim", summary="Observed before timeout",
+            endpoint="/unfinished", method="GET", cwe="CWE-79",
+            payload_shape="marker", evidence="Response captured before timeout",
+        )
+        self._emit("candidate_finding", turn_id,
+                   {"finding": finding.model_dump(mode="json")}, 0)
+        if unsafe_case == "operator_cancel":
+            flow.request_cancel()
+        if unsafe_case == "pre_cutoff_terminal":
+            self._emit("actor_finished", turn_id,
+                       {"status": "completed", "command_id": self.command.command_id}, 0)
+        raise NativeSessionTimeout("pentester wait timed out")
+
+    async def unsafe_close(self):
+        if self.actor_id == "pentester-2" and unsafe_case == "teardown_failure":
+            raise RuntimeError("container removal failed")
+        await original_close(self)
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", unsafe_wait)
+    monkeypatch.setattr(_Supervisor, "close", unsafe_close)
+    try:
+        result = await flow.run("Investigate")
+        assert result.outcome == ("cancelled" if unsafe_case == "operator_cancel" else "failed")
+        assert len(result.records) == 1 and result.records[0].validation is None
+        assert result.attempts == ()
+        assert not any(row["event"]["kind"] == "candidate_handoff"
+                       for row in journal.events_for_run(manager.run_id))
+        assert len(FindingsStore(engagement / ".pentest" / "findings")
+                   .all_records("pending")) == 1
+        if unsafe_case == "pre_cutoff_terminal":
+            assert "timeout handoff failed" in result.error
+        if unsafe_case == "teardown_failure":
+            assert "container removal failed" in result.error
+    finally:
+        journal.close()
+
+
+async def test_pentester_timeout_seals_later_category_before_validation_cap(
+    tmp_path: Path, monkeypatch,
+):
+    plans = {
+        "lead": _Plan(texts=(_plan("Check order", "Check search"),)),
+        "pentester-1": _Plan(),
+        "pentester-2": _Plan(),
+        **{f"finding-validator-{index}": _Plan(texts=(VALIDATION,))
+           for index in range(1, 7)},
+    }
+    manager, journal, _engagement = _manager(tmp_path, plans, max_concurrent=3)
+    original_wait = _Supervisor.wait_turn
+
+    async def timeout_after_eight_claims(self, turn_id, *, timeout=30):
+        if self.actor_id != "pentester-2":
+            return await original_wait(self, turn_id, timeout=timeout)
+        for index in range(8):
+            finding = Finding(
+                title=f"Candidate {index}", summary="Observed response difference",
+                endpoint=f"/route/{index}", method="GET",
+                cwe="CWE-79" if index == 7 else "CWE-89",
+                payload_shape=f"shape-{index}", evidence="Captured request and response",
+            )
+            self._emit("candidate_finding", turn_id,
+                       {"finding": finding.model_dump(mode="json")}, index)
+        raise NativeSessionTimeout("pentester wait timed out")
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", timeout_after_eight_claims)
+    try:
+        result = await NativeOrchestratedFlow(
+            manager, max_pentesters=2, max_validations=6,
+        ).run("Investigate")
+        assert result.outcome == "candidates"
+        assert result.pentesters[1].status == "timed_out"
+        assert len(result.records) == 8 and len(result.attempts) == 6
+        xss = next(record for record in result.records if record.finding.cwe == "CWE-79")
+        assert xss.validation is not None
+        handoff = next(row["event"] for row in journal.events_for_run(manager.run_id)
+                       if row["event"]["kind"] == "candidate_handoff")
+        assert len(handoff["payload"]["candidate_event_ids"]) == 8
+        assert xss.source_event_id in handoff["payload"]["candidate_event_ids"]
     finally:
         journal.close()
 

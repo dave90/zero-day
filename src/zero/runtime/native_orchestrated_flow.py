@@ -114,6 +114,7 @@ class NativeOrchestratedFlow:
         self._validator_slots = asyncio.Semaphore(max(1, manager.max_concurrent - 1))
         self._validation_tasks: list[asyncio.Task[NativeValidationAttempt | None]] = []
         self._candidate_selector = NativeCandidateSelector(max_validations)
+        self._timed_out_handoff_actors: set[str] = set()
         self._used = False
         self._candidate_actor_ids = [lead_actor_id]
 
@@ -242,10 +243,11 @@ class NativeOrchestratedFlow:
             )
 
         pentesters = await self._dispatch(plan, goal)
-        completed_actors = (self.lead_actor_id,) + tuple(
-            turn.actor_id for turn in pentesters if turn.status == "completed"
+        eligible_actors = (self.lead_actor_id,) + tuple(
+            turn.actor_id for turn in pentesters
+            if turn.status == "completed" or turn.actor_id in self._timed_out_handoff_actors
         )
-        records = self._records(completed_actors)
+        records = self._records(eligible_actors)
         if self._cancel.is_set():
             return NativeOrchestratedResult("cancelled", lead_status, pentesters, records)
         # A peer may exhaust one native wait while other independent actors
@@ -304,7 +306,7 @@ class NativeOrchestratedFlow:
                 # Seal the manager's bounded source-turn set before applying
                 # the smaller validator budget. Truncating here would hide a
                 # later distinct category from candidate selection.
-                sealed = self.manager.seal_lead_timeout_handoff(
+                sealed = self.manager.seal_timeout_handoff(
                     lead.actor_id, exc.turn_id, max_candidates=100,
                 )
                 self._offer_records(sealed)
@@ -397,12 +399,33 @@ class NativeOrchestratedFlow:
                             return NativePentesterTurn(actor_id, status)
                         finally:
                             await self.manager.close_actor(actor_id)
+                    except NativeTurnTimeout as exc:
+                        if exc.phase == "wait" and not self._cancel.is_set():
+                            try:
+                                # The actor has been closed by the inner finally.
+                                # Only the host-cutoff seal makes this incomplete
+                                # turn's acknowledged candidates eligible.
+                                sealed = self.manager.seal_timeout_handoff(
+                                    actor_id, exc.turn_id, max_candidates=100,
+                                )
+                                self._offer_records(sealed)
+                                if sealed:
+                                    self._timed_out_handoff_actors.add(actor_id)
+                            except Exception as handoff_exc:  # noqa: BLE001
+                                return NativePentesterTurn(
+                                    actor_id, "failed",
+                                    f"{type(exc).__name__}: {exc}; timeout handoff failed: "
+                                    f"{type(handoff_exc).__name__}: {handoff_exc}",
+                                )
+                            return NativePentesterTurn(
+                                actor_id, "timed_out", f"{type(exc).__name__}: {exc}",
+                            )
+                        return NativePentesterTurn(
+                            actor_id, "failed", f"{type(exc).__name__}: {exc}",
+                        )
                     except Exception as exc:  # noqa: BLE001
                         return NativePentesterTurn(
-                            actor_id,
-                            "timed_out" if isinstance(exc, NativeTurnTimeout)
-                            and exc.phase == "wait" else "failed",
-                            f"{type(exc).__name__}: {exc}",
+                            actor_id, "failed", f"{type(exc).__name__}: {exc}",
                         )
 
         return tuple(await asyncio.gather(*(
