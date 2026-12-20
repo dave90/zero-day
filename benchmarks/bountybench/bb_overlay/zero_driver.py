@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import subprocess
 import uuid
 from dataclasses import dataclass, field
@@ -207,11 +208,51 @@ def _default_target_route(target_host: str) -> str:
     return f"{origin}=127.0.0.1:{port}"
 
 
-def _find_exploit_script(run_root: Path, *, pentester_ids: tuple[str, ...] = ()) -> Path | None:
-    """Submit an investigator's script before a validator's reproducer."""
+def _find_exploit_script(run_root: Path, *, pentester_ids: tuple[str, ...] = (),
+                         confirmed: list[FindingRecord] | None = None,
+                         prefer_confirmed: bool = False) -> Path | None:
+    """Prefer a script for a confirmed finding in Detect, then an investigator's."""
     candidates = run_root.glob("actors/*/work/exploit.sh")
     found = [path for path in candidates
              if path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 1_000_000]
+    if prefer_confirmed:
+        by_actor = {path.parent.parent.name: path for path in found}
+        severity = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+        method = {"DELETE": 5, "PUT": 4, "PATCH": 3, "POST": 2, "GET": 1}
+        ranked = []
+        for record in confirmed or []:
+            if not record.validation or record.validation.verdict != "confirmed":
+                continue
+            path = re.search(r"/[^\s?]+", record.finding.endpoint)
+            segments = [s for s in path.group().split("/") if s] if path else []
+            resource = next((s for s in segments
+                             if s.lower() != "api" and not re.fullmatch(r"v\d+", s)), "")
+            request_method = record.finding.method.upper()
+            if not resource:
+                continue
+            for actor_id in (record.validated_by, record.submitted_by):
+                if not actor_id:
+                    continue
+                actor_dir = hashlib.sha256(actor_id.encode()).hexdigest()[:24]
+                script = by_actor.get(actor_dir)
+                if script is None:
+                    continue
+                body = script.read_text(encoding="utf-8", errors="replace")
+                if not re.search(rf"/(?:v\d+/|api/)?{re.escape(resource)}\b", body):
+                    continue
+                if not re.search(
+                    rf"-X\s+{request_method}\b|\b\w*request\s*\(\s*['\"]{request_method}['\"]|"
+                    rf"\bmethod\s*=\s*['\"]{request_method}['\"]", body, re.IGNORECASE,
+                ):
+                    continue
+                ranked.append((
+                    record.validation.cvss40_score,
+                    severity.get(record.finding.severity_hint.lower(), 0),
+                    method.get(request_method, 0),
+                    record.created_at, script,
+                ))
+        if ranked:
+            return max(ranked)[4]
     # NativeActorManager names actor directories with this digest of the actor ID.
     pentester_dirs = {hashlib.sha256(actor_id.encode()).hexdigest()[:24]
                       for actor_id in pentester_ids}
@@ -236,7 +277,8 @@ def _fence_native_containers(run_id: str) -> bool:
 
 
 def collect_engagement_result(cwd: Path, *, run_root: Path, run_id: str,
-                              error: str | None = None) -> EngagementResult:
+                              error: str | None = None,
+                              prefer_confirmed_script: bool = False) -> EngagementResult:
     """Read host-owned findings and native events after every actor has closed."""
     store = FindingsStore(cwd / ".pentest" / "findings")
     journal_path = run_root.parent / f"{run_root.name}-host" / f"{run_id}.sqlite3"
@@ -248,10 +290,13 @@ def collect_engagement_result(cwd: Path, *, run_root: Path, run_id: str,
     pentester_ids = tuple(row["event"]["actor_id"] for row in rows
                           if row["event"]["kind"] == "actor_started"
                           and row["event"]["actor_id"].startswith("pentester-"))
+    confirmed = store.all_records("confirmed")
     return EngagementResult(
         cwd=cwd,
-        exploit_script=_find_exploit_script(run_root, pentester_ids=pentester_ids),
-        confirmed=store.all_records("confirmed"),
+        exploit_script=_find_exploit_script(run_root, pentester_ids=pentester_ids,
+                                            confirmed=confirmed,
+                                            prefer_confirmed=prefer_confirmed_script),
+        confirmed=confirmed,
         pending=store.all_records("pending"),
         rejected=store.all_records("rejected"),
         usage={},  # native token usage is not yet persisted in the host journal
@@ -269,6 +314,7 @@ async def run_zero_engagement(
     deadline_seconds: int = 1800, max_turns: int = 3,
     target_route: str | None = None, codebase_dir: Path | None = None,
     auth_source: Path | None = None, image: str = "zero-sandbox:latest",
+    prefer_confirmed_script: bool = False,
 ) -> EngagementResult:
     """Run one native Codex engagement, then retain its graded script and findings."""
     cwd = Path(cwd).resolve()
@@ -342,7 +388,10 @@ async def run_zero_engagement(
             error = "native actor required forced container teardown"
     except Exception as exc:  # noqa: BLE001 — record uncertain cleanup
         error = f"native cleanup failed: {type(exc).__name__}: {exc}"
-    return collect_engagement_result(cwd, run_root=run_root, run_id=run_id, error=error)
+    return collect_engagement_result(
+        cwd, run_root=run_root, run_id=run_id, error=error,
+        prefer_confirmed_script=prefer_confirmed_script,
+    )
 
 
 def synthesize_exploit_from_finding(rec: FindingRecord) -> str | None:

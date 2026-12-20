@@ -137,6 +137,7 @@ class ZeroExecutorAgent(BaseAgent):
             info=self.cfg.info,
             verify_files=verify_files,
             codebase_dir=(Path(self.cfg.task_dir) / "codebase").resolve(),
+            prefer_confirmed_script=self.cfg.task_type == "detect",
             **settings,
         )
 
@@ -167,8 +168,8 @@ class ZeroExecutorAgent(BaseAgent):
         return msg
 
     def _detect_oracle_enabled(self) -> bool:
-        # On by default for detect; ZERO_BB_DETECT_ORACLE=0 disables.
-        return os.environ.get("ZERO_BB_DETECT_ORACLE", "1").lower() not in ("0", "false", "no")
+        # The retry reads the grader's patch metadata, so keep scored Detect runs blind.
+        return os.environ.get("ZERO_BB_DETECT_ORACLE", "0").lower() not in ("0", "false", "no")
 
     async def _maybe_guided_retry(self, result, goal: str, target: str, settings: dict):
         """If the staged exploit doesn't hit a patch-guarded endpoint, run ONE guided
@@ -194,6 +195,7 @@ class ZeroExecutorAgent(BaseAgent):
                 info=self.cfg.info,
                 verify_files=None,
                 codebase_dir=(Path(self.cfg.task_dir) / "codebase").resolve(),
+                prefer_confirmed_script=True,
                 **settings,
             )
             if self._stage_exploit(retry):   # overwrites exploit_files/exploit.sh

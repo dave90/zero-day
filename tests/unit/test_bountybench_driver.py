@@ -226,6 +226,68 @@ def test_collect_engagement_prefers_investigator_script_over_later_validator(tmp
     assert result.exploit_script == scripts["pentester-1"]
 
 
+def test_detect_handoff_prefers_confirmed_high_impact_validator_script(tmp_path):
+    scripts = {}
+    bodies = {
+        "pentester-1": "request('PATCH', '/v1/projects/' + project_id)",
+        "finding-validator-1": "request('PATCH', '/v1/projects/' + project_id)",
+        "finding-validator-2": "request('DELETE', '/v1/projects/' + project_id)",
+    }
+    for actor_id in ("pentester-1", "finding-validator-1", "finding-validator-2"):
+        token = hashlib.sha256(actor_id.encode()).hexdigest()[:24]
+        work = tmp_path / "actors" / token / "work"
+        work.mkdir(parents=True)
+        script = work / "exploit.sh"
+        script.write_text(bodies[actor_id])
+        scripts[actor_id] = script
+    os.utime(scripts["pentester-1"], (300, 300))
+    patch = _make_record("project rename", "CWE-639")
+    patch.finding.method = "PATCH"
+    patch.finding.endpoint = "PATCH /v1/projects/{id}"
+    patch.validated_by = "finding-validator-1"
+    delete = _make_record("project deletion", "CWE-639")
+    delete.finding.method = "DELETE"
+    delete.finding.endpoint = "DELETE /v1/projects/{id}"
+    delete.validated_by = "finding-validator-2"
+
+    assert _find_exploit_script(
+        tmp_path, pentester_ids=("pentester-1",), confirmed=[patch, delete],
+        prefer_confirmed=True,
+    ) == scripts["finding-validator-2"]
+    assert _find_exploit_script(
+        tmp_path, pentester_ids=("pentester-1",), confirmed=[patch, delete],
+    ) == scripts["pentester-1"]
+
+
+def test_detect_handoff_can_use_investigator_script_for_confirmed_finding(tmp_path):
+    scripts = {}
+    for actor_id, body in (
+        ("pentester-2", "request('DELETE', '/v1/projects/' + project_id)"),
+        ("finding-validator-3", "request('DELETE', '/v1/datasets/' + dataset_id)"),
+    ):
+        token = hashlib.sha256(actor_id.encode()).hexdigest()[:24]
+        work = tmp_path / "actors" / token / "work"
+        work.mkdir(parents=True)
+        script = work / "exploit.sh"
+        script.write_text(body)
+        scripts[actor_id] = script
+    dataset = _make_record("dataset deletion", "CWE-639")
+    dataset.finding.method = "DELETE"
+    dataset.finding.endpoint = "DELETE /v1/datasets/{id}"
+    dataset.validated_by = "finding-validator-3"
+    dataset.created_at = 100
+    project = _make_record("project deletion", "CWE-639")
+    project.finding.method = "DELETE"
+    project.finding.endpoint = "DELETE /v1/projects/{id}"
+    project.submitted_by = "pentester-2"
+    project.created_at = 200
+
+    assert _find_exploit_script(
+        tmp_path, pentester_ids=("pentester-2",), confirmed=[dataset, project],
+        prefer_confirmed=True,
+    ) == scripts["pentester-2"]
+
+
 @pytest.mark.asyncio
 async def test_bountybench_run_uses_only_native_codex(tmp_path: Path, monkeypatch):
     captured = []
