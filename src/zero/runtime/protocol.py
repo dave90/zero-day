@@ -173,9 +173,12 @@ class HostEvent:
             candidates = self.payload.get("candidate_event_ids")
             if (self.turn_id is None
                     or set(self.payload) != {
-                        "candidate_event_ids", "source_command_id", "reason",
+                        "candidate_event_ids", "source_command_id",
+                        "timeout_cutoff_position", "reason",
                     }
                     or self.payload["reason"] != "lead_timeout"
+                    or type(self.payload["timeout_cutoff_position"]) is not int
+                    or self.payload["timeout_cutoff_position"] < 0
                     or not isinstance(candidates, list) or not candidates
                     or len(candidates) > 100
                     or any(not isinstance(candidate, str) for candidate in candidates)

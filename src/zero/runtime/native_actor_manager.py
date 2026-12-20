@@ -23,7 +23,7 @@ from zero.runtime.command_review import CommandValidatorAgent, OperatorReview
 from zero.runtime.finding_projector import FindingProjection, NativeFindingProjector
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
-from zero.runtime.native_supervisor import NativeSessionError
+from zero.runtime.native_supervisor import NativeSessionError, NativeSessionTimeout
 from zero.runtime.protocol import HostCommand, HostEvent, ProtocolError, _identifier
 
 
@@ -56,7 +56,7 @@ class _ActorState:
     turns_started: int = 0
     active_turn: str | None = None
     cancelled_turns: set[str] = field(default_factory=set)
-    timed_out_turns: set[str] = field(default_factory=set)
+    timed_out_turns: dict[str, int] = field(default_factory=dict)
     turn_commands: dict[str, str] = field(default_factory=dict)
     completed_turns: set[str] = field(default_factory=set)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
@@ -297,10 +297,11 @@ class NativeActorManager:
                     raise NativeActorManagerError("turn is not active for this actor")
             try:
                 event = await state.supervisor.wait_turn(turn_id, timeout=timeout)
-            except TimeoutError:
+            except (TimeoutError, NativeSessionTimeout):
                 async with state.turn_lock:
                     if state.active_turn == turn_id:
-                        state.timed_out_turns.add(turn_id)
+                        rows = self.journal.events_after(state.handle.session_id)
+                        state.timed_out_turns[turn_id] = rows[-1]["position"] if rows else 0
                 raise
             async with state.turn_lock:
                 payload = event.get("payload") if isinstance(event, dict) else None
@@ -339,16 +340,31 @@ class NativeActorManager:
                 or turn_id in state.completed_turns
                 or turn_id in state.cancelled_turns):
             raise NativeActorManagerError("lead timeout handoff needs a closed incomplete turn")
+        cutoff = state.timed_out_turns[turn_id]
         rows = self.journal.events_after(state.handle.session_id)
-        if any(row["origin"] == "runtime"
-               and row["event"]["kind"] == "actor_finished"
-               and row["event"]["run_id"] == self.run_id
-               and row["event"]["actor_id"] == actor_id
-               and row["event"]["turn_id"] == turn_id for row in rows):
-            raise NativeActorManagerError("lead turn already has a terminal event")
+        terminals = [row for row in rows if row["origin"] == "runtime"
+                     and row["event"]["kind"] == "actor_finished"
+                     and row["event"]["run_id"] == self.run_id
+                     and row["event"]["actor_id"] == actor_id
+                     and row["event"]["turn_id"] == turn_id]
+        if any(row["position"] <= cutoff
+               or row["event"]["payload"].get("status") != "cancelled"
+               or row["event"]["payload"].get("command_id")
+                   != state.turn_commands[turn_id] for row in terminals):
+            raise NativeActorManagerError("lead turn had a terminal event before timeout")
+        candidate_positions = {
+            row["event"]["event_id"]: row["position"] for row in rows
+            if row["origin"] == "runtime"
+            and row["event"]["kind"] == "candidate_finding"
+            and row["event"]["run_id"] == self.run_id
+            and row["event"]["actor_id"] == actor_id
+            and row["event"]["turn_id"] == turn_id
+        }
         records = tuple(record for record in self.project_candidate_findings(actor_id).records
                         if record.submitted_by == actor_id
-                        and record.source_turn_id == turn_id)[:max_candidates]
+                        and record.source_turn_id == turn_id
+                        and candidate_positions.get(record.source_event_id, cutoff + 1)
+                            <= cutoff)[:max_candidates]
         if records:
             event_id = "candidate-handoff:" + hashlib.sha256(
                 f"{self.run_id}:{actor_id}:{turn_id}".encode(),
@@ -360,6 +376,7 @@ class NativeActorManager:
                 payload={
                     "candidate_event_ids": [record.source_event_id for record in records],
                     "source_command_id": state.turn_commands[turn_id],
+                    "timeout_cutoff_position": cutoff,
                     "reason": "lead_timeout",
                 },
             ))
@@ -424,6 +441,10 @@ class NativeActorManager:
                         and row["event"]["turn_id"] == candidate_turn
                         and row["event"]["payload"].get("source_command_id")
                             == candidate_state.turn_commands.get(candidate_turn)
+                        and row["event"]["payload"].get("timeout_cutoff_position", -1)
+                            >= candidate["position"]
+                        and row["event"]["payload"].get("timeout_cutoff_position", -1)
+                            < row["position"]
                         and candidate_event_id in row["event"]["payload"].get(
                             "candidate_event_ids", [])), None)
         if handoff is None and candidate_turn not in candidate_state.completed_turns:

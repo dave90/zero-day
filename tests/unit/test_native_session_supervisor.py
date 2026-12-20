@@ -10,7 +10,9 @@ import pytest
 
 from zero.container.native_layout import prepare_native_layout
 from zero.runtime.journal import RuntimeJournal
-from zero.runtime.native_supervisor import NativeSessionError, NativeSessionSupervisor
+from zero.runtime.native_supervisor import (
+    NativeSessionError, NativeSessionSupervisor, NativeSessionTimeout,
+)
 from zero.runtime.protocol import HostCommand, HostEvent, RuntimeEvent
 
 
@@ -23,6 +25,16 @@ def _layout(tmp_path: Path):
         '```\n',
     )
     return prepare_native_layout(engagement, tmp_path / "run")
+
+
+async def test_wait_timeout_has_a_distinct_type_for_host_handoff(tmp_path: Path):
+    with RuntimeJournal(tmp_path / "host" / "events.sqlite3") as journal:
+        supervisor = NativeSessionSupervisor(
+            journal, _layout(tmp_path), image="unused",
+            session_id="s", run_id="r", actor_id="lead",
+        )
+        with pytest.raises(NativeSessionTimeout, match="timed out waiting for actor_finished"):
+            await supervisor._wait_for("actor_finished", "lead-1", timeout=0.01)
 
 
 async def test_docker_failure_does_not_start_host_agent(tmp_path: Path, monkeypatch):

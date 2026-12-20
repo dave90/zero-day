@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from zero.findings.schema import FindingRecord, Validation, Verdict
 from zero.runtime.native_actor_manager import NativeActorManager
-from zero.runtime.native_supervisor import NativeSessionError
+from zero.runtime.native_supervisor import NativeSessionError, NativeSessionTimeout
 
 
 AttemptOutcome = Verdict | Literal["unvalidated"]
@@ -177,7 +177,7 @@ async def run_bounded_actor_turns(
             terminal = await wait_or_cancel_turn(
                 manager, cancel, actor_id, turn_id, turn_timeout,
             )
-        except TimeoutError as exc:
+        except (TimeoutError, NativeSessionTimeout) as exc:
             raise NativeTurnTimeout(turn_id, "wait") from exc
         status = terminal["payload"]["status"]
         if status != "completed" or cancel.is_set():

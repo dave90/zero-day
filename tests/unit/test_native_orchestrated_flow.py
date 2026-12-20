@@ -15,6 +15,7 @@ from zero.runtime.native_orchestrated_flow import (
     parse_native_dispatch_plan,
 )
 from zero.runtime.native_validation_flow import CONTINUE_MARKER
+from zero.runtime.native_supervisor import NativeSessionTimeout
 
 from tests.unit.test_native_single_flow import VALIDATION, _manager, _Plan, _Supervisor
 
@@ -200,6 +201,7 @@ async def test_lead_timeout_seals_acknowledged_candidate_after_teardown_then_val
     })
     original_wait = _Supervisor.wait_turn
     original_start = _Supervisor.start
+    original_close = _Supervisor.close
 
     async def validator_starts_after_lead_closes(self, *, timeout=30):
         if self.actor_id == "finding-validator-1":
@@ -221,22 +223,34 @@ async def test_lead_timeout_seals_acknowledged_candidate_after_teardown_then_val
                             evidence="Should stay pending")
         self._emit("candidate_finding", "unrelated-turn",
                    {"finding": unrelated.model_dump(mode="json")}, 0)
-        raise TimeoutError("simulated stalled turn")
+        raise NativeSessionTimeout("timed out waiting for actor_finished")
+
+    async def teardown_after_timeout(self):
+        if self.actor_id == "lead":
+            late = Finding(title="Late candidate", summary="Arrived during teardown",
+                           endpoint="GET /orders/late", payload_shape="late",
+                           evidence="Untrusted after timeout")
+            self._emit("candidate_finding", "lead-1",
+                       {"finding": late.model_dump(mode="json")}, 99)
+            self._emit("actor_finished", "lead-1",
+                       {"status": "cancelled", "command_id": self.command.command_id}, 1)
+        await original_close(self)
 
     monkeypatch.setattr(_Supervisor, "wait_turn", stall_after_candidate)
     monkeypatch.setattr(_Supervisor, "start", validator_starts_after_lead_closes)
+    monkeypatch.setattr(_Supervisor, "close", teardown_after_timeout)
     try:
         result = await NativeOrchestratedFlow(manager, max_validations=1).run("Investigate")
         assert result.outcome == "failed" and "TimeoutError" in result.error
         assert result.lead_status == "timed_out"
-        assert len(result.records) == 3 and len(result.attempts) == 1
+        assert len(result.records) == 4 and len(result.attempts) == 1
         assert result.records[0].validation is not None
         assert all(record.validation is None for record in result.records[1:])
         assert result.attempts[0].outcome == "confirmed"
         assert len(FindingsStore(engagement / ".pentest" / "findings")
                    .all_records("confirmed")) == 1
         assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 2
+                   .all_records("pending")) == 3
         rows = journal.events_for_run(manager.run_id)
         positions = {row["event"]["kind"]: row["position"] for row in rows
                      if row["event"]["kind"] in {
@@ -253,6 +267,11 @@ async def test_lead_timeout_seals_acknowledged_candidate_after_teardown_then_val
         assert handoff["payload"]["candidate_event_ids"] == [
             result.records[0].source_event_id,
         ]
+        late_position = next(row["position"] for row in rows
+                             if row["event"]["kind"] == "candidate_finding"
+                             and row["event"]["event_id"]
+                                 == result.records[-1].source_event_id)
+        assert handoff["payload"]["timeout_cutoff_position"] < late_position
         assert _Supervisor.instances[0].closed and manager.active_count == 0
     finally:
         journal.close()

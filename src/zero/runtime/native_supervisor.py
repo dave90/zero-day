@@ -19,6 +19,10 @@ class NativeSessionError(RuntimeError):
     """The Docker actor or its ordered event stream stopped."""
 
 
+class NativeSessionTimeout(NativeSessionError):
+    """The actor remains active, but its expected event exceeded the host wait."""
+
+
 async def _docker(*args: str, timeout: float = 30) -> int:
     process = await asyncio.create_subprocess_exec(
         "docker", *args, stdout=asyncio.subprocess.DEVNULL,
@@ -196,7 +200,7 @@ class NativeSessionSupervisor:
         try:
             return await asyncio.wait_for(find(), timeout)
         except TimeoutError as exc:
-            raise NativeSessionError(f"timed out waiting for {kind}") from exc
+            raise NativeSessionTimeout(f"timed out waiting for {kind}") from exc
 
     async def close(self) -> None:
         interrupted_turn = None
