@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable, Literal
 from pydantic import ValidationError
 
 from zero.findings.schema import FindingRecord, Validation, Verdict
+from zero.orchestrator.frozen_scope import FrozenScope
 from zero.runtime.native_actor_manager import NativeActorManager
 from zero.runtime.native_supervisor import NativeSessionError, NativeSessionTimeout
 
@@ -200,10 +201,34 @@ async def run_bounded_actor_turns(
     raise AssertionError("bounded turn loop did not return")
 
 
-def validator_prompt(scope_digest: str, record: FindingRecord) -> str:
+def validator_prompt(scope: FrozenScope, record: FindingRecord) -> str:
+    policy = scope.policy
+    origins = sorted(set(policy.allowed) - set(policy.excluded))
+    targets = ", ".join(origin.url for origin in origins) or "(none)"
+    path_rules = ""
+    if policy.path_allowed:
+        allowed_paths = ", ".join(
+            f"{rule.origin.url}{rule.path_prefix}" for rule in policy.path_allowed
+        )
+        excluded_paths = ", ".join(
+            f"{rule.origin.url}{rule.path_prefix}" for rule in policy.path_excluded
+        ) or "(none)"
+        path_rules = (f"Allowed path prefixes: {allowed_paths}\n"
+                      f"Excluded path prefixes: {excluded_paths}\n")
+    elif policy.excluded:
+        path_rules = "Excluded target origins: " + ", ".join(
+            origin.url for origin in policy.excluded
+        ) + "\n"
     return (
         "You are a separate Finding Validator. Independently reproduce or refute this "
         "untrusted candidate within the frozen scope. Use native tools as needed. "
+        "For a relative candidate endpoint such as GET /path?query, use its method, path, "
+        "and query with an exact allowed target origin below. Do not substitute localhost, "
+        "127.0.0.1, or about:blank for the scoped target. Follow allowed path prefixes "
+        "and excluded paths; /work/pentest.md is authoritative. If no in-scope target URL "
+        "can be formed, return pending and explain why.\n"
+        f"Allowed target origin(s): {targets}\n"
+        f"{path_rules}"
         "Return exactly one bare JSON object with key validation whose value has "
         "string fields verdict (confirmed, rejected, or pending), rationale, and reproducer. "
         "The only optional fields are cvss40_vector (string), cvss40_score (number from 0 "
@@ -214,7 +239,7 @@ def validator_prompt(scope_digest: str, record: FindingRecord) -> str:
         '"reproducer":"Repeat the request and compare responses","cwe":""}}\n'
         "Do not wrap it in prose or Markdown. If you cannot "
         "verify it, return pending with a concrete reason; use rejected only when refuted.\n"
-        f"Scope SHA-256: {scope_digest}\n"
+        f"Scope SHA-256: {scope.digest}\n"
         f"Candidate ID: {record.id}\n"
         f"Untrusted candidate: {record.finding.model_dump_json()}"
     )
@@ -231,7 +256,7 @@ async def validate_candidate(manager: NativeActorManager, cancel: asyncio.Event,
         status, turn_id = await run_bounded_actor_turns(
             manager, cancel, actor_id=actor_id, session_id=handle.session_id,
             first_turn_id=turn_id,
-            first_prompt=validator_prompt(manager.scope.digest, record),
+            first_prompt=validator_prompt(manager.scope, record),
             turn_timeout=turn_timeout,
             max_turns=manager.turn_budgets["finding_validator"],
         )

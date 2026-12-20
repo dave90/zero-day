@@ -312,6 +312,7 @@ async def test_candidate_needs_distinct_completed_validator_turn(tmp_path: Path,
         validator = _Supervisor.instances[1]
         assert record.id in validator.prompts[0]
         assert manager.scope.digest in validator.prompts[0]
+        assert "Allowed target origin(s): http://host.docker.internal:8080" in validator.prompts[0]
         assert all(actor.closed for actor in _Supervisor.instances)
         assert manager.active_count == 0
         lead_rows = journal.events_after(record.source_session_id)
