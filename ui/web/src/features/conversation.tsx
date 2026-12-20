@@ -361,6 +361,9 @@ export function Conversation({
       sessionId: string;
       runtime: RunRuntime;
       routes: string;
+      daybreak?: boolean;
+      model?: string;
+      modelBase?: string;
     }>({
       sessionId: session?.id || "",
       runtime: session?.runtime === "native_codex" ? "native_codex" : "legacy",
@@ -377,6 +380,13 @@ export function Conversation({
       ? nextRun.runtime : nativeSession ? "native_codex" : "legacy",
     nextRoutes = choiceIsCurrent
       ? nextRun.routes : session?.target_routes?.join("\n") || "",
+    nextConfig: Config = choiceIsCurrent ? {
+      ...config,
+      ...(nextRun.daybreak !== undefined &&
+        { native_daybreak_blue: nextRun.daybreak }),
+      ...(nextRun.model !== undefined && nextRun.modelBase === config.model &&
+        { model: nextRun.model }),
+    } : config,
     pending = Object.values(state?.interactions || {}),
     messages = [...history, ...(state?.messages || [])].filter(
       (m) =>
@@ -463,8 +473,8 @@ export function Conversation({
       }
       return;
     }
-    if (!live && nextRuntime === "native_codex" && nativeRunError(config, nextRoutes)) {
-      onError(nativeRunError(config, nextRoutes));
+    if (!live && nextRuntime === "native_codex" && nativeRunError(nextConfig, nextRoutes)) {
+      onError(nativeRunError(nextConfig, nextRoutes));
       return;
     }
     setSending(true);
@@ -486,7 +496,9 @@ export function Conversation({
           `/engagements/${attack.id}/sessions`,
           "POST",
           {
-            config: { ...config, goal: draft },
+            config: { ...nextConfig, goal: draft,
+              native_daybreak_blue: nextRuntime === "native_codex" &&
+                !!nextConfig.native_daybreak_blue },
             runtime: nextRuntime,
             ...(nextRuntime === "native_codex" && {
               target_routes: pinnedRoutes(nextRoutes),
@@ -663,12 +675,26 @@ export function Conversation({
             runtime={nextRuntime}
             onRuntimeChange={(runtime) => setNextRun({
               sessionId: session?.id || "", runtime, routes: nextRoutes,
+              daybreak: runtime === "legacy" ? false : nextRun.daybreak,
+              model: nextRun.model,
+              modelBase: nextRun.modelBase,
             })}
             routes={nextRoutes}
             onRoutesChange={(routes) => setNextRun({
               sessionId: session?.id || "", runtime: nextRuntime, routes,
+              daybreak: nextRun.daybreak,
+              model: nextRun.model,
+              modelBase: nextRun.modelBase,
             })}
-            config={config}
+            config={nextConfig}
+            onConfigChange={(next) => setNextRun({
+              sessionId: session?.id || "", runtime: nextRuntime,
+              routes: nextRoutes, daybreak: !!next.native_daybreak_blue,
+              model: next.model === config.model
+                ? nextRun.model : String(next.model ?? ""),
+              modelBase: next.model === config.model
+                ? nextRun.modelBase : String(config.model ?? ""),
+            })}
           />
         )}
         <div className="composer">
@@ -731,6 +757,8 @@ export function Conversation({
                         ? (session?.config || config).model
                         : "Account default"),
                   )}
+                  {nativeSession && session?.config.native_daybreak_blue &&
+                    <span className="model-default"> · Daybreak Blue</span>}
                 </span>
               </button>
             </div>
@@ -771,7 +799,7 @@ export function Conversation({
                 disabled={
                   (nativeSession && live) ||
                   (!live && nextRuntime === "native_codex" &&
-                    !!nativeRunError(config, nextRoutes)) ||
+                    !!nativeRunError(nextConfig, nextRoutes)) ||
                   !draft.trim() ||
                   sending ||
                   pending.some((p) => p.kind === "plan_checkpoint")

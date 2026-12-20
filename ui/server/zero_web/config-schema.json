@@ -381,5 +381,14 @@
     "default": 1,
     "choices": [],
     "help": "Codex native runtime only: maximum model turns for each Finding Validator."
+  },
+  {
+    "key": "native_daybreak_blue",
+    "flag": "native-only",
+    "label": "Daybreak Blue",
+    "type": "boolean",
+    "default": false,
+    "choices": [],
+    "help": "Codex native runtime only: request the Daybreak Blue cyber access program on every model turn. Requires an explicit eligible Codex model; availability is checked when the run starts."
   }
 ]

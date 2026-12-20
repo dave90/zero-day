@@ -6,11 +6,26 @@ export function pinnedRoutes(text: string): string[] {
   return text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 }
 
+export function daybreakConfig(config: Config, enabled: boolean): Config {
+  const model = String(config.model ?? "").trim();
+  return {
+    ...config,
+    native_daybreak_blue: enabled,
+    model: enabled && (!model || model.toLowerCase().startsWith("claude"))
+      ? "gpt-6-sol" : config.model,
+  };
+}
+
 export function nativeRunError(config: Config, routes: string): string {
   if (config.backend !== "codex" ||
       (config.execution_mode !== "a" && config.execution_mode !== "c") ||
       Number(config.swarm_size) !== 1 || config.ralph || !config.container) {
     return "Native runs require Codex, Single agent or Orchestrated, and Docker without Swarm or Ralph.";
+  }
+  if (config.native_daybreak_blue &&
+      (!String(config.model ?? "").trim() ||
+        String(config.model).toLowerCase().startsWith("claude"))) {
+    return "Daybreak Blue requires an explicit Codex model.";
   }
   const parsed = pinnedRoutes(routes);
   if (!parsed.length) return "Add a pinned route for every allowed target origin.";
@@ -28,6 +43,7 @@ export function NativeRunSelector({
   routes,
   onRoutesChange,
   config,
+  onConfigChange,
 }: {
   id: string;
   label: string;
@@ -36,6 +52,7 @@ export function NativeRunSelector({
   routes: string;
   onRoutesChange: (routes: string) => void;
   config: Config;
+  onConfigChange: (config: Config) => void;
 }) {
   const error = runtime === "native_codex" ? nativeRunError(config, routes) : "";
   return (
@@ -67,6 +84,20 @@ export function NativeRunSelector({
             Validator {String(config.native_validator_max_turns ?? 1)}. Actors
             request another turn explicitly. Set these limits in Configure or
             the new attack form; the current runtime has separate limits.
+          </p>
+          <label className="toggle-row" htmlFor={`${id}-daybreak-blue`}>
+            <input
+              id={`${id}-daybreak-blue`}
+              type="checkbox"
+              checked={!!config.native_daybreak_blue}
+              onChange={(event) => onConfigChange(daybreakConfig(config, event.target.checked))}
+            />
+            Daybreak Blue
+          </label>
+          <p className="field-help">
+            Requests the Daybreak Blue cyber access program on every native
+            Codex turn. Enabling it selects gpt-6-sol when no Codex model is
+            pinned. The run checks model eligibility before any actor starts.
           </p>
           <label htmlFor={`${id}-routes`}>
             Pinned target routes · one ORIGIN=IP:PORT per line

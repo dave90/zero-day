@@ -119,6 +119,9 @@ export function NewAttack({
   }
   function chooseRuntime(next: RunRuntime) {
     setRuntime(next);
+    if (next === "legacy") {
+      setConfig((current) => ({ ...current, native_daybreak_blue: false }));
+    }
     if (next === "native_codex") {
       setConfig((current) => ({
         ...current,
@@ -387,6 +390,7 @@ export function NewAttack({
             routes={targetRoutes}
             onRoutesChange={setTargetRoutes}
             config={config}
+            onConfigChange={setConfig}
           />
           <label
             className="drop-zone"

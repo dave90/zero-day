@@ -1,6 +1,9 @@
 import { test, expect, type Page } from "../../web/test-support";
 
-async function closedNativeFixture(page: Page, executionMode: "a" | "c" = "a") {
+async function closedNativeFixture(
+  page: Page, executionMode: "a" | "c" = "a", daybreak = false,
+  onConfigSave?: (config: Record<string, unknown>) => void,
+) {
   const attack = {
     id: "native-start-fixture", name: "Native start fixture",
     target: "http://fixture.example:8080", archived: false, created_at: 1,
@@ -10,6 +13,7 @@ async function closedNativeFixture(page: Page, executionMode: "a" | "c" = "a") {
       ralph: false, container: true, goal: "Initial goal",
       native_lead_max_turns: 2, native_pentester_max_turns: 3,
       native_validator_max_turns: 4,
+      native_daybreak_blue: daybreak, model: daybreak ? "gpt-6-sol" : "",
     },
     draft: "", view: "conversation",
   };
@@ -49,7 +53,16 @@ async function closedNativeFixture(page: Page, executionMode: "a" | "c" = "a") {
   let startBody: Record<string, unknown> | undefined;
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === "/api/v1/models") return route.fulfill({ json: {
+      models: [{ id: "gpt-6-sol", name: "gpt-6-sol", description: "Fixture model" }],
+      source: "codex_cache", configured_default: "gpt-6-sol", warning: "",
+    } });
     if (path === "/api/v1/engagements") return route.fulfill({ json: [attack] });
+    if (path === `/api/v1/engagements/${attack.id}` &&
+        route.request().method() === "PATCH") {
+      onConfigSave?.(route.request().postDataJSON().config);
+      return route.fulfill({ json: attack });
+    }
     if (path === `/api/v1/engagements/${attack.id}`) return route.fulfill({ json: attack });
     if (path === `/api/v1/engagements/${attack.id}/conversation` ||
         path === `/api/v1/engagements/${attack.id}/artifacts`)
@@ -97,6 +110,39 @@ test("switching a closed native session to the current runtime is explicit", asy
     runtime: "legacy", config: { goal: "New current-runtime goal" },
   });
   expect(startBody()).not.toHaveProperty("target_routes");
+});
+
+test("next native run can select Daybreak Blue and an explicit model", async ({ page }) => {
+  const startBody = await closedNativeFixture(page);
+  await page.getByRole("checkbox", { name: "Daybreak Blue" }).check();
+  await expect(page.getByRole("checkbox", { name: "Daybreak Blue" })).toBeChecked();
+  await page.getByRole("textbox", { name: "Assessment goal or message" })
+    .fill("Next Daybreak goal");
+  await page.getByRole("button", { name: "Start assessment" }).click();
+  await expect.poll(startBody).toMatchObject({
+    runtime: "native_codex",
+    config: { native_daybreak_blue: true, model: "gpt-6-sol" },
+  });
+});
+
+test("native session label shows its Daybreak Blue selection", async ({ page }) => {
+  await closedNativeFixture(page, "a", true);
+  await expect(page.getByRole("button", { name: /codex.*gpt-6-sol.*Daybreak Blue/i }))
+    .toBeVisible();
+});
+
+test("Configure saves Daybreak Blue and its explicit Codex model", async ({ page }) => {
+  let saved: Record<string, unknown> | undefined;
+  await closedNativeFixture(page, "a", false, (config) => { saved = config; });
+  await page.getByRole("button", { name: "Configure run" }).click();
+  await page.getByRole("button", { name: /Native Codex turn budgets/ }).click();
+  await page.locator("#config-native_daybreak_blue").check();
+  await page.getByRole("button", { name: /Model & sessions/ }).click();
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("gpt-6-sol");
+  await page.getByRole("button", { name: "Save configuration" }).click();
+  await expect.poll(() => saved).toMatchObject({
+    native_daybreak_blue: true, model: "gpt-6-sol",
+  });
 });
 
 test("an orchestrated native session retains bounded mode for its next run", async ({ page }) => {

@@ -657,6 +657,34 @@ describe("default first goal and creation actions", () => {
     });
   });
 
+  it("selects Daybreak Blue and pins gpt-6-sol for a native run", async () => {
+    const created = setup();
+    const original = apiMock.getMockImplementation()!;
+    apiMock.mockImplementation(async (path: string, method?: string, body?: unknown) => {
+      if (path === "/engagements/new-attack/sessions")
+        return { session_id: "daybreak-session" };
+      return original(path, method, body);
+    });
+    fillIdentity();
+    fireEvent.change(screen.getByLabelText("Run with"), {
+      target: { value: "native_codex" },
+    });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Daybreak Blue" }));
+    expect(screen.getByLabelText("Model")).toHaveValue("gpt-6-sol");
+    fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
+      target: { value: "http://app.example:8080=127.0.0.1:8080" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create attack and run" }));
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    const start = apiMock.mock.calls.find(
+      ([path]) => path === "/engagements/new-attack/sessions",
+    );
+    expect(start?.[2]).toMatchObject({
+      runtime: "native_codex",
+      config: { backend: "codex", model: "gpt-6-sol", native_daybreak_blue: true },
+    });
+  });
+
   it("accepts native orchestrated mode with bounded Docker actors", async () => {
     const created = setup();
     const original = apiMock.getMockImplementation()!;

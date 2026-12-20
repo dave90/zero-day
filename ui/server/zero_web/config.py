@@ -15,6 +15,10 @@ from zero.orchestrator.rate_limit import parse_rate
 SCHEMA = json.loads(Path(__file__).with_name("config-schema.json").read_text())
 NATIVE_KEYS = {
     "native_lead_max_turns", "native_pentester_max_turns", "native_validator_max_turns",
+    "native_daybreak_blue",
+}
+NATIVE_TURN_KEYS = {
+    "native_lead_max_turns", "native_pentester_max_turns", "native_validator_max_turns",
 }
 TYPES = {
     "text": StrictStr,
@@ -55,7 +59,7 @@ def validate_config(raw: dict) -> dict:
                 raise ValueError(f"Invalid {field['label']}")
         if field["type"] == "number" and value is not None:
             minimum = 0 if field["key"] == "max_total_subagents" else 1
-            maximum = 100 if field["key"] in NATIVE_KEYS else 10_000_000
+            maximum = 100 if field["key"] in NATIVE_TURN_KEYS else 10_000_000
             if value < minimum or value > maximum:
                 raise ValueError(f"{field['label']} must be between {minimum} and {maximum}")
     if cfg["swarm_size"] > 1 and (cfg["execution_mode"] != "c" or cfg["ralph"]):
@@ -66,6 +70,11 @@ def validate_config(raw: dict) -> dict:
         raise ValueError("Enable Ralph to resume its durable state")
     if "exploit" in cfg["auto_approve"] and not cfg["i_understand"]:
         raise ValueError("Exploit auto-approval requires explicit acknowledgement")
+    if cfg["native_daybreak_blue"]:
+        if cfg["backend"] != "codex":
+            raise ValueError("Daybreak Blue requires the Codex backend")
+        if not cfg["model"].strip() or cfg["model"].lower().startswith("claude"):
+            raise ValueError("Daybreak Blue requires an explicit Codex model")
     parse_rate(cfg["rate_limit"])
     if not re.fullmatch(r"[1-9]\d*(?:\.\d+)?[bkmgBKMG]?", cfg["container_memory"]):
         raise ValueError("Invalid container memory; use a value such as 4g")

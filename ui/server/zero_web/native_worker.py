@@ -8,6 +8,7 @@ import sys
 import uuid
 from pathlib import Path
 
+from zero.llm.codex_cli import codex_model
 from zero.orchestrator.ownership import WorkspaceOwnership
 from zero.runtime.command_review import ActionProposal, ReviewVerdict
 from zero.runtime.journal import RuntimeJournal
@@ -137,6 +138,8 @@ async def main() -> int:
         engagement_dir=Path.cwd(), run_root=run_root,
         auth_source=Path.home() / ".codex" / "auth.json",
         image=cfg["container_image"], goal=cfg["goal"],
+        model=codex_model(cfg.get("model")) or None,
+        cyber_access_program="daybreakBlue" if cfg.get("native_daybreak_blue") else None,
         target_routes=tuple(first["target_routes"]),
         execution_mode=plan.execution_mode,
         max_pentesters=plan.max_pentesters,

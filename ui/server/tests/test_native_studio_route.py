@@ -87,7 +87,8 @@ async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch, 
                            '"exclude":[]}\n```\n',
             })).json()
             cfg = (await client.get("/api/v1/config-schema")).json()["defaults"]
-            cfg.update({"backend": "codex", "execution_mode": mode, "goal": "Read fixture"})
+            cfg.update({"backend": "codex", "execution_mode": mode, "goal": "Read fixture",
+                        "model": "gpt-6-sol", "native_daybreak_blue": True})
             url = f"/api/v1/engagements/{attack['id']}/sessions"
             invalid = await client.post(url, json={
                 "config": {**cfg, "backend": "claude"}, "runtime": "native_codex",
@@ -95,6 +96,17 @@ async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch, 
                 "idempotency_key": "invalid",
             })
             assert invalid.status_code == 422
+            legacy = await client.post(url, json={
+                "config": cfg, "runtime": "legacy", "idempotency_key": "legacy-daybreak",
+            })
+            assert legacy.status_code == 422
+            assert "native Codex runtime" in legacy.text
+            missing_model = await client.post(url, json={
+                "config": {**cfg, "model": ""}, "runtime": "native_codex",
+                "target_routes": ["http://fixture.test:8080=127.0.0.1:8080"],
+                "idempotency_key": "missing-model",
+            })
+            assert missing_model.status_code == 422
             response = await client.post(url, json={
                 "config": cfg, "runtime": "native_codex",
                 "target_routes": ["http://fixture.test:8080=127.0.0.1:8080"],
@@ -105,6 +117,8 @@ async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch, 
                 f"/api/v1/sessions/{response.json()['session_id']}/snapshot"
             )).json()
             assert session["runtime"] == "native_codex"
+            assert session["config"]["native_daybreak_blue"] is True
+            assert session["config"]["model"] == "gpt-6-sol"
             assert session["target_routes"] == ["http://fixture.test:8080=127.0.0.1:8080"]
             app.state.store.append(session["id"], {
                 "kind": "runtime_state", "lifecycle": "closed", "activity": "idle",
@@ -539,7 +553,8 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
                    "max_total_subagents": 4, "max_subagents": 2,
                    "native_lead_max_turns": 2,
                    "native_pentester_max_turns": 3,
-                   "native_validator_max_turns": 4},
+                   "native_validator_max_turns": 4,
+                   "model": "gpt-6-sol", "native_daybreak_blue": True},
     }
 
     class Reader:
@@ -560,6 +575,8 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
     async def run(settings, *, operator=None):
         plan = native_studio_plan(first["config"])
         assert settings.execution_mode == mode
+        assert settings.model == "gpt-6-sol"
+        assert settings.cyber_access_program == "daybreakBlue"
         assert settings.max_pentesters == plan.max_pentesters
         assert settings.max_validations == plan.max_validations
         assert settings.max_concurrent == plan.max_concurrent

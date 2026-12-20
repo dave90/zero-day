@@ -12,6 +12,7 @@ import {
 import { api } from "../api/client";
 import type { Config, Schema, ConfigField } from "../api/types";
 import { ModelSelect } from "../components/ModelSelect";
+import { daybreakConfig } from "../components/NativeRunSelector";
 import { Dialog, ErrorBox, Loading } from "../components/common";
 const GROUPS: Record<string, string[]> = {
   Execution: ["goal", "execution_mode", "swarm_size", "ralph", "backend"],
@@ -27,6 +28,7 @@ const GROUPS: Record<string, string[]> = {
     "validator_claude_max_turns",
   ],
   "Native Codex turn budgets": [
+    "native_daybreak_blue",
     "native_lead_max_turns",
     "native_pentester_max_turns",
     "native_validator_max_turns",
@@ -173,6 +175,7 @@ export function ConfigSheet({
         backendModels.current[String(previous.backend)] = previous.model;
         return {
           ...next,
+          native_daybreak_blue: next.backend === "codex" && next.native_daybreak_blue,
           model:
             backendModels.current[String(next.backend)] ??
             (next.backend === "claude" ? (schema?.defaults.model ?? "") : ""),
@@ -182,7 +185,9 @@ export function ConfigSheet({
     });
   }
   const update = (f: ConfigField, value: Config[string]) =>
-    applyConfig({ ...config, [f.key]: value });
+    applyConfig(f.key === "native_daybreak_blue"
+      ? daybreakConfig(config, !!value)
+      : { ...config, [f.key]: value });
   async function save() {
     setSaving(true);
     try {
@@ -358,7 +363,8 @@ export function ConfigSheet({
             })}
             <div className="command-section">
               <div className="row spread">
-                <h3>Equivalent CLI command</h3>
+                <h3>{config.native_daybreak_blue
+                  ? "Current Zero CLI command" : "Equivalent CLI command"}</h3>
                 <button
                   className="text-button"
                   onClick={async () => {
@@ -370,6 +376,9 @@ export function ConfigSheet({
                   {copied ? "Copied" : "Copy"}
                 </button>
               </div>
+              {config.native_daybreak_blue && <p className="field-help">
+                Daybreak Blue applies only to Studio native runs and is omitted here.
+              </p>}
               <pre>
                 {command ||
                   "Resolve configuration errors to generate a command."}

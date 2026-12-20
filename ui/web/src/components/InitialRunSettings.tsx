@@ -34,6 +34,7 @@ export function InitialRunSettings({
     onChange({
       ...config,
       backend,
+      native_daybreak_blue: backend === "codex" && config.native_daybreak_blue,
       model:
         backendModels.current[backend] ??
         (backend === "claude" ? schema.defaults.model : ""),

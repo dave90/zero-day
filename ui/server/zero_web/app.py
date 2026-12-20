@@ -409,6 +409,8 @@ async def begin_session(request, data, *, replay_path=None):
                 raise ValueError("Native runtime needs pinned target route strings")
         elif target_routes:
             raise ValueError("Target routes require the native runtime")
+        elif cfg["native_daybreak_blue"]:
+            raise ValueError("Daybreak Blue requires the native Codex runtime")
         for key_name in ("files_root", "burp_dir"):
             if cfg[key_name]:
                 path = contained(store.work(eid), store.work(eid) / cfg[key_name])
