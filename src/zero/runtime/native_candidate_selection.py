@@ -226,8 +226,8 @@ class NativeCandidateSelector:
             priority = ((severity, novel_route, 0) if prefer_severity
                         else (novel_category, severity, novel_route))
             score = (
-                -source_counts.get(record.submitted_by, 0) if balance_sources else 0,
                 *priority,
+                -source_counts.get(record.submitted_by, 0) if balance_sources else 0,
                 int(record.submitted_by not in seen_sources),
             )
             if score > best_score:

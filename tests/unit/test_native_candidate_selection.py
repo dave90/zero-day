@@ -347,6 +347,31 @@ def test_live_followup_budget_keeps_later_critical_import_claim():
     assert len(selected) == 6
 
 
+def test_final_slot_prefers_new_critical_class_over_second_xss_on_same_surface():
+    selector = NativeCandidateSelector(6, min_followup_severity="high")
+    selector.offer((
+        _record("users", "CWE-200", "GET /app/admin/users", source="access",
+                severity_hint="high"),
+        _record("profile", "CWE-639", "POST /app/useredit", source="access",
+                severity_hint="high"),
+    ))
+    selector.offer((
+        _record("search", "CWE-89", "POST /app/usersearch", source="server",
+                severity_hint="high"),
+        _record("ping", "CWE-78", "POST /app/ping", source="server",
+                severity_hint="critical"),
+    ))
+    selector.offer((
+        _record("reflected-xss", "CWE-79", "POST /app/products", source="browser"),
+        _record("stored-xss", "CWE-79", "POST /app/modifyproduct; GET /app/products",
+                source="browser", severity_hint="high"),
+    ))
+    selector.offer((_record("deserialization", "CWE-502", "POST /app/bulkproductslegacy",
+                            source="server", severity_hint="critical"),))
+    final = selector.finish()
+    assert [record.id for record in final] == ["deserialization"]
+
+
 def test_live_followup_budget_keeps_later_file_inclusion_claim():
     selector = NativeCandidateSelector(6, min_followup_severity="high")
     selected = list(selector.offer((
