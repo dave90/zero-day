@@ -25,7 +25,7 @@ from zero.runtime.candidate_submission import SOCKET_PATH as FINDING_SOCKET
 from zero.runtime.codex_review_setup import CodexReviewHookSettings
 from zero.runtime.command_review import (
     CommandReviewService, CommandValidatorAgent, DockerExecReviewBridge,
-    JournalReviewBinding, OperatorReview, ReviewAudit,
+    JournalReviewBinding, NATIVE_RELAY_PROXY_URL, OperatorReview, ReviewAudit,
 )
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_auth import MAX_AUTH_BYTES, NativeCodexAuthState
@@ -35,7 +35,7 @@ from zero.runtime.stdio_collector import RuntimeStdioCollector
 
 
 _REVIEW_SOCKET = "/tmp/zero-review/review.sock"
-_PROXY = "http://127.0.0.1:18080"
+_PROXY = NATIVE_RELAY_PROXY_URL
 _TARGET_CA = "/tmp/zero-target-ca.pem"
 _TARGET_CA_BUNDLE = "/tmp/zero-target-ca-bundle.pem"
 

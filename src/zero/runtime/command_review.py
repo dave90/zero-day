@@ -24,6 +24,14 @@ from zero.runtime.protocol import HostEvent
 
 MAX_MESSAGE_BYTES = 1024 * 1024
 _URL = re.compile(r"https?://[^\s\"'<>\\]+", re.IGNORECASE)
+NATIVE_RELAY_PROXY_URL = "http://127.0.0.1:18080"
+_CURL_PROXY_PREFIX = re.compile(
+    r"\s*(?:/usr/bin/)?curl(?:[ \t]+(?:--silent|--show-error|--include))*[ \t]+"
+)
+_CURL_RELAY_PROXY_OPTION = re.compile(
+    rf"(?<!\S)(?:--proxy(?:[ \t]+|=)|-x[ \t]+)"
+    rf"(?P<url>{re.escape(NATIVE_RELAY_PROXY_URL)})(?=\s|$)"
+)
 Decision = Literal["approve", "reject", "ask_user"]
 ScopeDecision = Literal["allow", "exclude", "ambiguous"]
 
@@ -131,6 +139,13 @@ def _strings(value: object) -> list[str]:
     return []
 
 
+def _curl_relay_proxy_spans(command: str) -> set[tuple[int, int]]:
+    return {
+        match.span("url") for match in _CURL_RELAY_PROXY_OPTION.finditer(command)
+        if _CURL_PROXY_PREFIX.fullmatch(command[:match.start()]) is not None
+    }
+
+
 def assess_scope(proposal: ActionProposal, scope: FrozenScope) -> ScopeAssessment:
     """Reject explicit excluded origins; opaque scripts need the network gate."""
     if proposal.scope_digest != scope.digest:
@@ -141,19 +156,27 @@ def assess_scope(proposal: ActionProposal, scope: FrozenScope) -> ScopeAssessmen
         return ScopeAssessment("exclude", "native tool has no review coverage")
     targets: set[str] = set()
     ambiguous = False
-    for value in _strings(proposal.arguments):
-        for match in _URL.finditer(value):
-            target = match.group().rstrip(".,;)]}")
-            targets.add(target)
-            try:
-                decision = scope.policy.classify_target(target)
-            except ScopeError:
-                ambiguous = True
-                continue
-            if decision in {TargetDecision.EXCLUDED, TargetDecision.OUT_OF_SCOPE}:
-                reason = ("explicitly excluded target" if decision == TargetDecision.EXCLUDED
-                          else "out-of-scope target")
-                return ScopeAssessment("exclude", reason, tuple(sorted(targets)))
+    for key, argument in proposal.arguments.items():
+        for value in _strings(argument):
+            # The fixed local relay is infrastructure only in curl's proxy
+            # option. A positional URL with the same bytes remains a target.
+            proxy_spans = (_curl_relay_proxy_spans(value)
+                           if proposal.tool == "Bash" and key == "command"
+                           and isinstance(argument, str) else set())
+            for match in _URL.finditer(value):
+                if match.span() in proxy_spans:
+                    continue
+                target = match.group().rstrip(".,;)]}")
+                targets.add(target)
+                try:
+                    decision = scope.policy.classify_target(target)
+                except ScopeError:
+                    ambiguous = True
+                    continue
+                if decision in {TargetDecision.EXCLUDED, TargetDecision.OUT_OF_SCOPE}:
+                    reason = ("explicitly excluded target" if decision == TargetDecision.EXCLUDED
+                              else "out-of-scope target")
+                    return ScopeAssessment("exclude", reason, tuple(sorted(targets)))
     if proposal.tool == "apply_patch" and any(
         re.search(r"(?:^|[/\\])pentest\.md(?:\s|$)", text, re.MULTILINE)
         for text in _strings(proposal.arguments)

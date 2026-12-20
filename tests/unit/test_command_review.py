@@ -117,6 +117,51 @@ def test_literal_exclusions_and_unsupported_tools_reject_before_model(tmp_path: 
     }), frozen).decision == "ambiguous"
 
 
+@pytest.mark.parametrize("proxy_option", ["--proxy ", "--proxy=", "-x "])
+def test_curl_local_relay_proxy_is_not_a_target(tmp_path: Path, proxy_option: str):
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        "Synthetic HTTPS path scope\n```zero-scope\n"
+        '{"version":2,"allow":[{"origin":"https://allowed.test:443",'
+        '"path_prefix":"/instance/"}],"exclude":[{"origin":"https://allowed.test:443",'
+        '"path_prefix":"/instance/private/"}]}\n```\n',
+        encoding="utf-8",
+    )
+    frozen = freeze_pentest_md(engagement, tmp_path / "snapshot")
+    allowed = "https://allowed.test/instance/snippets.gtl?uid=%22test%22"
+    excluded = "https://allowed.test/instance/private/secrets"
+    command = f"curl {proxy_option}http://127.0.0.1:18080 '{allowed}'"
+    assessment = assess_scope(proposal(frozen, "Bash", {"command": command}), frozen)
+    assert assessment.decision == "allow"
+    assert assessment.targets == (allowed,)
+    journal_shape = (
+        f"curl --silent --show-error --include --proxy http://127.0.0.1:18080 '{allowed}'"
+    )
+    journal_assessment = assess_scope(
+        proposal(frozen, "Bash", {"command": journal_shape}), frozen,
+    )
+    assert journal_assessment.decision == "allow"
+    assert journal_assessment.targets == (allowed,)
+
+    for command in (
+        f"curl {proxy_option}http://127.0.0.1:18080 '{allowed}' '{excluded}'",
+        f"curl {proxy_option}http://127.0.0.1:18080 http://127.0.0.1:18080",
+        f"curl --proxy http://127.0.0.1:18081 '{allowed}'",
+        "curl http://127.0.0.1:18080",
+        f"curl --data 'text --proxy http://127.0.0.1:18080' '{allowed}'",
+        f"wget --proxy http://127.0.0.1:18080 '{allowed}'",
+    ):
+        assert assess_scope(proposal(frozen, "Bash", {"command": command}), frozen).decision \
+            == "exclude"
+    for consuming_option in ("--header", "--output", "-o", "--data"):
+        command = (
+            f"curl --silent {consuming_option} --proxy http://127.0.0.1:18080 '{allowed}'"
+        )
+        assert assess_scope(proposal(frozen, "Bash", {"command": command}), frozen).decision \
+            == "exclude"
+
+
 @pytest.mark.parametrize("tool,args", [
     ("Bash", {"command": "printf harmless"}),
     ("apply_patch", {"patch": "*** Add File: /work/note.txt\n+harmless"}),
