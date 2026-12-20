@@ -78,7 +78,9 @@ historical Opus BountyBench rows lack retained verifier artifacts and setup
 metadata, so the report shows them as incomplete baseline evidence. The local
 BountyBench-only report at
 `benchmarks/results/native-bountybench-comparison/report.html` demonstrates
-the report with the blind suite disabled.
+the report with the blind suite disabled. These saved observations span several
+commits on `refactor`; the report marks the candidate commit as mixed because a
+per-run commit was not recorded for every artifact.
 
 ## Comparison rules
 
