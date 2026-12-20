@@ -489,12 +489,13 @@ class NativeOrchestratedFlow:
         continuation = ""
         if self.manager.turn_budgets["pentester"] > 1:
             continuation = (
-                "After submitting one or two distinct candidates, finish this turn promptly "
-                "so independent validation can start. Account for every named surface or "
-                "failure mode in your delegated goal; submitted findings alone do not finish "
-                "the assignment. If a concrete unfinished test needs another turn, return "
-                f"exactly this sentence: {CONTINUE_MARKER} The next turn keeps your actor state. "
-                "Otherwise give your final response now.\n"
+                "Work in short turns so independent validation can start. After submitting "
+                "two distinct candidates in this turn, stop using tools and return exactly "
+                f"this sentence: {CONTINUE_MARKER} Do this even if other assigned tests "
+                "remain; the next turn keeps your actor state. After one candidate, you may "
+                "also use that sentence when a concrete unfinished test needs more work. Give a final "
+                "response only after accounting for every named surface or failure mode in "
+                "your delegated goal.\n"
             )
         return (
             "You are an independent pentester in Zero's orchestrated run. Investigate the "
@@ -511,16 +512,15 @@ class NativeOrchestratedFlow:
     def _pentester_continuation_prompt(self, number: int, delegated_goal: str) -> str:
         max_turns = self.manager.turn_budgets["pentester"]
         continuation = (
-            "If a concrete unfinished test still needs another turn, return exactly this "
-            f"sentence: {CONTINUE_MARKER} Otherwise give your final response now. "
+            "After two new candidates in this turn, stop using tools and return exactly this "
+            f"sentence: {CONTINUE_MARKER} Use it sooner when a separate unfinished test "
+            "needs another turn. Give a final response only after all assigned tests are "
+            "accounted for. "
             if number < max_turns else "Give your final response now. "
         )
         return (
             "Continue the same delegated test within the frozen scope using reviewed native "
             "tools. Submit each observed candidate with concrete evidence promptly. "
-            "After one or two new candidates, finish this turn so validation can start. "
-            "Before a final response, account for every named surface or failure mode in the "
-            "delegated goal; return the continuation marker when a test remains. "
             f"Delegated goal: {delegated_goal}. "
             f"{continuation}"
             f"This is pentester turn {number} of {max_turns}."
