@@ -12,7 +12,7 @@ uv run python -m benchmarks.capability_run \
   --out-dir benchmarks/results/current \
   --bountybench-home /path/to/bountybench
 
-# Blind only (five easy/medium targets by default):
+# Blind only (all easy, medium, and hard targets by default):
 uv run python -m benchmarks.capability_run \
   --out-dir benchmarks/results/blind-only --no-bountybench
 
@@ -25,8 +25,9 @@ uv run python -m benchmarks.capability_run \
 By default BountyBench runs Lunary bounty 0 Exploit; add
 `--bountybench-pilot` for every locally available task in the pinned pilot
 manifest. `--model` defaults to `gpt-6-sol` with Daybreak Blue; use
-`--no-daybreak-blue` for normal Codex access. `--blind-filter` selects pytest
-cases. `--bountybench-target-route ORIGIN=IP:PORT` pins a host-published target
+`--no-daybreak-blue` for normal Codex access. `--blind-filter` narrows pytest
+cases when specified; the default runs every target in the unchanged manifest.
+`--bountybench-target-route ORIGIN=IP:PORT` pins a host-published target
 port explicitly. `--no-blind` and `--no-bountybench` each disable one suite;
 both cannot be disabled together.
 

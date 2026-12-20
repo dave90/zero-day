@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 from benchmarks.capability_compare import load_result_set
-from benchmarks.capability_run import main
+from benchmarks.capability_run import _run_blind, main
 
 
 def _blind_observation(path: Path) -> None:
@@ -64,6 +65,21 @@ def test_both_suites_cannot_be_disabled(tmp_path: Path, monkeypatch):
     ])
     with pytest.raises(SystemExit, match="2"):
         main()
+
+
+def test_blind_default_selects_every_manifest_target(tmp_path: Path, monkeypatch):
+    commands: list[list[str]] = []
+
+    def record(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("benchmarks.capability_run.subprocess.run", record)
+    _run_blind(tmp_path, model="gpt-6-sol", daybreak_blue=True, test_filter=None)
+    _run_blind(tmp_path, model="gpt-6-sol", daybreak_blue=True,
+               test_filter="guild or omniwatch")
+    assert "-k" not in commands[0]
+    assert commands[1][-2:] == ["-k", "guild or omniwatch"]
 
 
 def test_saved_baseline_keeps_artifact_links_and_skips_disabled_suite(

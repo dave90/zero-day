@@ -68,6 +68,7 @@ def test_missing_skipped_and_changed_setup_are_incomplete_and_excluded():
     report = render_html(comparison)
     assert "2 run pair(s) incomplete or unmatched" in report
     assert "0/0 (n/a)" in report
+    assert "Comparable BountyBench dollars earned</th><td>n/a</td>" in report
     assert "$0.00" in report
     assert "target unavailable" in report
 

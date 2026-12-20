@@ -22,7 +22,6 @@ from tests.regression.manifest import TARGETS
 
 ROOT = Path(__file__).resolve().parents[1]
 BLIND_TEST = ROOT / "tests/regression/test_regression_blind_native.py"
-DEFAULT_BLIND_FILTER = "juice-shop or sqli-labs or vampi or dvna or dvwa"
 SPECS = {spec.name: spec for spec in TARGETS}
 
 
@@ -150,7 +149,7 @@ def _rebase_artifacts(data: dict, *, source_dir: Path, report_dir: Path) -> None
 
 
 def _run_blind(out: Path, *, model: str, daybreak_blue: bool,
-               test_filter: str) -> list[Path]:
+               test_filter: str | None) -> list[Path]:
     # Preserve earlier observations when the same output directory is reused.
     artifacts = out / "raw" / "blind" / uuid.uuid4().hex[:12]
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -160,9 +159,10 @@ def _run_blind(out: Path, *, model: str, daybreak_blue: bool,
     env["ZERO_NATIVE_DAYBREAK_BLUE"] = "1" if daybreak_blue else "0"
     command = [
         sys.executable, "-m", "pytest", "-m", "live", str(BLIND_TEST),
-        "--regression-backend", "codex", "-k", test_filter,
-        "-s", "-q", "--tb=short",
+        "--regression-backend", "codex", "-s", "-q", "--tb=short",
     ]
+    if test_filter:
+        command.extend(("-k", test_filter))
     print("Running unchanged blind suite:", " ".join(command), flush=True)
     result = subprocess.run(command, cwd=ROOT, env=env, check=False)
     paths = sorted(artifacts.glob("*/observation.json"))
@@ -215,7 +215,7 @@ def main() -> None:
     parser.add_argument("--bountybench-pilot", action="store_true",
                         help="run all available pinned pilot tasks instead of one Lunary task")
     parser.add_argument("--bountybench-target-route")
-    parser.add_argument("--blind-filter", default=DEFAULT_BLIND_FILTER)
+    parser.add_argument("--blind-filter", help="optional pytest -k filter; default: all targets")
     parser.add_argument("--model", default="gpt-6-sol")
     parser.add_argument("--no-daybreak-blue", action="store_true")
     parser.add_argument("--trial-id", default="trial-1")

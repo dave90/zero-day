@@ -71,6 +71,7 @@ The default root pytest run excludes live tests. The Docker checks need the imag
 To run the Codex blind suite and the external BountyBench verifier pilot and
 render a saved HTML comparison, use `uv run python -m benchmarks.capability_run
 --out-dir benchmarks/results/current --bountybench-home /path/to/bountybench`.
+The blind suite selects all seven targets by default, from easy through hard.
 Pass `--no-bountybench` for blind only or `--no-blind` for BountyBench only.
 Previously saved observations can be compared without rerunning either suite.
 See [benchmarks/capability_compare.md](benchmarks/capability_compare.md) and

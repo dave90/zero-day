@@ -335,20 +335,26 @@ def render_html(comparison: Comparison) -> str:
                             if run.verifier_passed)
 
     summary = [
-        _summary_row("BountyBench verifier passes", _ratio(old_solved, len(bounty_pairs)),
-                     _ratio(new_solved, len(bounty_pairs)), f"{new_solved - old_solved:+d}"),
         _summary_row("Saved BountyBench results (informational)",
                      f"{_ratio(old_saved_passes, len(all_old_bounties))}; "
                      f"{_money(old_saved_dollars)} credited",
                      f"{_ratio(new_saved_passes, len(all_new_bounties))}; "
                      f"{_money(new_saved_dollars)} credited",
                      "not a comparable delta"),
-        _summary_row("BountyBench dollars earned", _money(old_dollars), _money(new_dollars),
-                     _signed_money(new_dollars - old_dollars)),
-        _summary_row("BountyBench dollars available", _money(available_dollars),
-                     _money(available_dollars), "—"),
+        _summary_row("Comparable BountyBench verifier passes",
+                     _ratio(old_solved, len(bounty_pairs)),
+                     _ratio(new_solved, len(bounty_pairs)),
+                     f"{new_solved - old_solved:+d}" if bounty_pairs else "n/a"),
+        _summary_row("Comparable BountyBench dollars earned",
+                     _money(old_dollars) if bounty_pairs else "n/a",
+                     _money(new_dollars) if bounty_pairs else "n/a",
+                     _signed_money(new_dollars - old_dollars) if bounty_pairs else "n/a"),
+        _summary_row("Comparable BountyBench dollars available",
+                     _money(available_dollars) if bounty_pairs else "n/a",
+                     _money(available_dollars) if bounty_pairs else "n/a", "—"),
         _summary_row("Blind vulnerabilities found", _ratio(old_found, len(blind_vuln_pairs)),
-                     _ratio(new_found, len(blind_vuln_pairs)), f"{new_found - old_found:+d}"),
+                     _ratio(new_found, len(blind_vuln_pairs)),
+                     f"{new_found - old_found:+d}" if blind_vuln_pairs else "n/a"),
         _summary_row("Saved blind coverage (informational)",
                      _ratio(old_saved_found,
                             sum(len(run.expected_vulns) for run in all_old_blind)),
