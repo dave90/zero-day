@@ -150,6 +150,7 @@ def test_detect_goal_requires_broad_blind_endpoint_coverage():
     assert "state-changing methods" in goal
     assert "seeded accounts/roles" in goal
     assert "Do not stop at the first plausible bug" in goal
+    assert "Do not submit an update script for a deletion finding" in goal
     # Keep Detect blind: the generic methodology must not smuggle grader specifics.
     assert "verify_files" not in goal
     assert "DELETE /v1/projects" not in goal
