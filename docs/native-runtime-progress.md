@@ -124,16 +124,16 @@ this workspace, so the unchanged BountyBench verifier has not been run.
   and target containers were removed. Pytest later purged the temporary raw
   journal, so these counts are captured run observations, not retained replay
   evidence. The earlier standard Codex pilot had refused before tool use.
-- A new Codex Daybreak Blue `sqli-labs` trial on the rebuilt image recorded 90
-  native proposals and 14 untrusted candidate submissions. The first lead
-  turn completed; the second timed out. The host sealed six candidates at
-  journal position 906 after the lead's cancelled terminal at 904, and started
-  a distinct Finding Validator at 908. The 600-second whole-target deadline
-  then cancelled that validator before a verdict. All 14 findings remain
-  pending, the observation is **incomplete**, and `0/1` is not measured
-  coverage. The retained SQLite journal passes its integrity check, and both
-  run-labeled actors and the target were removed. The private artifact path
-  and run details are in `docs/native-blind-regression.md`.
+- A new Codex Daybreak Blue `sqli-labs` trial on the rebuilt image recorded 85
+  lead proposals, five validator proposals, and 14 untrusted lead candidate
+  submissions. The first lead turn completed; the second timed out. The host
+  sealed six candidates at journal position 906 after the lead's cancelled
+  terminal at 904. A distinct Finding Validator started at 908, but the
+  600-second whole-target deadline cancelled it before a verdict. All 14
+  findings remain pending. The observation is **incomplete**; `0/1` is not
+  measured coverage. The retained SQLite journal passes its integrity check.
+  Both run-labeled actors and the target were removed. The private artifact
+  path and run details are in `docs/native-blind-regression.md`.
 - On the earlier image
   `sha256:fc9948ac05278ae3b2e308650ec0ea1918965b43167eb26715d0dde5ad8bc1b8`,
   after the native blind adapter integration, the default
