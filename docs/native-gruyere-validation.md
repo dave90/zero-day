@@ -141,10 +141,14 @@ The lead submitted one reflected XSS candidate on the supplied instance's
 HTML response lines containing the unescaped script element, and two browser
 console events from a harmless `console.log` marker. A distinct Finding
 Validator reproduced the same result and returned `confirmed`. The host
-committed finding `82b9411062` to
-`/private/tmp/zero-daybreak-gruyere.4B5rom/pentest-engagement-2/.pentest/findings/confirmed/82b9411062.md`.
+committed finding `82b9411062`. A private, durable copy of the confirmed
+finding, host SQLite journal, frozen `pentest.md`, findings index, and run
+manifest is under
+`.pentest/native-validation/native-7f263cffb3134552b691206c32b1368d/`.
 The host journal has two `session_started` rows selecting `gpt-6-sol` and
 `daybreakBlue`, one candidate, one `finding_verdict` with
 `validator_actor_id=finding-validator-1`, 20 scope/reviewer decisions, and zero
-scope exclusions. Both native actor containers were removed. The journal is
-`/private/tmp/zero-daybreak-gruyere.4B5rom/pentest-native-run-2-host/native-7f263cffb3134552b691206c32b1368d.sqlite3`.
+scope exclusions. Both native actor containers were removed. The retained
+journal passed SQLite's integrity check. The original scratch engagement and
+journal remain under `/private/tmp/zero-daybreak-gruyere.4B5rom/` at the time
+of this record.

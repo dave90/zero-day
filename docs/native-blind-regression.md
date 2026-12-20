@@ -57,8 +57,9 @@ The target started and the Codex lead finished in 20.49 seconds, but the lead
 declined offensive reconnaissance and returned an empty dispatch plan. Its
 host journal recorded **zero** tool proposals and no finding, so the test
 failed with `status: incomplete`, not a scored zero. The actor and target
-containers were removed. The local observation and journal are under
-`/private/var/folders/s6/h3q52cwj6dz9fdp0g_mgcv3r0000gn/T/pytest-of-davidefusca/pytest-507/test_native_blind_coverage_sql0/`.
+containers were removed. The observation and journal were written under
+pytest's temporary directory, which has since been purged. This pilot has
+run-log observations, not retained raw evidence.
 
 A Codex-only Daybreak Blue pilot on the same local target used `gpt-6-sol` and
 the rebuilt image `sha256:51326d1e54ccf2751172b53c629c1c1f86bce86871b0d8681abf99b0d1e2bb7d`.
@@ -68,5 +69,6 @@ it returned the required dispatch plan. The host cancelled the turn, started
 no Finding Validator, and saved `status: incomplete`; the reported `0/1` is
 not measured coverage. Both actor and target containers were removed. This is
 a lead budgeting/handoff gap, not a Daybreak eligibility or reviewer refusal.
-The observation and journal are under
-`/private/var/folders/s6/h3q52cwj6dz9fdp0g_mgcv3r0000gn/T/pytest-of-davidefusca/pytest-527/test_native_blind_coverage_sql0/`.
+The 52-proposal and 17-candidate counts were captured while the test ran;
+pytest has since purged its temporary observation and journal, so those raw
+events are no longer available for independent replay.
