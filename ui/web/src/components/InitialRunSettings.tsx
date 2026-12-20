@@ -41,7 +41,7 @@ export function InitialRunSettings({
               <input
                 id={"new-" + key}
                 type="number"
-                min={key === "max_total_subagents" ? 0 : 1}
+                min={1}
                 max={key.startsWith("native_") ? 100 : undefined}
                 step={1}
                 required

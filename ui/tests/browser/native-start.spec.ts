@@ -39,12 +39,17 @@ async function closedNativeFixture(
           { id: "validator-answer", role: "assistant", actor: "finding-validator-1",
             text: "Validator rationale is visible.", complete: true,
             timestamp: 3, run_id: "run-1" },
+          { id: "later-validator-answer", role: "assistant", actor: "finding-validator-4",
+            text: "Fourth validator rationale is visible.", complete: true,
+            timestamp: 4, run_id: "run-1" },
         ] : []),
       ],
       actors: executionMode === "c" ? {
         lead: { id: "lead", subkind: "orchestrator", state: "done", turn: 1 },
         "pentester-1": { id: "pentester-1", subkind: "pentester", state: "done", turn: 1 },
         "finding-validator-1": { id: "finding-validator-1", subkind: "validator",
+                                 state: "done", turn: 1 },
+        "finding-validator-4": { id: "finding-validator-4", subkind: "validator",
                                  state: "done", turn: 1 },
       } : {},
       tools: {}, interactions: {}, native_activity: [],
@@ -154,9 +159,10 @@ test("Configure saves Daybreak Blue and its explicit Codex model", async ({ page
 test("an orchestrated native session retains bounded mode for its next run", async ({ page }) => {
   const startBody = await closedNativeFixture(page, "c");
   await expect(page.getByText("Pentester evidence is visible.")).toBeVisible();
-  await expect(page.getByText("Validator rationale is visible.")).toBeVisible();
+  await expect(page.getByText("Validator rationale is visible.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Fourth validator rationale is visible.", { exact: true })).toBeVisible();
   await expect(page.getByText(/Native turn limits: lead 2, pentester 3/)).toBeVisible();
-  await expect(page.locator(".inspector-agent")).toHaveCount(3);
+  await expect(page.locator(".inspector-agent")).toHaveCount(4);
   await page.getByRole("button", { name: "Agents", exact: true }).click();
   await expect(page.getByText("pentester-1").first()).toBeVisible();
   await expect(page.getByText("finding-validator-1").first()).toBeVisible();

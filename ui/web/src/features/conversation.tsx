@@ -393,17 +393,14 @@ export function Conversation({
           "analyzer_validator",
           "swarm_summarizer",
         ].includes(m.actor) || m.role === "user" ||
-        (nativeSession && /^(pentester|finding-validator)-[1-3]$/.test(m.actor)),
+        (nativeSession && /^(pentester-[1-3]|finding-validator-[1-6])$/.test(m.actor)),
     );
   const live = active(state?.lifecycle),
     working = live && state?.lifecycle !== "idle",
     hasOutstandingWork =
       working || runtimeStatus(state).running || pending.length > 0,
     composerConfig = live ? session?.config || config : nextConfig,
-    configuredModel = composerConfig.model &&
-      !(String(composerConfig.model).startsWith("claude") &&
-        composerConfig.backend === "codex")
-        ? composerConfig.model : "Account default",
+    configuredModel = composerConfig.model || "Account default",
     composerModel = String(live
       ? state?.effective.model || configuredModel : configuredModel);
   useEffect(() => {
