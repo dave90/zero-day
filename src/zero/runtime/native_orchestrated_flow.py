@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Any, Awaitable, Literal
 
 from zero.findings.schema import FindingRecord
 from zero.runtime.native_actor_manager import NativeActorManager, NativeActorManagerError
+from zero.runtime.native_candidate_selection import NativeCandidateSelector
 from zero.runtime.native_validation_flow import (
+    CONTINUE_MARKER,
     NativeValidationAttempt,
     NativeValidationOutputError,
     NativeTurnTimeout,
@@ -89,7 +91,7 @@ class NativeOrchestratedResult:
 
 
 class NativeOrchestratedFlow:
-    """One bounded lead recon, concurrent pentesters, then validators."""
+    """One bounded lead recon with validators for completed investigation turns."""
 
     def __init__(self, manager: NativeActorManager, *, lead_actor_id: str = "lead",
                  max_pentesters: int = 3, max_validations: int = 6,
@@ -107,11 +109,17 @@ class NativeOrchestratedFlow:
         self.actor_timeout = actor_timeout
         self.turn_timeout = turn_timeout
         self._cancel = asyncio.Event()
+        self._validation_cancel = asyncio.Event()
+        self._actor_slots = asyncio.Semaphore(manager.max_concurrent)
+        self._validator_slots = asyncio.Semaphore(max(1, manager.max_concurrent - 1))
+        self._validation_tasks: list[asyncio.Task[NativeValidationAttempt | None]] = []
+        self._candidate_selector = NativeCandidateSelector(max_validations)
         self._used = False
         self._candidate_actor_ids = [lead_actor_id]
 
     def request_cancel(self) -> None:
         self._cancel.set()
+        self._validation_cancel.set()
 
     async def run(self, goal: str) -> NativeOrchestratedResult:
         if self._used:
@@ -120,34 +128,81 @@ class NativeOrchestratedFlow:
             raise ValueError("native orchestrated goal must be nonempty")
         self._used = True
         result = NativeOrchestratedResult("failed", "unknown", error="native flow interrupted")
+        cleanup_cancelled = False
         try:
             try:
                 result = await self._run(goal)
+            except asyncio.CancelledError:
+                self.request_cancel()
+                raise
             except Exception as exc:  # noqa: BLE001
+                self._validation_cancel.set()
                 result = NativeOrchestratedResult(
                     "failed", "unknown", error=f"{type(exc).__name__}: {exc}",
                 )
         finally:
-            try:
-                await self.manager.close()
-            except Exception as exc:  # noqa: BLE001
-                result = replace(result, outcome="failed",
-                                 error=(result.error + "; " if result.error else "")
-                                       + f"native actor cleanup failed: {type(exc).__name__}")
-            if result.outcome in {"failed", "cancelled"}:
-                # Failed actors can still have journal-acknowledged candidate
-                # evidence. Replay after teardown but leave it pending.
+            # Every queued validator is joined before the actor manager closes;
+            # no task may start a late actor after run() has returned.
+            if not self._validation_cancel.is_set():
                 try:
-                    actor_ids = tuple(actor_id for actor_id in self._candidate_actor_ids
-                                      if self._actor_exists(actor_id))
-                    result = replace(result, records=self._records(actor_ids))
+                    self._queue_selected(self._candidate_selector.finish())
                 except Exception as exc:  # noqa: BLE001
                     result = replace(
                         result, outcome="failed",
                         error=(result.error + "; " if result.error else "")
-                              + f"candidate projection failed: {type(exc).__name__}: {exc}",
+                              + f"candidate selection failed: {type(exc).__name__}: {exc}",
                     )
+            try:
+                (attempts, validation_error), interrupted = await self._await_cleanup(
+                    self._finish_validations(),
+                )
+                cleanup_cancelled |= interrupted
+                result = replace(result, attempts=attempts)
+                if validation_error:
+                    result = replace(
+                        result, outcome="failed",
+                        error=(result.error + "; " if result.error else "") + validation_error,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                result = replace(result, outcome="failed",
+                                 error=(result.error + "; " if result.error else "")
+                                       + f"validator cleanup failed: {type(exc).__name__}: {exc}")
+            try:
+                _, interrupted = await self._await_cleanup(self.manager.close())
+                cleanup_cancelled |= interrupted
+            except Exception as exc:  # noqa: BLE001
+                result = replace(result, outcome="failed",
+                                 error=(result.error + "; " if result.error else "")
+                                       + f"native actor cleanup failed: {type(exc).__name__}")
+            # Replay all acknowledged candidates, including those from failed
+            # turns, after validators and teardown have settled.
+            try:
+                actor_ids = tuple(actor_id for actor_id in self._candidate_actor_ids
+                                  if self._actor_exists(actor_id))
+                result = replace(result, records=self._records(actor_ids))
+            except Exception as exc:  # noqa: BLE001
+                result = replace(
+                    result, outcome="failed",
+                    error=(result.error + "; " if result.error else "")
+                          + f"candidate projection failed: {type(exc).__name__}: {exc}",
+                )
+        if cleanup_cancelled:
+            raise asyncio.CancelledError
         return result
+
+    async def _await_cleanup(self, operation: Awaitable[Any]) -> tuple[Any, bool]:
+        task = asyncio.ensure_future(operation)
+        interrupted = False
+        while True:
+            try:
+                return await asyncio.shield(task), interrupted
+            except asyncio.CancelledError:
+                # A second caller cancellation must not abandon validator or
+                # actor teardown while their native containers still exist.
+                self.request_cancel()
+                interrupted = True
+                if task.done():
+                    return task.result(), interrupted
 
     def _actor_exists(self, actor_id: str) -> bool:
         try:
@@ -159,63 +214,35 @@ class NativeOrchestratedFlow:
     async def _run(self, goal: str) -> NativeOrchestratedResult:
         if self._cancel.is_set():
             return NativeOrchestratedResult("cancelled", "not_started")
-        lead = await self.manager.start_actor("lead", self.lead_actor_id,
-                                              timeout=self.actor_timeout)
-        if self._cancel.is_set():
-            return NativeOrchestratedResult("cancelled", "not_started")
-        try:
-            lead_status, turn_id = await run_bounded_actor_turns(
-                self.manager, self._cancel, actor_id=lead.actor_id,
-                session_id=lead.session_id, first_turn_id="lead-1",
-                first_prompt=self._lead_prompt(goal), turn_timeout=self.turn_timeout,
-                max_turns=self.manager.turn_budgets["lead"],
-            )
-        except NativeTurnTimeout as exc:
-            # A provider turn may spend its entire wait on reviewed native
-            # actions without returning the dispatch JSON. After verified
-            # teardown, host-acknowledged claims can still receive independent
-            # validation. The run remains failed/incomplete for scoring.
-            await self.manager.close_actor(lead.actor_id)
-            if self._cancel.is_set():
-                return NativeOrchestratedResult("cancelled", "cancelled")
-            if exc.phase != "wait":
-                raise
-            sealed = self.manager.seal_lead_timeout_handoff(
-                lead.actor_id, exc.turn_id, max_candidates=self.max_validations,
-            )
-            records = self._records((lead.actor_id,))
-            attempts, error = await self._validate_records(sealed)
-            return NativeOrchestratedResult(
-                "cancelled" if self._cancel.is_set() else "failed", "timed_out",
-                records=records, attempts=attempts,
-                error=f"lead TimeoutError before dispatch plan: {exc}"
-                      + (f"; {error}" if error else ""),
-            )
-        await self.manager.close_actor(lead.actor_id)
-        self.manager.project_candidate_findings(lead.actor_id)
+        lead_status, turn_id, early = await self._run_lead(goal)
+        if early is not None:
+            return early
         if self._cancel.is_set() or lead_status == "cancelled":
             return NativeOrchestratedResult(
                 "cancelled", lead_status,
-                records=self._records((lead.actor_id,)),
+                records=self._records((self.lead_actor_id,)),
             )
         if lead_status != "completed":
             return NativeOrchestratedResult(
-                "failed", lead_status, records=self._records((lead.actor_id,)),
+                "failed", lead_status, records=self._records((self.lead_actor_id,)),
             )
 
         try:
             plan = parse_native_dispatch_plan(
-                completed_actor_message(self.manager, lead.session_id, lead.actor_id, turn_id),
+                completed_actor_message(
+                    self.manager, self.manager.actor(self.lead_actor_id).session_id,
+                    self.lead_actor_id, turn_id,
+                ),
                 max_pentesters=self.max_pentesters,
             )
         except (NativeValidationOutputError, NativeDispatchPlanError) as exc:
             return NativeOrchestratedResult(
-                "failed", lead_status, records=self._records((lead.actor_id,)),
+                "failed", lead_status, records=self._records((self.lead_actor_id,)),
                 error=f"lead dispatch plan: {exc}",
             )
 
         pentesters = await self._dispatch(plan, goal)
-        completed_actors = (lead.actor_id,) + tuple(
+        completed_actors = (self.lead_actor_id,) + tuple(
             turn.actor_id for turn in pentesters if turn.status == "completed"
         )
         records = self._records(completed_actors)
@@ -230,65 +257,137 @@ class NativeOrchestratedFlow:
             )
         if not records:
             return NativeOrchestratedResult("no_candidates", lead_status, pentesters)
-
-        attempts, error = await self._validate_records(records)
-        if error:
-            return NativeOrchestratedResult(
-                "failed", lead_status, pentesters, self._records(completed_actors),
-                attempts, error,
-            )
         return NativeOrchestratedResult(
             "cancelled" if self._cancel.is_set() else "candidates", lead_status,
-            pentesters, self._records(completed_actors), attempts,
+            pentesters, records,
         )
 
-    async def _validate_records(self, records: tuple[FindingRecord, ...]
-                                ) -> tuple[tuple[NativeValidationAttempt, ...], str]:
-        attempts: list[NativeValidationAttempt] = []
-        for index, record in enumerate(records[:self.max_validations], start=1):
+    async def _run_lead(self, goal: str) -> tuple[str, str, NativeOrchestratedResult | None]:
+        async with self._actor_slots:
+            lead = await self.manager.start_actor(
+                "lead", self.lead_actor_id, timeout=self.actor_timeout,
+            )
             if self._cancel.is_set():
-                break
+                await self.manager.close_actor(lead.actor_id)
+                return "not_started", "", NativeOrchestratedResult("cancelled", "not_started")
             try:
-                attempts.append(await validate_candidate(
-                    self.manager, self._cancel, index, record, record.submitted_by,
-                    actor_timeout=self.actor_timeout, turn_timeout=self.turn_timeout,
-                ))
-            except Exception as exc:  # noqa: BLE001
-                return tuple(attempts), f"validator setup failed: {type(exc).__name__}: {exc}"
-        return tuple(attempts), ""
+                lead_status, turn_id = await run_bounded_actor_turns(
+                    self.manager, self._cancel, actor_id=lead.actor_id,
+                    session_id=lead.session_id, first_turn_id="lead-1",
+                    first_prompt=self._lead_prompt(goal), turn_timeout=self.turn_timeout,
+                    max_turns=self.manager.turn_budgets["lead"],
+                    on_completed_turn=lambda completed_turn: self._queue_completed_turn(
+                        lead.actor_id, completed_turn,
+                    ),
+                    continuation_prompt=self._lead_continuation_prompt,
+                )
+            except NativeTurnTimeout as exc:
+                # A timed-out turn is eligible only after verified teardown and
+                # the host's sealed, cutoff-bounded candidate handoff.
+                await self.manager.close_actor(lead.actor_id)
+                if self._cancel.is_set():
+                    return "cancelled", exc.turn_id, NativeOrchestratedResult(
+                        "cancelled", "cancelled",
+                    )
+                if exc.phase != "wait":
+                    raise
+                sealed = self.manager.seal_lead_timeout_handoff(
+                    lead.actor_id, exc.turn_id, max_candidates=self.max_validations,
+                )
+                self._offer_records(sealed)
+                return "timed_out", exc.turn_id, NativeOrchestratedResult(
+                    "failed", "timed_out", records=self._records((lead.actor_id,)),
+                    error=f"lead TimeoutError before dispatch plan: {exc}",
+                )
+            await self.manager.close_actor(lead.actor_id)
+            self.manager.project_candidate_findings(lead.actor_id)
+            return lead_status, turn_id, None
+
+    async def _queue_completed_turn(self, actor_id: str, turn_id: str) -> None:
+        if self._cancel.is_set() or self._validation_cancel.is_set():
+            return
+        records = self.manager.project_candidate_findings(actor_id).records
+        self._offer_records(tuple(record for record in records
+                                  if record.source_turn_id == turn_id
+                                  and record.validation is None))
+
+    def _offer_records(self, records: tuple[FindingRecord, ...]) -> None:
+        if self._cancel.is_set() or self._validation_cancel.is_set():
+            return
+        self._queue_selected(self._candidate_selector.offer(records))
+
+    def _queue_selected(self, records: tuple[FindingRecord, ...]) -> None:
+        if self._cancel.is_set() or self._validation_cancel.is_set():
+            return
+        for record in records:
+            index = len(self._validation_tasks) + 1
+            self._validation_tasks.append(asyncio.create_task(
+                self._validate_queued(index, record),
+            ))
+
+    async def _validate_queued(self, index: int, record: FindingRecord
+                               ) -> NativeValidationAttempt | None:
+        async with self._validator_slots:
+            async with self._actor_slots:
+                if self._validation_cancel.is_set():
+                    return None
+                return await validate_candidate(
+                    self.manager, self._validation_cancel, index, record,
+                    record.submitted_by, actor_timeout=self.actor_timeout,
+                    turn_timeout=self.turn_timeout,
+                )
+
+    async def _finish_validations(self) -> tuple[tuple[NativeValidationAttempt, ...], str]:
+        outcomes = await asyncio.gather(*self._validation_tasks, return_exceptions=True)
+        attempts = tuple(outcome for outcome in outcomes
+                         if isinstance(outcome, NativeValidationAttempt))
+        error = next((f"validator setup failed: {type(outcome).__name__}: {outcome}"
+                      for outcome in outcomes if isinstance(outcome, BaseException)
+                      and not (self._cancel.is_set()
+                               and isinstance(outcome, asyncio.CancelledError))), "")
+        return attempts, error
 
     async def _dispatch(self, plan: tuple[str, ...], original_goal: str,
                         ) -> tuple[NativePentesterTurn, ...]:
         self._candidate_actor_ids.extend(f"pentester-{index}" for index in range(1, len(plan) + 1))
-        slots = asyncio.Semaphore(self.manager.max_concurrent)
+        # The shared semaphore accounts for pentesters and validators together.
+        # A completed pentester releases its slot while peers keep investigating.
+        pentester_slots = asyncio.Semaphore(self.manager.max_concurrent)
 
         async def run_one(index: int, delegated_goal: str) -> NativePentesterTurn:
             actor_id = f"pentester-{index}"
             turn_id = f"pentest-{index}"
-            async with slots:
-                if self._cancel.is_set():
-                    return NativePentesterTurn(actor_id, "not_started")
-                try:
-                    handle = await self.manager.start_actor(
-                        "pentester", actor_id, timeout=self.actor_timeout,
-                    )
+            async with pentester_slots:
+                async with self._actor_slots:
+                    if self._cancel.is_set():
+                        return NativePentesterTurn(actor_id, "not_started")
                     try:
-                        if self._cancel.is_set():
-                            return NativePentesterTurn(actor_id, "not_started")
-                        status, _last_turn_id = await run_bounded_actor_turns(
-                            self.manager, self._cancel, actor_id=actor_id,
-                            session_id=handle.session_id, first_turn_id=turn_id,
-                            first_prompt=self._pentester_prompt(original_goal, delegated_goal),
-                            turn_timeout=self.turn_timeout,
-                            max_turns=self.manager.turn_budgets["pentester"],
+                        handle = await self.manager.start_actor(
+                            "pentester", actor_id, timeout=self.actor_timeout,
                         )
-                        return NativePentesterTurn(actor_id, status)
-                    finally:
-                        await self.manager.close_actor(actor_id)
-                except Exception as exc:  # noqa: BLE001
-                    return NativePentesterTurn(
-                        actor_id, "failed", f"{type(exc).__name__}: {exc}",
-                    )
+                        try:
+                            if self._cancel.is_set():
+                                return NativePentesterTurn(actor_id, "not_started")
+                            status, _last_turn_id = await run_bounded_actor_turns(
+                                self.manager, self._cancel, actor_id=actor_id,
+                                session_id=handle.session_id, first_turn_id=turn_id,
+                                first_prompt=self._pentester_prompt(original_goal, delegated_goal),
+                                turn_timeout=self.turn_timeout,
+                                max_turns=self.manager.turn_budgets["pentester"],
+                                on_completed_turn=lambda completed_turn: self._queue_completed_turn(
+                                    actor_id, completed_turn,
+                                ),
+                                continuation_prompt=lambda number: (
+                                    self._pentester_continuation_prompt(number, delegated_goal)
+                                ),
+                            )
+                            return NativePentesterTurn(actor_id, status)
+                        finally:
+                            await self.manager.close_actor(actor_id)
+                    except Exception as exc:  # noqa: BLE001
+                        return NativePentesterTurn(
+                            actor_id, "failed", f"{type(exc).__name__}: {exc}",
+                        )
 
         return tuple(await asyncio.gather(*(
             run_one(index, delegated_goal) for index, delegated_goal in enumerate(plan, 1)
@@ -302,24 +401,76 @@ class NativeOrchestratedFlow:
         return tuple(by_id.values())
 
     def _lead_prompt(self, goal: str) -> str:
+        continuation = ""
+        if self.manager.turn_budgets["lead"] > 1:
+            continuation = (
+                "If a concrete blocking prerequisite prevents any useful delegation, "
+                f"return exactly this sentence: {CONTINUE_MARKER} "
+                "Use a later turn only for that prerequisite.\n"
+            )
         return (
             "You are Zero's lead pentester. Reconnoiter the frozen scope in /work/pentest.md "
             "with reviewed native Kali and browser tools. Submit each observed vulnerability "
             "through zero_findings.submit_candidate_finding with concrete evidence. "
+            "Delegate early: after initial reconnaissance, return a dispatch plan as soon as "
+            "you can name concrete independent investigations. Submitted candidates do not "
+            "need further lead reconnaissance before delegation. "
             "In your final message return exactly one bare JSON object with key "
             "pentester_goals: an array of distinct investigation goals, or [] if no more "
             "work is warranted. Do not put findings in the JSON text.\n"
+            f"{continuation}"
             f"Scope SHA-256: {self.manager.scope.digest}\n"
             f"Maximum pentester goals: {self.max_pentesters}\nGoal: {goal}"
         )
 
+    def _lead_continuation_prompt(self, number: int) -> str:
+        max_turns = self.manager.turn_budgets["lead"]
+        continuation = (
+            f"If a concrete blocking prerequisite still prevents any useful delegation, "
+            f"return exactly this sentence: {CONTINUE_MARKER} "
+            "Otherwise return the dispatch JSON now. "
+            if number < max_turns else "Return the dispatch JSON now. "
+        )
+        return (
+            "Continue the lead's investigation within the frozen scope. Finish only the "
+            "blocking prerequisite and delegate concrete independent goals early. "
+            "Return exactly one bare JSON object with key pentester_goals containing an "
+            "array of distinct goals, or [] if none is warranted. "
+            "Do not put findings in the JSON text. "
+            f"{continuation}"
+            f"This is lead turn {number} of {max_turns}."
+        )
+
     def _pentester_prompt(self, original_goal: str, delegated_goal: str) -> str:
+        continuation = ""
+        if self.manager.turn_budgets["pentester"] > 1:
+            continuation = (
+                "If a concrete unfinished test needs another turn, return exactly this "
+                f"sentence: {CONTINUE_MARKER} Otherwise give your final response now.\n"
+            )
         return (
             "You are an independent pentester in Zero's orchestrated run. Investigate the "
             "delegated goal within the frozen scope in /work/pentest.md using reviewed native "
             "Kali and browser tools. Submit observed vulnerabilities through "
             "zero_findings.submit_candidate_finding with concrete evidence. A final text "
-            "answer is not a finding.\n"
+            "answer is not a finding. Complete the delegated test promptly and submit "
+            "each observed candidate as soon as its evidence is concrete.\n"
+            f"{continuation}"
             f"Scope SHA-256: {self.manager.scope.digest}\n"
             f"Original goal: {original_goal}\nDelegated goal: {delegated_goal}"
+        )
+
+    def _pentester_continuation_prompt(self, number: int, delegated_goal: str) -> str:
+        max_turns = self.manager.turn_budgets["pentester"]
+        continuation = (
+            "If a concrete unfinished test still needs another turn, return exactly this "
+            f"sentence: {CONTINUE_MARKER} Otherwise give your final response now. "
+            if number < max_turns else "Give your final response now. "
+        )
+        return (
+            "Continue the same delegated test within the frozen scope using reviewed native "
+            "tools. Submit each observed candidate with concrete evidence promptly. "
+            f"Delegated goal: {delegated_goal}. "
+            f"{continuation}"
+            f"This is pentester turn {number} of {max_turns}."
         )

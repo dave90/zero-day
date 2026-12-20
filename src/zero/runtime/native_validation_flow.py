@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 
 from pydantic import ValidationError
 
@@ -137,7 +137,8 @@ def completed_actor_message(manager: NativeActorManager, session_id: str,
 async def run_bounded_actor_turns(
     manager: NativeActorManager, cancel: asyncio.Event, *, actor_id: str,
     session_id: str, first_turn_id: str, first_prompt: str, turn_timeout: float,
-    max_turns: int,
+    max_turns: int, on_completed_turn: Callable[[str], Awaitable[None]] | None = None,
+    continuation_prompt: Callable[[int], str] | None = None,
 ) -> tuple[str, str]:
     """Continue only when the actor explicitly asks for another bounded turn.
 
@@ -153,14 +154,14 @@ async def run_bounded_actor_turns(
         turn_id = first_turn_id if number == 1 else f"{first_turn_id}-{number}"
         if number == 1:
             prompt = first_prompt
-            if max_turns > 1:
+            if max_turns > 1 and continuation_prompt is None:
                 prompt += (
                     "\nIf more investigation needs another model turn, return exactly "
                     f"this sentence (without quotes): {CONTINUE_MARKER} "
                     f"Native turn 1 of {max_turns}."
                 )
         else:
-            prompt = (
+            prompt = continuation_prompt(number) if continuation_prompt is not None else (
                 "Continue the same investigation within the frozen scope. All actions still "
                 "require Command Validator review. If you need another model turn after this "
                 f"one, return exactly this sentence (without quotes): {CONTINUE_MARKER} "
@@ -182,6 +183,10 @@ async def run_bounded_actor_turns(
         status = terminal["payload"]["status"]
         if status != "completed" or cancel.is_set():
             return "cancelled" if cancel.is_set() else status, turn_id
+        if on_completed_turn is not None:
+            # The manager has acknowledged this completed turn before the
+            # caller may hand its candidate events to independent validators.
+            await on_completed_turn(turn_id)
         try:
             message = completed_actor_message(manager, session_id, actor_id, turn_id)
         except NativeValidationOutputError:

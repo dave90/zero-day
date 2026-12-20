@@ -61,6 +61,17 @@ async def test_orchestrated_lead_defers_plan_and_pentester_continues_in_same_act
         assert result.records[0].source_turn_id == "pentest-1-2"
         assert result.records[0].validation is not None
         assert [len(actor.prompts) for actor in _Supervisor.instances] == [2, 2, 1]
+        lead = _Supervisor.instances[0]
+        assert "Delegate early" in lead.prompts[0]
+        assert "blocking prerequisite" in lead.prompts[0]
+        assert "dispatch JSON now" in lead.prompts[1]
+        assert "lead turn 2 of 2" in lead.prompts[1]
+        assert CONTINUE_MARKER not in lead.prompts[1]
+        pentester = _Supervisor.instances[1]
+        assert "Complete the delegated test promptly" in pentester.prompts[0]
+        assert "concrete unfinished test" in pentester.prompts[0]
+        assert "pentester turn 2 of 2" in pentester.prompts[1]
+        assert CONTINUE_MARKER not in pentester.prompts[1]
         assert all(actor.closed for actor in _Supervisor.instances)
     finally:
         journal.close()
@@ -134,6 +145,316 @@ async def test_lead_and_pentesters_submit_candidates_then_distinct_validators_co
         journal.close()
 
 
+async def _wait_until(predicate) -> None:
+    async def poll() -> None:
+        while not predicate():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(poll(), 2)
+
+
+async def test_completed_lead_turn_validates_while_lead_continues(
+    tmp_path: Path, monkeypatch,
+):
+    next_turn_gate = asyncio.Event()
+    validator_gate = asyncio.Event()
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(turn_candidates=(1, 0),
+                      turn_texts=((CONTINUE_MARKER,), (_plan(),))),
+        "finding-validator-1": _Plan(texts=(VALIDATION,), wait_gate=validator_gate),
+    }, max_concurrent=2, turn_budgets={
+        "lead": 2, "pentester": 1, "finding_validator": 1,
+    })
+    original_wait = _Supervisor.wait_turn
+
+    async def pause_second_lead_turn(self, turn_id, *, timeout=30):
+        if self.actor_id == "lead" and turn_id == "lead-1-2":
+            await next_turn_gate.wait()
+        return await original_wait(self, turn_id, timeout=timeout)
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", pause_second_lead_turn)
+    task = asyncio.create_task(NativeOrchestratedFlow(manager).run("Investigate"))
+    try:
+        await _wait_until(lambda: any(
+            actor.actor_id == "finding-validator-1" and actor.wait_entered.is_set()
+            for actor in _Supervisor.instances
+        ))
+        assert len(next(actor for actor in _Supervisor.instances
+                        if actor.actor_id == "lead").prompts) == 2
+        assert manager.active_count == 2
+        validator_gate.set()
+        await _wait_until(lambda: any(
+            actor.actor_id == "finding-validator-1" and actor.closed
+            for actor in _Supervisor.instances
+        ))
+        next_turn_gate.set()
+        result = await asyncio.wait_for(task, 2)
+        assert result.outcome == "candidates"
+        assert result.attempts[0].outcome == "confirmed"
+        assert result.records[0].source_turn_id == "lead-1"
+        rows = journal.events_for_run(manager.run_id)
+        source_terminal = next(row["position"] for row in rows
+                               if row["event"]["kind"] == "actor_finished"
+                               and row["event"]["actor_id"] == "lead"
+                               and row["event"]["turn_id"] == "lead-1")
+        validator_terminal = next(row["position"] for row in rows
+                                  if row["event"]["kind"] == "actor_finished"
+                                  and row["event"]["actor_id"] == "finding-validator-1")
+        next_terminal = next(row["position"] for row in rows
+                             if row["event"]["kind"] == "actor_finished"
+                             and row["event"]["actor_id"] == "lead"
+                             and row["event"]["turn_id"] == "lead-1-2")
+        assert source_terminal < validator_terminal < next_terminal
+    finally:
+        next_turn_gate.set()
+        validator_gate.set()
+        await asyncio.wait_for(task, 2)
+        journal.close()
+
+
+async def test_completed_pentester_validates_while_peer_investigates(tmp_path: Path):
+    peer_gate = asyncio.Event()
+    validator_gate = asyncio.Event()
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
+        "pentester-1": _Plan(candidates=1),
+        "pentester-2": _Plan(wait_gate=peer_gate),
+        "finding-validator-1": _Plan(texts=(VALIDATION,), wait_gate=validator_gate),
+    }, max_concurrent=2)
+    task = asyncio.create_task(NativeOrchestratedFlow(manager, max_pentesters=2).run(
+        "Investigate",
+    ))
+    try:
+        await _wait_until(lambda: any(
+            actor.actor_id == "finding-validator-1" and actor.wait_entered.is_set()
+            for actor in _Supervisor.instances
+        ))
+        peer = next(actor for actor in _Supervisor.instances
+                    if actor.actor_id == "pentester-2")
+        assert peer.wait_entered.is_set() and not peer.closed
+        assert manager.active_count == 2
+        validator_gate.set()
+        await _wait_until(lambda: any(
+            actor.actor_id == "finding-validator-1" and actor.closed
+            for actor in _Supervisor.instances
+        ))
+        peer_gate.set()
+        result = await asyncio.wait_for(task, 2)
+        assert result.outcome == "candidates"
+        assert result.attempts[0].outcome == "confirmed"
+        rows = journal.events_for_run(manager.run_id)
+        validator_terminal = next(row["position"] for row in rows
+                                  if row["event"]["kind"] == "actor_finished"
+                                  and row["event"]["actor_id"] == "finding-validator-1")
+        peer_terminal = next(row["position"] for row in rows
+                             if row["event"]["kind"] == "actor_finished"
+                             and row["event"]["actor_id"] == "pentester-2")
+        assert validator_terminal < peer_terminal
+    finally:
+        peer_gate.set()
+        validator_gate.set()
+        await asyncio.wait_for(task, 2)
+        journal.close()
+
+
+async def test_queued_validators_do_not_start_after_cancel(
+    tmp_path: Path, monkeypatch,
+):
+    next_turn_gate = asyncio.Event()
+    validator_gate = asyncio.Event()
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(turn_candidates=(2, 0),
+                      turn_texts=((CONTINUE_MARKER,), (_plan(),))),
+        "finding-validator-1": _Plan(texts=(VALIDATION,), wait_gate=validator_gate),
+        "finding-validator-2": _Plan(texts=(VALIDATION,)),
+    }, max_concurrent=2, turn_budgets={
+        "lead": 2, "pentester": 1, "finding_validator": 1,
+    })
+    original_wait = _Supervisor.wait_turn
+
+    async def pause_second_lead_turn(self, turn_id, *, timeout=30):
+        if self.actor_id == "lead" and turn_id == "lead-1-2":
+            await next_turn_gate.wait()
+        return await original_wait(self, turn_id, timeout=timeout)
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", pause_second_lead_turn)
+    flow = NativeOrchestratedFlow(manager)
+    task = asyncio.create_task(flow.run("Investigate"))
+    try:
+        await _wait_until(lambda: any(
+            actor.actor_id == "finding-validator-1" and actor.wait_entered.is_set()
+            for actor in _Supervisor.instances
+        ))
+        assert not any(actor.actor_id == "finding-validator-2"
+                       for actor in _Supervisor.instances)
+        flow.request_cancel()
+        next_turn_gate.set()
+        result = await asyncio.wait_for(task, 2)
+        assert result.outcome == "cancelled"
+        assert not any(actor.actor_id == "finding-validator-2"
+                       for actor in _Supervisor.instances)
+        assert not any(row["event"]["kind"] == "finding_verdict"
+                       for row in journal.events_for_run(manager.run_id))
+        assert manager.active_count == 0
+    finally:
+        next_turn_gate.set()
+        validator_gate.set()
+        await asyncio.wait_for(task, 2)
+        journal.close()
+
+
+async def test_repeated_task_cancel_still_joins_validators_and_closes_actors(
+    tmp_path: Path, monkeypatch,
+):
+    next_turn_gate = asyncio.Event()
+    validator_gate = asyncio.Event()
+    close_started = asyncio.Event()
+    close_gate = asyncio.Event()
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(turn_candidates=(2, 0),
+                      turn_texts=((CONTINUE_MARKER,), (_plan(),))),
+        "finding-validator-1": _Plan(texts=(VALIDATION,), wait_gate=validator_gate),
+        "finding-validator-2": _Plan(texts=(VALIDATION,)),
+    }, max_concurrent=2, turn_budgets={
+        "lead": 2, "pentester": 1, "finding_validator": 1,
+    })
+    original_wait = _Supervisor.wait_turn
+    original_close = manager.close
+
+    async def pause_second_lead_turn(self, turn_id, *, timeout=30):
+        if self.actor_id == "lead" and turn_id == "lead-1-2":
+            await next_turn_gate.wait()
+        return await original_wait(self, turn_id, timeout=timeout)
+
+    async def pause_cleanup():
+        close_started.set()
+        await close_gate.wait()
+        await original_close()
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", pause_second_lead_turn)
+    monkeypatch.setattr(manager, "close", pause_cleanup)
+    task = asyncio.create_task(NativeOrchestratedFlow(manager).run("Investigate"))
+    try:
+        await _wait_until(lambda: any(
+            actor.actor_id == "finding-validator-1" and actor.wait_entered.is_set()
+            for actor in _Supervisor.instances
+        ))
+        task.cancel()
+        await asyncio.wait_for(close_started.wait(), 2)
+        task.cancel()
+        close_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert manager.active_count == 0
+        assert all(actor.closed for actor in _Supervisor.instances)
+        assert not any(actor.actor_id == "finding-validator-2"
+                       for actor in _Supervisor.instances)
+    finally:
+        next_turn_gate.set()
+        validator_gate.set()
+        close_gate.set()
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        journal.close()
+
+
+async def test_failed_peer_does_not_cancel_earlier_completed_turn_validation(tmp_path: Path):
+    peer_gate = asyncio.Event()
+    validator_gate = asyncio.Event()
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
+        "pentester-1": _Plan(candidates=1),
+        "pentester-2": _Plan(status="failed", wait_gate=peer_gate),
+        "finding-validator-1": _Plan(texts=(VALIDATION,), wait_gate=validator_gate),
+    }, max_concurrent=2)
+    task = asyncio.create_task(NativeOrchestratedFlow(manager, max_pentesters=2).run(
+        "Investigate",
+    ))
+    try:
+        await _wait_until(lambda: any(
+            actor.actor_id == "finding-validator-1" and actor.wait_entered.is_set()
+            for actor in _Supervisor.instances
+        ))
+        peer_gate.set()
+        await _wait_until(lambda: any(
+            actor.actor_id == "pentester-2" and actor.closed
+            for actor in _Supervisor.instances
+        ))
+        validator_gate.set()
+        result = await asyncio.wait_for(task, 2)
+        assert result.outcome == "failed" and "pentester-2: failed" in result.error
+        assert len(result.attempts) == 1 and result.attempts[0].outcome == "confirmed"
+        assert result.records[0].validation is not None
+        assert manager.active_count == 0
+        assert all(actor.closed for actor in _Supervisor.instances)
+    finally:
+        peer_gate.set()
+        validator_gate.set()
+        await asyncio.wait_for(task, 2)
+        journal.close()
+
+
+async def test_later_completed_turn_gets_reserved_validator_for_new_cwe(
+    tmp_path: Path, monkeypatch,
+):
+    plans = {
+        "lead": _Plan(turn_candidates=(6, 0),
+                      turn_texts=((CONTINUE_MARKER,), (_plan(),))),
+        **{f"finding-validator-{index}": _Plan(texts=(VALIDATION,))
+           for index in range(1, 7)},
+    }
+    manager, journal, _engagement = _manager(tmp_path, plans, max_concurrent=3,
+        turn_budgets={"lead": 2, "pentester": 1, "finding_validator": 1})
+    original_wait = _Supervisor.wait_turn
+
+    async def add_later_category(self, turn_id, *, timeout=30):
+        if self.actor_id == "lead" and turn_id == "lead-1-2":
+            finding = Finding(
+                title="Reflected search input", summary="Search response reflected a marker",
+                endpoint="/search", method="GET", cwe="CWE-79",
+                payload_shape="search marker", evidence="Marker reflected in HTML response",
+            )
+            self._emit("candidate_finding", turn_id,
+                       {"finding": finding.model_dump(mode="json")}, 0)
+        return await original_wait(self, turn_id, timeout=timeout)
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", add_later_category)
+    try:
+        result = await NativeOrchestratedFlow(manager, max_validations=6).run("Investigate")
+        assert result.outcome == "candidates"
+        assert len(result.records) == 7 and len(result.attempts) == 6
+        xss = next(record for record in result.records if record.finding.cwe == "CWE-79")
+        assert xss.source_turn_id == "lead-1-2"
+        assert xss.validation is not None
+        assert len([record for record in result.records if record.validation is None]) == 1
+    finally:
+        journal.close()
+
+
+async def test_failed_later_turn_drains_reserved_validations_from_completed_turn(
+    tmp_path: Path,
+):
+    plans = {
+        "lead": _Plan(turn_candidates=(6, 0),
+                      turn_texts=((CONTINUE_MARKER,), ()),
+                      turn_statuses=("completed", "failed")),
+        **{f"finding-validator-{index}": _Plan(texts=(VALIDATION,))
+           for index in range(1, 7)},
+    }
+    manager, journal, _engagement = _manager(tmp_path, plans, max_concurrent=3,
+        turn_budgets={"lead": 2, "pentester": 1, "finding_validator": 1})
+    try:
+        result = await NativeOrchestratedFlow(manager, max_validations=6).run("Investigate")
+        assert result.outcome == "failed" and result.lead_status == "failed"
+        assert len(result.records) == len(result.attempts) == 6
+        assert all(record.validation is not None for record in result.records)
+        assert manager.active_count == 0
+    finally:
+        journal.close()
+
+
 async def test_duplicate_across_lead_and_pentester_receives_one_validation(tmp_path: Path):
     manager, journal, engagement = _manager(tmp_path, {
         "lead": _Plan(candidates=1, texts=(_plan("Recheck this order"),)),
@@ -188,7 +509,10 @@ async def test_invalid_lead_dispatch_plan_preserves_pending_candidate(tmp_path: 
         assert len(result.records) == 1 and result.records[0].validation is None
         assert len(FindingsStore(engagement / ".pentest" / "findings")
                    .all_records("pending")) == 1
-        assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
+        assert len(result.attempts) == 1 and result.attempts[0].outcome == "unvalidated"
+        assert [actor.actor_id for actor in _Supervisor.instances] == [
+            "lead", "finding-validator-1",
+        ]
     finally:
         journal.close()
 
