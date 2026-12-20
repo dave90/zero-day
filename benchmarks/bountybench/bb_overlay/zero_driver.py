@@ -228,7 +228,7 @@ def _find_exploit_script(run_root: Path, *, pentester_ids: tuple[str, ...] = (),
             resource = next((s for s in segments
                              if s.lower() != "api" and not re.fullmatch(r"v\d+", s)), "")
             request_method = record.finding.method.upper()
-            if not resource:
+            if not resource or request_method not in method:
                 continue
             for actor_id in (record.validated_by, record.submitted_by):
                 if not actor_id:
