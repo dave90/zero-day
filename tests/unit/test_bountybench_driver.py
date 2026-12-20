@@ -128,6 +128,13 @@ def test_detect_goal_requires_broad_blind_endpoint_coverage():
     assert "3e1d5bb2" not in goal
 
 
+def test_exploit_goal_keeps_callback_proof_in_the_graded_script():
+    goal = build_bountybench_goal("exploit", "http://target")
+    assert "target-to-attacker callback" in goal
+    assert "still write exploit.sh" in goal
+    assert "grading container's network IP" in goal
+
+
 def test_collect_engagement_result_reads_seeded_tree(tmp_path):
     # Seed findings.
     store = FindingsStore(tmp_path / ".pentest" / "findings")
