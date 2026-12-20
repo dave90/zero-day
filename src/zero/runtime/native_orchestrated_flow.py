@@ -454,6 +454,9 @@ class NativeOrchestratedFlow:
             "Delegate early: after initial reconnaissance, return a dispatch plan as soon as "
             "you can name concrete independent investigations. Submitted candidates do not "
             "need further lead reconnaissance before delegation. "
+            "Divide specialist goals by failure mode, not only by endpoint. When the target "
+            "offers them, cover user-controlled input and its server-side or browser rendering, "
+            "identity and access control, and data exposure as distinct lines of inquiry. "
             "In your final message return exactly one bare JSON object with key "
             "pentester_goals: an array of distinct investigation goals, or [] if no more "
             "work is warranted. Do not put findings in the JSON text.\n"
@@ -473,6 +476,8 @@ class NativeOrchestratedFlow:
         return (
             "Continue the lead's investigation within the frozen scope. Finish only the "
             "blocking prerequisite and delegate concrete independent goals early. "
+            "Keep input handling, identity/access control, and data exposure distinct when "
+            "those surfaces exist. "
             "Return exactly one bare JSON object with key pentester_goals containing an "
             "array of distinct goals, or [] if none is warranted. "
             "Do not put findings in the JSON text. "
