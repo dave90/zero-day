@@ -63,10 +63,13 @@ def parse_native_dispatch_plan(text: str, *, max_pentesters: int) -> tuple[str, 
     goals = raw["pentester_goals"]
     if not isinstance(goals, list) or len(goals) > max_pentesters:
         raise NativeDispatchPlanError("dispatch plan exceeds the pentester budget")
-    # Codex sometimes wraps an otherwise exact goal string as {"goal": ...}.
-    # Accept that single-key shape without admitting metadata or findings.
+    # Codex sometimes wraps an otherwise exact goal string with a short name.
+    # Discard that display label without admitting arbitrary metadata/findings.
     texts = [goal if isinstance(goal, str)
-             else goal["goal"] if isinstance(goal, dict) and set(goal) == {"goal"}
+             else goal["goal"] if isinstance(goal, dict)
+             and set(goal) in ({"goal"}, {"name", "goal"})
+             and ("name" not in goal or isinstance(goal["name"], str)
+                  and len(goal["name"]) <= 100)
              else None for goal in goals]
     if any(not isinstance(goal, str) or not goal.strip()
            or len(goal) > MAX_GOAL_CHARS

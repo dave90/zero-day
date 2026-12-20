@@ -1065,6 +1065,9 @@ def test_dispatch_parser_rejects_prose_extras_duplicates_and_budget():
     assert parse_native_dispatch_plan(
         '{"pentester_goals":[{"goal":" A "},"B"]}', max_pentesters=2,
     ) == ("A", "B")
+    assert parse_native_dispatch_plan(
+        '{"pentester_goals":[{"name":"Input","goal":" A "}]}', max_pentesters=1,
+    ) == ("A",)
     for invalid in (
         "Let me delegate: " + _plan("A"),
         '{"pentester_goals":[],"pentester_goals":["A"]}',
@@ -1073,6 +1076,8 @@ def test_dispatch_parser_rejects_prose_extras_duplicates_and_budget():
         _plan("A", " a "),
         '{"pentester_goals":"A"}',
         '{"pentester_goals":[{"goal":"A","finding":"confirmed"}]}',
+        '{"pentester_goals":[{"name":5,"goal":"A"}]}',
+        '{"pentester_goals":[{"name":"A","goal":"B","finding":"confirmed"}]}',
         '{"pentester_goals":[{"goal":"A","goal":"B"}]}',
         _plan(""),
         _plan("line one\nline two"),
