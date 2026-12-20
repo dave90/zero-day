@@ -104,15 +104,13 @@ class NativeCandidateSelector:
     sources that actually produced claims. Stable input order breaks ties.
     """
 
-    def __init__(self, max_validations: int, *, min_followup_severity: str | None = None
-                 ) -> None:
+    def __init__(self, max_validations: int, *, triage_followups: bool = False) -> None:
         if type(max_validations) is not int or max_validations < 1:
             raise ValueError("max_validations must be positive")
-        if min_followup_severity not in {None, "high", "critical"}:
-            raise ValueError("unsupported follow-up severity")
+        if type(triage_followups) is not bool:
+            raise ValueError("triage_followups must be a bool")
         self.max_validations = max_validations
-        self._min_followup_rank = (_SEVERITY_RANK[min_followup_severity]
-                                   if min_followup_severity else -1)
+        self._triage_followups = triage_followups
         # The first completed investigator may submit many claims before its
         # peers finish. A third of the budget per source leaves room for later
         # endpoint and actor coverage without delaying all validation.
@@ -162,11 +160,14 @@ class NativeCandidateSelector:
                 ready.append(self._take(chosen))
                 source_records.remove(chosen)
                 count = 1
-            # Keep lower-impact follow-up claims pending while other sources
-            # and later turns may produce distinct, stronger evidence. The
-            # source's first claim still gets a prompt validator regardless.
+            # Keep weaker or repeated-category follow-ups pending while other
+            # sources and later turns may produce distinct claims. The source's
+            # first claim still gets a prompt validator regardless.
+            seen_categories = {_category(record) for record in self._selected}
             strong = [record for record in source_records
-                      if _severity(record) >= self._min_followup_rank]
+                      if not self._triage_followups
+                      or (_severity(record) >= 3 and _category(record)
+                          and _category(record) not in seen_categories)]
             while (count < self._source_share and strong
                    and (self.max_validations <= 2
                         or len(self._selected) < self.max_validations
@@ -181,7 +182,7 @@ class NativeCandidateSelector:
                     and len(self._selected) < self.max_validations - 2):
                 seen_categories = {_category(record) for record in self._selected}
                 later = (record for record in source_records
-                         if _severity(record) >= self._min_followup_rank
+                         if (not self._triage_followups or _severity(record) >= 3)
                          and _category(record)
                          and _category(record) not in seen_categories)
                 chosen = self._best(later)

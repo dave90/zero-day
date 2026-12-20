@@ -123,7 +123,7 @@ class NativeOrchestratedFlow:
         self._validator_slots = asyncio.Semaphore(max(1, manager.max_concurrent - 1))
         self._validation_tasks: list[asyncio.Task[NativeValidationAttempt | None]] = []
         self._candidate_selector = NativeCandidateSelector(
-            max_validations, min_followup_severity="high",
+            max_validations, triage_followups=True,
         )
         self._timed_out_handoff_actors: set[str] = set()
         self._used = False

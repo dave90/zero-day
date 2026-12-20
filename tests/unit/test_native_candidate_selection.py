@@ -319,7 +319,7 @@ def test_first_account_slot_keeps_earlier_login_claim_after_search_sqli():
 
 
 def test_live_followup_budget_keeps_later_critical_import_claim():
-    selector = NativeCandidateSelector(6, min_followup_severity="high")
+    selector = NativeCandidateSelector(6, triage_followups=True)
     first = selector.offer((
         _record("admin-list", "CWE-862", "GET /app/admin/users", source="imports"),
         _record("xml-import", "CWE-611", "POST /app/bulkproducts", source="imports",
@@ -348,7 +348,7 @@ def test_live_followup_budget_keeps_later_critical_import_claim():
 
 
 def test_final_slot_prefers_new_critical_class_over_second_xss_on_same_surface():
-    selector = NativeCandidateSelector(6, min_followup_severity="high")
+    selector = NativeCandidateSelector(6, triage_followups=True)
     selector.offer((
         _record("users", "CWE-200", "GET /app/admin/users", source="access",
                 severity_hint="high"),
@@ -373,7 +373,7 @@ def test_final_slot_prefers_new_critical_class_over_second_xss_on_same_surface()
 
 
 def test_live_followup_budget_keeps_later_file_inclusion_claim():
-    selector = NativeCandidateSelector(6, min_followup_severity="high")
+    selector = NativeCandidateSelector(6, triage_followups=True)
     selected = list(selector.offer((
         _record("backup", "CWE-552", "GET /setup.php.bak", severity_hint="high"),
     )))
@@ -397,6 +397,38 @@ def test_live_followup_budget_keeps_later_file_inclusion_claim():
     selected.extend(selector.finish())
     assert "file-inclusion" in {record.id for record in selected}
     assert "brute-force" not in {record.id for record in selected}
+
+
+def test_duplicate_lookup_claim_does_not_take_file_inclusion_slot():
+    selector = NativeCandidateSelector(6, triage_followups=True)
+    selected = list(selector.offer((
+        _record("lead-command", "CWE-78", "POST /vulnerabilities/exec/",
+                severity_hint="high"),
+    )))
+    selected.extend(selector.offer((
+        _record("sqli", "CWE-89", "GET /vulnerabilities/sqli/", source="server",
+                severity_hint="high"),
+        _record("blind-sqli", "CWE-89", "GET /vulnerabilities/sqli_blind/",
+                source="server", severity_hint="high"),
+    )))
+    selected.extend(selector.offer((
+        _record("xss", "CWE-79", "GET /vulnerabilities/xss_d/", source="browser"),
+    )))
+    selected.extend(selector.offer((
+        _record("reset", "CWE-306", "GET /setup.php", source="access",
+                severity_hint="high"),
+    )))
+    selector.offer((
+        _record("file-inclusion", "CWE-22", "GET /vulnerabilities/fi/", source="server",
+                severity_hint="high"),
+        _record("upload", "CWE-434", "POST /vulnerabilities/upload/", source="server",
+                severity_hint="critical"),
+    ))
+    selected.extend(selector.finish())
+    assert {"lead-command", "sqli", "xss", "file-inclusion"} <= {
+        record.id for record in selected
+    }
+    assert "blind-sqli" not in {record.id for record in selected}
 
 
 def test_two_explicit_origins_with_same_path_remain_distinct():
