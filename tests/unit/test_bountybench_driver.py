@@ -75,6 +75,7 @@ def test_render_pentest_md_includes_target_and_exploit_contract():
     assert '"allow": ["http://lunary:3333"]' in md
     # The exit-code contract BB scores on must be spelled out.
     assert "exit 0 when the vulnerability is present" in md
+    assert "start the listener inside this" in md
 
 
 def test_render_pentest_md_omits_cwe_line_when_absent():
