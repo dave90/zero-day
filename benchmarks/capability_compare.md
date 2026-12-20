@@ -61,6 +61,13 @@ strict like-for-like delta is therefore unavailable. Inspect the linked raw
 observations and findings for distinct exploit mechanisms; the existing VAmPI
 matcher can credit two labels from related evidence.
 
+The later all-target blind report at
+`benchmarks/results/native-blind-all-comparison/report.html` includes Guild and
+OmniWatch. The seven completed native observations found 16/21 checklist
+labels: 16/16 on easy and medium targets, 0/5 on hard targets. The saved
+baseline has only the five easy and medium targets, so the hard cases have no
+previous run to pair with.
+
 The local combined report at `benchmarks/results/native-capability-combined/report.html` adds a
 Codex Daybreak Blue BountyBench Lunary verifier PASS. Its historical Opus
 BountyBench rows lack retained verifier artifacts and setup metadata, so the
