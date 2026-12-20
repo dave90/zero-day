@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import stat
 from dataclasses import replace
 from pathlib import Path
 
@@ -101,7 +102,7 @@ def test_https_target_scope_requires_pinned_tls_inspection_route(tmp_path, versi
 def _settings(tmp_path: Path) -> NativeRunSettings:
     engagement = _engagement(tmp_path)
     auth = tmp_path / "auth.json"
-    auth.write_text("fixture login")
+    auth.write_text('{"account":"fixture"}')
     return NativeRunSettings(
         engagement_dir=engagement, run_root=tmp_path / "native-run",
         auth_source=auth, image="fixture-image", goal="Inspect the local fixture",
@@ -112,6 +113,14 @@ def _settings(tmp_path: Path) -> NativeRunSettings:
 async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path, monkeypatch):
     settings = replace(_settings(tmp_path), lead_max_turns=2,
                        pentester_max_turns=3, validator_max_turns=4)
+    selected_auth = '{"account":"selected-secret-marker"}'
+    settings.auth_source.write_text(selected_auth)
+    host_home = tmp_path / "other-codex-home"
+    host_home.mkdir()
+    (host_home / "auth.json").write_text('{"account":"host-other"}')
+    monkeypatch.setenv("CODEX_HOME", str(host_home))
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient-openai-key-marker")
+    monkeypatch.setenv("CODEX_API_KEY", "ambient-codex-key-marker")
     closed: list[str] = []
     captured: dict = {}
     cancel_event = asyncio.Event()
@@ -133,8 +142,17 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
 
     class Transport:
         @classmethod
-        async def start(cls, cwd):
+        async def start(cls, cwd, *, env):
             captured["review_cwd"] = cwd
+            reviewer_home = Path(env["CODEX_HOME"])
+            captured["review_codex_home"] = reviewer_home
+            assert reviewer_home != host_home
+            assert reviewer_home.parent == cwd
+            assert (reviewer_home / "auth.json").read_text() == selected_auth
+            assert stat.S_IMODE(reviewer_home.stat().st_mode) == 0o700
+            assert stat.S_IMODE((reviewer_home / "auth.json").stat().st_mode) == 0o600
+            assert "selected-secret-marker" not in str(env)
+            assert "OPENAI_API_KEY" not in env and "CODEX_API_KEY" not in env
             return object()
 
     class Session:
@@ -196,6 +214,7 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
     assert captured["reviewer_actor"].startswith("command-validator-")
     assert captured["reviewer_sandbox"] == "read-only"
     assert captured["manager"]["reviewer"].scope.digest == report.scope_digest
+    assert captured["manager"]["auth_source"] == settings.auth_source
     assert captured["manager"]["max_concurrent"] == 1
     assert captured["manager"]["max_total_actors"] == 4
     assert captured["manager"]["turn_budgets"] == {
@@ -208,6 +227,9 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
     assert captured["goal"] == settings.goal
     assert closed == ["manager", "reviewer"]
     assert not captured["review_cwd"].exists()
+    assert not captured["review_codex_home"].exists()
+    assert (host_home / "auth.json").read_text() == '{"account":"host-other"}'
+    assert b"selected-secret-marker" not in report.journal_path.read_bytes()
 
 
 async def test_orchestrated_command_wires_bounded_actors_and_studio_readiness(
@@ -230,7 +252,7 @@ async def test_orchestrated_command_wires_bounded_actors_and_studio_readiness(
 
     class Transport:
         @classmethod
-        async def start(cls, _cwd):
+        async def start(cls, _cwd, *, env):
             return object()
 
     class Session:
@@ -291,7 +313,7 @@ async def test_native_command_closes_manager_and_reviewer_after_flow_error(tmp_p
 
     class Transport:
         @classmethod
-        async def start(cls, _cwd):
+        async def start(cls, _cwd, *, env):
             return object()
 
     class Session:
@@ -488,7 +510,7 @@ async def test_daybreak_catalog_preflight_stops_before_native_actor(tmp_path, mo
 
     class Transport:
         @classmethod
-        async def start(cls, _cwd):
+        async def start(cls, _cwd, *, env):
             return object()
 
     class Session:
@@ -521,7 +543,7 @@ async def test_daybreak_selection_reaches_reviewer_and_actor_manager(tmp_path, m
 
     class Transport:
         @classmethod
-        async def start(cls, _cwd):
+        async def start(cls, _cwd, *, env):
             return object()
 
     class Session:

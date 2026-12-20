@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
 import re
 import shutil
 import socket
@@ -25,6 +26,7 @@ from zero.orchestrator.frozen_scope import FrozenScope, Origin, freeze_pentest_m
 from zero.runtime.command_review import CommandValidatorAgent, OperatorReview
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_actor_manager import NativeActorManager
+from zero.runtime.native_codex_auth import CodexAuthStateError, NativeCodexAuthState
 from zero.runtime.native_orchestrated_flow import NativeOrchestratedFlow, NativeOrchestratedResult
 from zero.runtime.native_single_flow import NativeSingleAgentFlow, NativeSingleFlowResult
 
@@ -193,7 +195,18 @@ async def run_native_codex(settings: NativeRunSettings, *,
         journal_home.mkdir(mode=0o700)
         if stat.S_IMODE(journal_home.stat().st_mode) != 0o700:
             raise NativeCLIError("native host journal directory must be private")
-        transport = await CodexStdioTransport.start(review_home)
+        # The reviewer and Daybreak catalog preflight must use the same selected
+        # login as the Kali actors. A separate private home keeps host Codex
+        # config (especially hooks) out of the Command Validator session.
+        reviewer_auth = NativeCodexAuthState(review_home)
+        try:
+            reviewer_auth.current_or_seed(auth)
+        except CodexAuthStateError as exc:
+            raise NativeCLIError("Codex login file is invalid or cannot be copied") from exc
+        reviewer_env = {key: value for key, value in os.environ.items()
+                        if key not in {"OPENAI_API_KEY", "CODEX_API_KEY"}}
+        reviewer_env["CODEX_HOME"] = str(reviewer_auth.root)
+        transport = await CodexStdioTransport.start(review_home, env=reviewer_env)
         session = CodexAppServerSession(
             transport, actor_id="command-validator-" + run_id, cwd=review_home,
             sandbox="read-only", model=settings.model,

@@ -30,6 +30,10 @@ uv run zero native-run \
   --goal 'Inspect the scoped instance'
 ```
 
+`--auth-source` selects the Codex login used by both the host Command
+Validator and the Kali actors. The host reviewer receives a temporary private
+`CODEX_HOME` with a copy of that login; the copy is removed after the run.
+
 To select Codex Daybreak Blue for the lead, every dispatched actor, and the
 Command Validator, add `--daybreak-blue --model gpt-6-sol`. `--daybreak-blue`
 uses `gpt-6-sol` when `--model` is omitted. The host checks the authenticated
