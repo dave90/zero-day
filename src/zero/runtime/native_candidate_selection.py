@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
+from zero.findings.dedup import normalize_endpoint
 from zero.findings.schema import FindingRecord
 
 
@@ -21,8 +22,9 @@ def _category(record: FindingRecord) -> str:
 
 def _route(record: FindingRecord) -> str:
     # Query values often contain the reproducer payload. They should not make
-    # repeated claims on the same route look like independent surfaces.
-    endpoint = record.finding.endpoint.strip().casefold().split("?", 1)[0].rstrip("/")
+    # repeated claims on the same route look like independent surfaces. Use
+    # the finding normalizer so an embedded HTTP method and a bare path agree.
+    endpoint = normalize_endpoint(record.finding.endpoint).split("?", 1)[0].casefold()
     return f"{record.finding.method.strip().upper()} {endpoint}"
 
 

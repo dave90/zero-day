@@ -89,6 +89,17 @@ def test_category_then_route_then_source_breaks_ties_stably():
     assert [record.id for record in selector.offer(records)] == ["a", "d", "c", "e"]
 
 
+def test_embedded_method_and_bare_path_share_one_route():
+    selector = NativeCandidateSelector(2)
+    records = (
+        _record("a", "CWE-89", "GET /orders"),
+        _record("b", "CWE-89", "/orders"),
+        _record("c", "CWE-89", "GET /profile"),
+    )
+    assert [record.id for record in selector.offer(records)] == ["a", "c"]
+    assert selector.finish() == ()
+
+
 @pytest.mark.parametrize("invalid", [0, -1, True, 1.5])
 def test_invalid_budget_rejected(invalid):
     with pytest.raises(ValueError, match="max_validations"):
