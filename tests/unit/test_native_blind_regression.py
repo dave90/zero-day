@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import shutil
+import sqlite3
+import stat
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,14 +19,19 @@ from tests.regression.conftest import (
 from tests.regression.manifest import TargetSpec, VulnSpec
 from tests.regression.manifest import TARGETS
 from tests.regression.native_blind import (
-    NativeCleanupError, blind_native_brief, fence_native_run_containers,
+    DEFAULT_NATIVE_BLIND_ARTIFACT_ROOT, NativeCleanupError, blind_native_brief,
+    fence_native_run_containers, persist_native_blind_evidence,
     run_native_with_deadline, score_native_blind,
 )
 from tests.regression.test_regression_blind import PENTEST_MD_TEMPLATE
+from zero.findings.schema import Finding, FindingRecord
+from zero.findings.store import FindingsStore
 from zero.llm.agent_session import AgentEvent
 from zero.orchestrator.frozen_scope import Origin, parse_scope
+from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_cli import NativeRunSettings
 from zero.runtime.native_worker import NativeSessionWorker
+from zero.runtime.protocol import HostEvent
 
 
 SPEC = TargetSpec(
@@ -124,6 +133,135 @@ def test_no_reviewed_kali_tool_is_incomplete_instead_of_zero_coverage(tmp_path: 
     assert saved["expected_vulns"] == ["sqli"]
     assert saved["found_vulns"] == []
     assert saved["reason"] == result.error
+
+
+def test_incomplete_native_evidence_survives_temporary_run_cleanup(tmp_path: Path):
+    assert DEFAULT_NATIVE_BLIND_ARTIFACT_ROOT.parts[-2:] == (
+        ".pentest", "native-blind-runs",
+    )
+    brief = blind_native_brief(SPEC, "http://host.docker.internal:18081")
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(brief)
+    store = FindingsStore(engagement / ".pentest" / "findings")
+    store.submit_pending(FindingRecord(
+        id="candidate-1", dedup_hash="fixture-hash", submitted_by="lead",
+        finding=Finding(title="Observed candidate", summary="Independent review pending",
+                        endpoint="GET /sample", cwe="CWE-89", evidence="Synthetic response"),
+    ))
+    journal_path = tmp_path / "native-run-host" / "native-1.sqlite3"
+    with RuntimeJournal(journal_path) as journal:
+        journal.append_host(HostEvent(
+            session_id="native-lead", run_id="native-1", event_id="started",
+            origin="supervisor", actor_id="lead", kind="session_started",
+            payload={"container": "synthetic"},
+        ))
+    auth = tmp_path / "auth.json"
+    auth.write_text('{"secret":"synthetic-codex-auth-marker"}')
+    run_root = tmp_path / "native-run"
+    run_root.mkdir()
+    (run_root / "private-state").write_text("synthetic-run-root-marker")
+    digest = hashlib.sha256(brief.encode()).hexdigest()
+    observation = score_native_blind(
+        SPEC, store, report=None, journal_rows=[], error="lead timed out",
+        run_id="native-1", scope_digest=digest, journal_path=journal_path,
+    )
+    retained, path = persist_native_blind_evidence(
+        observation, artifact_root=tmp_path / "durable", brief=brief,
+        journal_path=journal_path, store=store,
+    )
+    shutil.rmtree(engagement)
+    shutil.rmtree(run_root)
+    shutil.rmtree(journal_path.parent)
+    auth.unlink()
+
+    assert retained.status == "incomplete"
+    assert path == tmp_path / "durable" / "native-1" / "observation.json"
+    assert {file.name for file in path.parent.iterdir()} == {
+        "observation.json", "journal.sqlite3", "pentest.md", "findings.json",
+    }
+    assert stat.S_IMODE(path.parent.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert all(stat.S_IMODE(file.stat().st_mode) == 0o600 for file in path.parent.iterdir())
+    saved = json.loads(path.read_text())
+    assert saved["status"] == "incomplete"
+    assert saved["journal_path"] == str(path.parent / "journal.sqlite3")
+    assert saved["artifact_path"] == saved["journal_path"]
+    assert (path.parent / "pentest.md").read_text() == brief
+    findings = json.loads((path.parent / "findings.json").read_text())
+    assert [record["id"] for record in findings["records"]] == ["candidate-1"]
+    with sqlite3.connect(path.parent / "journal.sqlite3") as journal:
+        assert journal.execute("SELECT kind FROM events").fetchall() == [("session_started",)]
+    assert all(b"synthetic-codex-auth-marker" not in file.read_bytes()
+               and b"synthetic-run-root-marker" not in file.read_bytes()
+               for file in path.parent.iterdir())
+
+
+def test_native_evidence_without_journal_retains_empty_path(tmp_path: Path):
+    brief = blind_native_brief(SPEC, "http://host.docker.internal:18081")
+    store = FindingsStore(tmp_path / "engagement" / ".pentest" / "findings")
+    observation = score_native_blind(
+        SPEC, store, report=None, journal_rows=[], error="target setup incomplete",
+        run_id="native-missing", scope_digest=hashlib.sha256(brief.encode()).hexdigest(),
+        journal_path=tmp_path / "missing.sqlite3",
+    )
+    retained, path = persist_native_blind_evidence(
+        observation, artifact_root=tmp_path / "durable", brief=brief,
+        journal_path=tmp_path / "missing.sqlite3", store=store,
+    )
+    assert retained.journal_path == ""
+    assert {file.name for file in path.parent.iterdir()} == {
+        "observation.json", "pentest.md", "findings.json",
+    }
+    saved = json.loads(path.read_text())
+    assert saved["journal_path"] == saved["artifact_path"] == ""
+    assert saved["status"] == "incomplete"
+
+
+def test_failed_journal_backup_downgrades_complete_result_and_retains_other_evidence(
+    tmp_path: Path,
+):
+    brief = blind_native_brief(SPEC, "http://host.docker.internal:18081")
+    digest = hashlib.sha256(brief.encode()).hexdigest()
+    store = FindingsStore(tmp_path / "engagement" / ".pentest" / "findings")
+    journal_path = tmp_path / "corrupt.sqlite3"
+    journal_path.write_bytes(b"not a SQLite database")
+    report = _report("no_candidates")
+    report.scope_digest = digest
+    report.journal_path = journal_path
+    observation = score_native_blind(SPEC, store, report=report, journal_rows=ROWS)
+    assert observation.status == "complete"
+    retained, path = persist_native_blind_evidence(
+        observation, artifact_root=tmp_path / "durable", brief=brief,
+        journal_path=journal_path, store=store,
+    )
+    assert retained.status == "incomplete"
+    assert retained.error == "host journal backup unavailable"
+    assert {file.name for file in path.parent.iterdir()} == {
+        "observation.json", "pentest.md", "findings.json",
+    }
+    saved = json.loads(path.read_text())
+    assert saved["journal_path"] == saved["artifact_path"] == ""
+    assert saved["status"] == "incomplete"
+    assert saved["reason"] == "host journal backup unavailable"
+
+
+def test_native_evidence_rejects_nonprivate_override_root(tmp_path: Path):
+    brief = blind_native_brief(SPEC, "http://host.docker.internal:18081")
+    store = FindingsStore(tmp_path / "engagement" / ".pentest" / "findings")
+    observation = score_native_blind(
+        SPEC, store, report=None, journal_rows=[], error="target unavailable",
+        run_id="native-1", scope_digest=hashlib.sha256(brief.encode()).hexdigest(),
+    )
+    root = tmp_path / "public"
+    root.mkdir(mode=0o755)
+    root.chmod(0o755)
+    with pytest.raises(ValueError, match="must be private"):
+        persist_native_blind_evidence(
+            observation, artifact_root=root, brief=brief,
+            journal_path=tmp_path / "missing.sqlite3", store=store,
+        )
+    assert not (root / observation.run_id).exists()
 
 
 def test_approval_from_another_actor_or_after_tool_does_not_complete_run():

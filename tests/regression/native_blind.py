@@ -7,9 +7,14 @@ failures are recorded separately from missed vulnerabilities.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import re
+import sqlite3
+import stat
 import subprocess
+from contextlib import closing
 from dataclasses import dataclass
 from dataclasses import replace
 from pathlib import Path
@@ -17,11 +22,59 @@ from typing import Awaitable, Callable
 
 from tests.regression.assertions import CoverageResult, score_coverage
 from tests.regression.manifest import TargetSpec
+from zero.findings.store import FindingsStore
 from zero.runtime.native_cli import NativeRunReport, NativeRunSettings, run_native_codex
 
 
 class NativeCleanupError(RuntimeError):
     """A native run cannot be scored while an actor may survive its teardown."""
+
+
+DEFAULT_NATIVE_BLIND_ARTIFACT_ROOT = (
+    Path(__file__).resolve().parents[2] / ".pentest" / "native-blind-runs"
+)
+
+
+def _write_private_text(path: Path, value: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            os.fchmod(output.fileno(), 0o600)
+            output.write(value)
+            output.flush()
+            os.fsync(output.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _private_directory(path: Path, *, create_parent: bool = False) -> None:
+    path.mkdir(mode=0o700, parents=create_parent, exist_ok=create_parent)
+    if (path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.getuid()
+            or stat.S_IMODE(path.stat().st_mode) != 0o700):
+        raise ValueError("native blind evidence directory must be private")
+
+
+def _backup_journal(source: Path, destination: Path) -> None:
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("native blind journal source must be a regular file")
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.fchmod(fd, 0o600)
+    os.close(fd)
+    try:
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as original:
+            with closing(sqlite3.connect(destination)) as retained:
+                original.backup(retained)
+                retained.execute("PRAGMA journal_mode=DELETE")
+                if retained.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise ValueError("native blind journal backup is invalid")
+                retained.commit()
+        if stat.S_IMODE(destination.stat().st_mode) != 0o600:
+            raise ValueError("native blind journal backup is not private")
+    except BaseException:
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(destination) + suffix).unlink(missing_ok=True)
+        raise
 
 
 def _labeled_native_containers(run_id: str) -> list[str]:
@@ -162,7 +215,46 @@ class NativeBlindObservation:
             "reason": self.error,
             "error": self.error,
         }
-        path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _write_private_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def persist_native_blind_evidence(
+    observation: NativeBlindObservation, *, artifact_root: Path, brief: str,
+    journal_path: Path, store: FindingsStore,
+) -> tuple[NativeBlindObservation, Path]:
+    """Retain only scoped brief, host journal snapshot, findings, and observation."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", observation.run_id):
+        raise ValueError("native blind run ID is invalid")
+    if hashlib.sha256(brief.encode("utf-8")).hexdigest() != observation.scope_digest:
+        raise ValueError("native blind brief differs from the frozen scope")
+    root = artifact_root.expanduser().absolute()
+    _private_directory(root, create_parent=True)
+    run_dir = root / observation.run_id
+    _private_directory(run_dir)
+    _write_private_text(run_dir / "pentest.md", brief)
+    records = [record.model_dump(mode="json") for record in store.all_records()]
+    _write_private_text(
+        run_dir / "findings.json",
+        json.dumps({"schema_version": 1, "run_id": observation.run_id, "records": records},
+                   indent=2, sort_keys=True) + "\n",
+    )
+    retained_path = ""
+    backup_failed = journal_path.is_symlink()
+    if journal_path.is_file() and not backup_failed:
+        try:
+            retained_journal = run_dir / "journal.sqlite3"
+            _backup_journal(journal_path, retained_journal)
+            retained_path = str(retained_journal)
+        except (OSError, sqlite3.Error, ValueError):
+            backup_failed = True
+    retained = replace(observation, journal_path=retained_path)
+    if backup_failed or (not retained_path and observation.status == "complete"):
+        detail = "host journal backup unavailable" if backup_failed else "host journal unavailable"
+        reason = f"{observation.error}; {detail}" if observation.error else detail
+        retained = replace(retained, status="incomplete", error=reason,
+                           coverage=replace(observation.coverage, note=reason))
+    retained.save(run_dir / "observation.json")
+    return retained, run_dir / "observation.json"
 
 
 def _native_proposal(event: dict) -> tuple[str, str] | None:

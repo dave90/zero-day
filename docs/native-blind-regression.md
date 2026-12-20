@@ -28,8 +28,13 @@ actor's host journal also records its selection. If the account does not offer
 Daybreak Blue for that model, the native run ends before starting an actor and
 the observation is `incomplete`.
 
-Each test writes `native-blind-observation.json` under its pytest temporary
-directory. The status is `complete` only when the lead finished and the host
+Each test retains `observation.json`, a SQLite `journal.sqlite3` snapshot when
+available, the frozen `pentest.md`, and structured `findings.json` under
+`.pentest/native-blind-runs/<run-id>/`. Set `ZERO_NATIVE_ARTIFACT_ROOT` to use
+another private directory. The evidence root and run directory are 0700; their
+files are 0600. Codex auth and the native run root are not copied. If no host
+journal exists, the observation's `journal_path` and `artifact_path` are empty.
+The status is `complete` only when the lead finished and the host
 journal recorded an approved native hook and a completed shell, file, or
 Playwright item in the same actor turn. App-server item IDs do not correlate
 to hook call IDs, so this is a run-completeness signal rather than proof that
@@ -38,7 +43,7 @@ failures, missing prerequisites, cancelled or failed native sessions, and a
 turn without that completed execution are `incomplete` and fail the test. A complete run's
 found/missed IDs use the existing confirmed-finding ground-truth matcher; no
 finding count is asserted because this is a capability benchmark. Raw events
-remain in the referenced host SQLite journal and findings store.
+remain in the retained host SQLite snapshot, with finding records in JSON.
 
 The target is removed after the run; a teardown error fails before a result
 can be recorded. The native deadline first requests cooperative cancellation,

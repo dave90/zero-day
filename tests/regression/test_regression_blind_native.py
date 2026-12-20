@@ -28,7 +28,8 @@ from tests.regression.conftest import (
 )
 from tests.regression.manifest import TARGETS
 from tests.regression.native_blind import (
-    NativeCleanupError, blind_native_brief, run_native_with_deadline, score_native_blind,
+    DEFAULT_NATIVE_BLIND_ARTIFACT_ROOT, NativeCleanupError, blind_native_brief,
+    persist_native_blind_evidence, run_native_with_deadline, score_native_blind,
 )
 from zero.findings.store import FindingsStore
 from zero.runtime.journal import RuntimeJournal
@@ -67,7 +68,6 @@ async def test_native_blind_coverage(spec, tmp_path: Path, request) -> None:
     run_root = tmp_path / "native-run"
     run_id = "blind-" + spec.name + "-" + uuid.uuid4().hex[:8]
     journal_path = tmp_path / "native-run-host" / f"{run_id}.sqlite3"
-    observation_path = tmp_path / "native-blind-observation.json"
     store = FindingsStore(engagement / ".pentest" / "findings")
     report: NativeRunReport | None = None
     error = ""
@@ -110,7 +110,12 @@ async def test_native_blind_coverage(spec, tmp_path: Path, request) -> None:
         run_id=run_id, scope_digest=scope_digest, journal_path=journal_path,
         model=model, cyber_access_program=cyber_access_program,
     )
-    observation.save(observation_path)
+    artifact_root = Path(os.environ.get("ZERO_NATIVE_ARTIFACT_ROOT")
+                         or DEFAULT_NATIVE_BLIND_ARTIFACT_ROOT)
+    observation, observation_path = persist_native_blind_evidence(
+        observation, artifact_root=artifact_root, brief=brief,
+        journal_path=journal_path, store=store,
+    )
     print(f"\n[native blind {spec.name}] {observation.status}: "
           f"{observation.coverage.summary()} [{observation_path}]")
     if observation.status != "complete":
