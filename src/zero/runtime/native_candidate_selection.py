@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from zero.findings.dedup import normalize_endpoint
 from zero.findings.schema import FindingRecord
+from zero.orchestrator.frozen_scope import ScopeError, target_origin
 
 
 _CWE = re.compile(r"CWE-\d+", re.IGNORECASE)
@@ -29,7 +30,7 @@ class _Route(NamedTuple):
     path: str
     # A relative path has no origin. Explicit origins stay distinct when both
     # candidates name one; relative paths alias an explicit origin's path.
-    origin: tuple[str, str, int] | None
+    origin: str | None
 
 
 def _category(record: FindingRecord) -> str:
@@ -41,7 +42,7 @@ def _routes(record: FindingRecord) -> tuple[_Route, ...]:
     # Some claims describe two requests separated by '; METHOD '. Do not split
     # semicolons inside a URL unless they introduce another HTTP request.
     routes: list[_Route] = []
-    origin_hint: tuple[str, str, int] | None = None
+    origin_hint: str | None = None
     for request in _REQUEST_BREAK.split(record.finding.endpoint, maxsplit=3):
         prefix = _METHOD_PREFIX.match(request)
         method = (prefix.group(1) if prefix else record.finding.method).strip().upper() or "GET"
@@ -54,14 +55,12 @@ def _routes(record: FindingRecord) -> tuple[_Route, ...]:
             continue
         origin = origin_hint
         if parsed.scheme.casefold() in {"http", "https"} and parsed.netloc:
-            scheme = parsed.scheme.casefold()
             try:
-                host = parsed.hostname or parsed.netloc
-                port = parsed.port
-            except ValueError:
-                host, port = parsed.netloc, 0
-            origin = (scheme, host.casefold(), port if port is not None
-                      else 80 if scheme == "http" else 443)
+                origin = target_origin(target).url
+            except ScopeError:
+                # A malformed candidate URL is still only a scheduling hint.
+                # Keep a stable raw identity without admitting it to scope.
+                origin = f"{parsed.scheme.casefold()}://{parsed.netloc.casefold()}"
             origin_hint = origin
         path = parsed.path or "/"
         if parsed.fragment:

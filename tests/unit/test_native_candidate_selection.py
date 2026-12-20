@@ -290,6 +290,30 @@ def test_two_explicit_origins_with_same_path_remain_distinct():
     assert [record.id for record in selector.offer(records)] == ["first", "other-origin"]
 
 
+@pytest.mark.parametrize("first,alias", [
+    ("http://app.test/p", "http://APP.TEST.:80/p"),
+    ("http://bücher.example/p", "http://xn--bcher-kva.example:80/p"),
+    ("http://[0:0:0:0:0:0:0:1]/p", "http://[::1]:80/p"),
+])
+def test_canonical_origin_aliases_do_not_consume_a_second_slot(first, alias):
+    selector = NativeCandidateSelector(2)
+    records = (
+        _record("first", "CWE-862", f"GET {first}"),
+        _record("alias", "CWE-862", f"GET {alias}"),
+        _record("different", "CWE-862", "GET /different"),
+    )
+    assert [record.id for record in selector.offer(records)] == ["first", "different"]
+
+
+def test_malformed_absolute_candidate_route_does_not_crash_selection():
+    selector = NativeCandidateSelector(2)
+    records = (
+        _record("bad-url", "CWE-862", "GET http://[invalid/p"),
+        _record("other", "CWE-862", "GET /different"),
+    )
+    assert selector.offer(records) == records
+
+
 def test_semicolon_separates_requests_but_not_url_path_parameters():
     selector = NativeCandidateSelector(2)
     records = (
