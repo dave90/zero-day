@@ -211,6 +211,10 @@ async def main() -> int:
                 "kind": "runtime_error", "error": report.result.error or
                 f"Native lead ended with {report.result.lead_status}",
             }})
+        elif report.result.outcome in {"candidates", "no_candidates"} and report.result.error:
+            send({"type": "event", "run_id": run_id, "payload": {
+                "kind": "runtime_warning", "warning": report.result.error,
+            }})
         send({"type": "event", "run_id": run_id, "payload": {
             "kind": "runtime_state", "lifecycle": (
                 "failed" if report.result.outcome == "failed" else "closed"

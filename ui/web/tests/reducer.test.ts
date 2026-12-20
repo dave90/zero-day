@@ -75,6 +75,21 @@ describe("durable event projection", () => {
   });
 });
 
+it("keeps a closed run warning separate from fatal errors", () => {
+  let state = reduceEvent(
+    emptyState(),
+    event(1, "runtime_warning", { warning: "Peer validator timed out" }),
+  );
+  state = reduceEvent(state, event(2, "runtime_state", { lifecycle: "closed" }));
+  expect(state.warning).toBe("Peer validator timed out");
+  expect(state.error).toBe("");
+  expect(state.lifecycle).toBe("closed");
+
+  state = reduceEvent(state, event(3, "runtime_error", { error: "Fatal failure" }));
+  expect(state.error).toBe("Fatal failure");
+  expect(state.warning).toBe("Peer validator timed out");
+});
+
 it("preserves the active run when an older validator completes, and expires live actor/tool state on close", () => {
   let state = reduceEvent(emptyState(), {
     ...event(1, "user_text", { text: "Next goal" }),

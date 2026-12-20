@@ -543,7 +543,10 @@ async def test_fenced_native_worker_cannot_start_after_recovery(tmp_path, monkey
 
 
 @pytest.mark.parametrize("mode", ["a", "c"])
-async def test_native_worker_ack_follows_journaled_container_start(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("warning", ["", "Peer validator timed out after partial validation"])
+async def test_native_worker_ack_follows_journaled_container_start(
+    tmp_path, monkeypatch, mode, warning,
+):
     run_root = tmp_path / "native-runs" / "session-1"
     first = {
         "version": 1, "action": "init", "command_id": "init-1", "run_id": "run-1",
@@ -600,8 +603,11 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
             finding=Finding(title="Pending observation", summary="Needs validation",
                             endpoint="GET /fixture", evidence="Observed response"),
         )
-        result = (NativeOrchestratedResult("candidates", "completed", records=(record,))
-                  if mode == "c" else NativeSingleFlowResult("candidates", "completed", (record,)))
+        result = (NativeOrchestratedResult("candidates", "completed", records=(record,),
+                                           error=warning)
+                  if mode == "c" else NativeSingleFlowResult(
+                      "candidates", "completed", (record,), error=warning,
+                  ))
         return NativeRunReport(settings.run_id, path, "a" * 64, result)
 
     monkeypatch.setattr(native_worker, "run_native_codex", run)
@@ -620,13 +626,23 @@ async def test_native_worker_ack_follows_journaled_container_start(tmp_path, mon
     finding_row = next(row for row in lines if row.get("payload") == finding)
     assert finding_row["run_id"] == "run-1"
     assert lines.index(finding_row) < len(lines) - 1
+    warnings = [row["payload"] for row in lines if row.get("payload", {}).get("kind")
+                == "runtime_warning"]
+    assert [row["warning"] for row in warnings] == ([warning] if warning else [])
     store = Store(tmp_path / "snapshot-store")
     attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
     session = store.create_session(attack["id"], {"backend": "codex"})
     store.append(session["id"], finding, run_id="run-1")
+    for payload in warnings:
+        store.append(session["id"], payload, run_id="run-1")
+    store.append(session["id"], lines[-1]["payload"], run_id="run-1")
     assert store.session(session["id"])["snapshot"]["findings"]["a" * 10]["verdict"] == "pending"
     assert store.events(session["id"])[0]["actor_id"] == "lead"
     assert lines[-1]["payload"]["lifecycle"] == "closed"
+    snapshot = store.session(session["id"])["snapshot"]
+    assert snapshot["lifecycle"] == "closed"
+    assert snapshot["warning"] == warning
+    assert snapshot["error"] == ""
 
 
 async def test_native_worker_rejects_startup_without_container_event(tmp_path, monkeypatch):

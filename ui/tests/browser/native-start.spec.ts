@@ -3,6 +3,7 @@ import { test, expect, type Page } from "../../web/test-support";
 async function closedNativeFixture(
   page: Page, executionMode: "a" | "c" = "a", daybreak = false,
   onConfigSave?: (config: Record<string, unknown>) => void,
+  warning = "",
 ) {
   const attack = {
     id: "native-start-fixture", name: "Native start fixture",
@@ -47,7 +48,7 @@ async function closedNativeFixture(
       } : {},
       tools: {}, interactions: {}, native_activity: [],
       effective: { runtime: "native_codex", cleanup_verified: true },
-      phase: "", error: "", findings: {},
+      phase: "", error: "", warning, findings: {},
     },
   };
   let startBody: Record<string, unknown> | undefined;
@@ -82,6 +83,16 @@ async function closedNativeFixture(
   await expect(page.getByText("The first native goal finished.")).toBeVisible();
   return () => startBody;
 }
+
+test("a closed native run displays its partial validation warning", async ({ page }) => {
+  await closedNativeFixture(
+    page, "c", false, undefined, "Peer validator timed out after partial validation",
+  );
+  await expect(page.getByRole("status").filter({ hasText: "Run warning:" })).toContainText(
+    "Peer validator timed out after partial validation",
+  );
+  await expect(page.getByRole("button", { name: "Start assessment" })).toBeVisible();
+});
 
 test("a closed native session starts another native run with its pinned routes", async ({ page }) => {
   const startBody = await closedNativeFixture(page);

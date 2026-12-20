@@ -34,6 +34,7 @@ def blank_state() -> dict:
         "effective": {},
         "phase": "",
         "error": "",
+        "warning": "",
         "findings": {},
         "run_id": "",
     }
@@ -111,6 +112,8 @@ def project(state: dict, event: dict) -> dict:
         state["findings"][p["finding_id"]] = p
     elif kind == "runtime_error":
         state["error"] = p["error"]
+    elif kind == "runtime_warning":
+        state["warning"] = p["warning"]
     if state["lifecycle"] in TERMINAL:
         state["interactions"] = {}
         for msg in state["messages"]:

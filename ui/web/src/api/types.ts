@@ -106,6 +106,7 @@ export interface SessionState {
   effective: Record<string, unknown>;
   phase: string;
   error: string;
+  warning: string;
   findings: Record<string, unknown>;
   run_id: string;
   status?: Record<string, number | string>;

@@ -11,6 +11,7 @@ export const emptyState = (): SessionState => ({
   effective: {},
   phase: "",
   error: "",
+  warning: "",
   findings: {},
   run_id: "",
 });
@@ -96,6 +97,7 @@ export function reduceEvent(
     s.phase = p.phase || "";
   else if (k === "finding" && p.finding_id) s.findings[p.finding_id] = p;
   else if (k === "runtime_error") s.error = p.error;
+  else if (k === "runtime_warning") s.warning = p.warning;
   if (["closed", "failed", "interrupted"].includes(s.lifecycle)) {
     s.interactions = {};
     Object.values(s.actors).forEach((a) => {

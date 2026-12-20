@@ -671,6 +671,11 @@ export function Conversation({
               lastEventAt={lastEventAt}
             />
           )}
+          {state?.warning && (
+            <p className="notice amber" role="status">
+              Run warning: {state.warning}
+            </p>
+          )}
           <ErrorBox error={state?.error} />
         </div>
       </div>
