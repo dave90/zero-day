@@ -280,6 +280,44 @@ def test_absolute_relative_route_alias_keeps_later_high_xss_and_deserialization(
     assert all(record.source_event_id == f"event-{record.id}" for record in selected)
 
 
+def test_first_account_slot_keeps_earlier_login_claim_after_search_sqli():
+    selector = NativeCandidateSelector(6)
+    search = (
+        _record("product-sqli", "CWE-89", "GET /rest/products/search?q=",
+                source="search", severity_hint="high"),
+        _record("search-xss", "CWE-79", "GET /#/search?q=",
+                source="search", severity_hint="high"),
+    )
+    basket = (
+        _record("basket-idor", "CWE-639", "GET /rest/basket/{id}",
+                source="basket", severity_hint="high"),
+        _record("basket-input", "CWE-20", "PUT /api/BasketItems/{id}",
+                source="basket", severity_hint="medium"),
+    )
+    account = (
+        _record("login-sqli", "CWE-89", "POST /rest/user/login",
+                source="account", severity_hint="critical"),
+        _record("signup-assignment", "CWE-915", "POST /api/Users/",
+                source="account", severity_hint="critical"),
+        _record("user-list", "CWE-200", "GET /api/Users/", source="account"),
+        _record("reset-disclosure", "CWE-204", "POST /rest/user/reset-password",
+                source="account"),
+        _record("session", "CWE-613", "POST /rest/user/login", source="account"),
+        _record("password-hash", "CWE-916", "POST /rest/user/login", source="account"),
+    )
+    early = selector.offer(search) + selector.offer(basket)
+    account_ready = selector.offer(account)
+    selected = early + account_ready + selector.finish()
+
+    assert [record.id for record in account_ready] == ["login-sqli"]
+    assert len(selected) == 6
+    assert {record.id for record in selected} >= {"login-sqli", "search-xss"}
+    assert len({record.id for record in selected}) == 6
+    assert all(record is next(original for original in search + basket + account
+                              if original.id == record.id) for record in selected)
+    assert all(record.source_event_id == f"event-{record.id}" for record in selected)
+
+
 def test_two_explicit_origins_with_same_path_remain_distinct():
     selector = NativeCandidateSelector(2)
     records = (

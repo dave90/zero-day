@@ -150,8 +150,8 @@ class NativeCandidateSelector:
             count = sum(record.submitted_by == source for record in self._selected)
             if count == 0:
                 # A source receives one slot before its peers' pending claims
-                # are drained. Rank its untrusted claims by coverage and hint,
-                # while preserving the selected record's journal provenance.
+                # are drained. Rank by hint and route; equal claims keep their
+                # journal order even if another source claimed the same CWE.
                 chosen = self._best(source_records, prefer_severity=True)
                 assert chosen is not None
                 ready.append(self._take(chosen))
@@ -210,7 +210,7 @@ class NativeCandidateSelector:
             novel_category = int(bool(category) and category not in seen_categories)
             novel_route = int(_new_route(_routes(record), seen_routes))
             severity = _severity(record)
-            priority = ((severity, novel_route, novel_category) if prefer_severity
+            priority = ((severity, novel_route, 0) if prefer_severity
                         else (novel_category, severity, novel_route))
             score = (
                 -source_counts.get(record.submitted_by, 0) if balance_sources else 0,
