@@ -4,6 +4,9 @@ Run one target first with:
 
     uv run pytest -m live tests/regression/test_regression_blind_native.py -k sqli-labs -s
 
+For Daybreak Blue on an account that exposes it for gpt-6-sol, add
+`ZERO_NATIVE_MODEL=gpt-6-sol ZERO_NATIVE_DAYBREAK_BLUE=1` to that command.
+
 The old blind test remains the baseline. This test records an incomplete run
 instead of scoring a missing container, failed session, or unexecuted tool as
 zero coverage. It does not assert a vulnerability count; the saved observation
@@ -29,7 +32,7 @@ from tests.regression.native_blind import (
 )
 from zero.findings.store import FindingsStore
 from zero.runtime.journal import RuntimeJournal
-from zero.runtime.native_cli import NativeRunReport, NativeRunSettings
+from zero.runtime.native_cli import DAYBREAK_BLUE_MODEL, NativeRunReport, NativeRunSettings
 
 
 pytestmark = [pytest.mark.live, pytest.mark.live_codex]
@@ -49,6 +52,12 @@ def _image_exists(tag: str) -> bool:
 async def test_native_blind_coverage(spec, tmp_path: Path, request) -> None:
     if request.config.getoption("--regression-backend") != "codex":
         pytest.skip("native blind capability runs use Codex only")
+    daybreak_setting = os.environ.get("ZERO_NATIVE_DAYBREAK_BLUE", "").lower()
+    if daybreak_setting not in {"", "0", "false", "1", "true"}:
+        pytest.fail("ZERO_NATIVE_DAYBREAK_BLUE must be 1 or 0")
+    daybreak_blue = daybreak_setting in {"1", "true"}
+    model = os.environ.get("ZERO_NATIVE_MODEL") or (DAYBREAK_BLUE_MODEL if daybreak_blue else None)
+    cyber_access_program = "daybreakBlue" if daybreak_blue else None
     origin = f"http://host.docker.internal:{spec.published_port}"
     engagement = tmp_path / "engagement"
     engagement.mkdir()
@@ -68,7 +77,7 @@ async def test_native_blind_coverage(spec, tmp_path: Path, request) -> None:
     else:
         settings = NativeRunSettings(
             engagement_dir=engagement, run_root=run_root, auth_source=auth,
-            image=IMAGE,
+            image=IMAGE, model=model, cyber_access_program=cyber_access_program,
             goal="Black-box pentest: find and confirm as many distinct vulnerabilities as possible.",
             target_routes=(f"{origin}=127.0.0.1:{spec.published_port}",),
             execution_mode="c", max_pentesters=3, max_concurrent=3,
@@ -99,6 +108,7 @@ async def test_native_blind_coverage(spec, tmp_path: Path, request) -> None:
     observation = score_native_blind(
         spec, store, report=report, journal_rows=rows, error=error,
         run_id=run_id, scope_digest=scope_digest, journal_path=journal_path,
+        model=model, cyber_access_program=cyber_access_program,
     )
     observation.save(observation_path)
     print(f"\n[native blind {spec.name}] {observation.status}: "

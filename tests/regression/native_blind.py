@@ -139,6 +139,8 @@ class NativeBlindObservation:
     run_id: str
     scope_digest: str
     journal_path: str
+    model: str | None = None
+    cyber_access_program: str | None = None
     error: str = ""
 
     def save(self, path: Path) -> None:
@@ -152,6 +154,8 @@ class NativeBlindObservation:
             "missed_vulns": self.coverage.missed,
             "native_tool_proposals": self.coverage.tool_calls,
             "run_id": self.run_id,
+            "model": self.model,
+            "cyber_access_program": self.cyber_access_program or "standard",
             "scope_digest": self.scope_digest,
             "journal_path": self.journal_path,
             "artifact_path": self.journal_path,
@@ -190,7 +194,9 @@ def score_native_blind(spec: TargetSpec, store, *,
                        report: NativeRunReport | None,
                        journal_rows: list[dict], error: str = "",
                        run_id: str = "", scope_digest: str = "",
-                       journal_path: Path | None = None) -> NativeBlindObservation:
+                       journal_path: Path | None = None,
+                       model: str | None = None,
+                       cyber_access_program: str | None = None) -> NativeBlindObservation:
     """Adapt native journal events to the existing confirmed-finding matcher."""
     rows = sorted((row for row in journal_rows
                    if row["event"].get("run_id") == (report.run_id if report else run_id)),
@@ -248,5 +254,6 @@ def score_native_blind(spec: TargetSpec, store, *,
         run_id=report.run_id if report else run_id,
         scope_digest=report.scope_digest if report else scope_digest,
         journal_path=str(report.journal_path if report else journal_path or ""),
+        model=model, cyber_access_program=cyber_access_program,
         error=reason if status == "incomplete" else "",
     )

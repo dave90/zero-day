@@ -306,11 +306,15 @@ async def _main() -> None:
     parser.add_argument("--actor-id", required=True)
     parser.add_argument("--backend", choices=("scripted", "codex"), required=True)
     parser.add_argument("--codex-binary", default="codex")
+    parser.add_argument("--model")
+    parser.add_argument("--cyber-access-program", choices=("daybreakBlue",))
     parser.add_argument("--first-sequence", type=int, default=1)
     args = parser.parse_args()
     if args.backend == "scripted":
         agent: AgentSession = ScriptedAgentSession(args.actor_id)
     else:
+        if args.cyber_access_program and not args.model:
+            raise WorkerTransportError("Daybreak requires an explicit Codex model")
         env = os.environ.copy()
         if (env.get("CODEX_HOME") != "/codex-home"
                 or env.get("ZERO_REVIEW_SOCKET") != "/tmp/zero-review/review.sock"
@@ -331,6 +335,7 @@ async def _main() -> None:
         )
         agent = CodexAppServerSession(
             transport, actor_id=args.actor_id, cwd=Path("/work"),
+            model=args.model, cyber_access_program=args.cyber_access_program,
             sandbox="danger-full-access",
             hook_preflight=lambda current: trust_installed_hook(current, settings, Path("/work")),
         )

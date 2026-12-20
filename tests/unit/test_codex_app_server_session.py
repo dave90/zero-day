@@ -27,6 +27,10 @@ class ScriptedTransport:
 
     async def request(self, method: str, params: dict) -> dict:
         self.calls.append((method, params))
+        if method == "model/list":
+            return {"data": [{"model": "gpt-6-sol", "availableAccessPrograms": {
+                "cyber": ["standard", "daybreakBlue"],
+            }}], "nextCursor": None}
         if method == "thread/start":
             return {"thread": {"id": "codex-thread-1"}}
         if method == "thread/resume":
@@ -152,6 +156,73 @@ async def test_follow_up_reuses_thread_and_resume_loads_existing_thread(tmp_path
     assert [method for method, _ in resumed_transport.calls] == [
         "initialize", "thread/resume", "turn/start",
     ]
+
+
+async def test_daybreak_preflights_catalog_and_selects_program_on_every_turn(tmp_path: Path):
+    transport = ScriptedTransport()
+    session = CodexAppServerSession(
+        transport, actor_id="lead", cwd=tmp_path, model="gpt-6-sol",
+        cyber_access_program="daybreakBlue",
+    )
+    for index in (1, 2):
+        await transport.messages.put(msg("turn/completed", provider_turn=f"codex-turn-{index}",
+                                         status="completed"))
+        assert [event.kind async for event in session.stream_turn(
+            "Inspect", turn_id=f"zero-{index}",
+        )] == ["turn_completed"]
+    assert [method for method, _ in transport.calls] == [
+        "initialize", "model/list", "thread/start", "turn/start", "turn/start",
+    ]
+    assert transport.calls[0][1]["capabilities"] == {"experimentalApi": True}
+    assert transport.calls[2][1]["model"] == "gpt-6-sol"
+    assert all(params["cyberAccessProgram"] == "daybreakBlue"
+               for method, params in transport.calls if method == "turn/start")
+
+
+async def test_daybreak_catalog_denial_stops_before_thread_or_turn(tmp_path: Path):
+    class StandardOnly(ScriptedTransport):
+        async def request(self, method: str, params: dict) -> dict:
+            if method == "model/list":
+                self.calls.append((method, params))
+                return {"data": [{"model": "gpt-6-sol", "availableAccessPrograms": {
+                    "cyber": ["standard"],
+                }}], "nextCursor": None}
+            return await super().request(method, params)
+
+    transport = StandardOnly()
+    session = CodexAppServerSession(
+        transport, actor_id="lead", cwd=tmp_path, model="gpt-6-sol",
+        cyber_access_program="daybreakBlue",
+    )
+    with pytest.raises(AppServerError, match="does not offer daybreakBlue"):
+        await session._ensure_thread()
+    assert [method for method, _ in transport.calls] == ["initialize", "model/list"]
+
+
+def test_daybreak_requires_explicit_model(tmp_path: Path):
+    with pytest.raises(ValueError, match="explicit Codex model"):
+        CodexAppServerSession(ScriptedTransport(), actor_id="lead", cwd=tmp_path,
+                              cyber_access_program="daybreakBlue")
+
+
+async def test_daybreak_turn_rejection_never_retries_standard(tmp_path: Path):
+    class RejectTurn(ScriptedTransport):
+        async def request(self, method: str, params: dict) -> dict:
+            if method == "turn/start":
+                self.calls.append((method, params))
+                raise AppServerError("Daybreak turn rejected")
+            return await super().request(method, params)
+
+    transport = RejectTurn()
+    session = CodexAppServerSession(
+        transport, actor_id="lead", cwd=tmp_path, model="gpt-6-sol",
+        cyber_access_program="daybreakBlue",
+    )
+    events = [event async for event in session.stream_turn("Inspect", turn_id="zero-1")]
+    assert [event.kind for event in events] == ["turn_failed"]
+    assert "Daybreak turn rejected" in events[0].payload["error"]
+    assert [(method, params.get("cyberAccessProgram")) for method, params in transport.calls
+            if method == "turn/start"] == [("turn/start", "daybreakBlue")]
 
 
 async def test_cancellation_uses_provider_turn_id_and_waits_for_terminal_event(tmp_path: Path):

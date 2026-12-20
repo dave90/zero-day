@@ -30,6 +30,14 @@ uv run zero native-run \
   --goal 'Inspect the scoped instance'
 ```
 
+To select Codex Daybreak Blue for the lead, every dispatched actor, and the
+Command Validator, add `--daybreak-blue --model gpt-6-sol`. `--daybreak-blue`
+uses `gpt-6-sol` when `--model` is omitted. The host checks the authenticated
+Codex model catalog before starting any Kali actor; if the selected model does
+not offer Daybreak Blue, the run stops. The same access program is requested on
+every Codex turn. The host `session_started` journal event records the selected
+model and access program for each actor.
+
 For an orchestrated pass, add `--execution-mode c --max-pentesters 3
 --max-concurrent 3`. The lead's final message must be one JSON object with
 `pentester_goals`, an array of delegated goals. An empty array is a valid

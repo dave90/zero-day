@@ -16,6 +16,18 @@ docker build -t zero-sandbox:latest -f docker/Dockerfile .
 uv run pytest -m live tests/regression/test_regression_blind_native.py -k sqli-labs -s
 ```
 
+To run this target with Codex Daybreak Blue, set the explicit opt-in:
+
+```bash
+ZERO_NATIVE_MODEL=gpt-6-sol ZERO_NATIVE_DAYBREAK_BLUE=1 \
+  uv run pytest -m live tests/regression/test_regression_blind_native.py -k sqli-labs -s
+```
+
+The observation records `model` and `cyber_access_program`; each started
+actor's host journal also records its selection. If the account does not offer
+Daybreak Blue for that model, the native run ends before starting an actor and
+the observation is `incomplete`.
+
 Each test writes `native-blind-observation.json` under its pytest temporary
 directory. The status is `complete` only when the lead finished and the host
 journal recorded an approved native hook and a completed shell, file, or

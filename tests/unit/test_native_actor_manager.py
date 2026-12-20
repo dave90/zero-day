@@ -48,13 +48,16 @@ class _FakeSupervisor:
     instances: list[_FakeSupervisor] = []
 
     def __init__(self, journal, layout, *, image, session_id, run_id, actor_id,
-                 reviewer, auth_source, target_routes, provider_routes, codex_binary):
+                 reviewer, auth_source, target_routes, provider_routes, codex_binary,
+                 model=None, cyber_access_program=None):
         self.journal = journal
         self.layout = layout
         self.session_id = session_id
         self.run_id = run_id
         self.actor_id = actor_id
         self.reviewer = reviewer
+        self.model = model
+        self.cyber_access_program = cyber_access_program
         self.name = f"fake-container-{actor_id}"
         self.started = False
         self.closed = False
@@ -118,7 +121,8 @@ class _FakeSupervisor:
         self.active_turn = None
 
 
-def _manager(tmp_path: Path, *, max_concurrent=3, max_total_actors=0):
+def _manager(tmp_path: Path, *, max_concurrent=3, max_total_actors=0,
+             model=None, cyber_access_program=None):
     engagement = tmp_path / "engagement"
     engagement.mkdir()
     (engagement / "pentest.md").write_text(BRIEF, encoding="utf-8")
@@ -134,6 +138,7 @@ def _manager(tmp_path: Path, *, max_concurrent=3, max_total_actors=0):
                        GatewayEndpoint("127.0.0.1", 8080)},
         max_concurrent=max_concurrent, max_total_actors=max_total_actors,
         turn_budgets=BUDGETS, supervisor_factory=_FakeSupervisor,
+        model=model, cyber_access_program=cyber_access_program,
     )
     return manager, journal, engagement
 
@@ -190,6 +195,26 @@ async def test_actors_keep_one_frozen_scope_and_disjoint_identity_roots(tmp_path
         await manager.close()
         journal.close()
     assert manager.active_count == 0
+
+
+async def test_daybreak_selection_reaches_every_actor_role(tmp_path: Path):
+    _FakeSupervisor.instances.clear()
+    manager, journal, _engagement = _manager(
+        tmp_path, model="gpt-6-sol", cyber_access_program="daybreakBlue",
+    )
+    try:
+        await manager.start_actor("lead", "lead")
+        await manager.start_actor("pentester", "pentester-1")
+        await manager.start_actor("finding_validator", "finding-validator-1")
+        assert {instance.actor_id for instance in _FakeSupervisor.instances} == {
+            "lead", "pentester-1", "finding-validator-1",
+        }
+        assert all(instance.model == "gpt-6-sol" for instance in _FakeSupervisor.instances)
+        assert all(instance.cyber_access_program == "daybreakBlue"
+                   for instance in _FakeSupervisor.instances)
+    finally:
+        await manager.close()
+        journal.close()
 
 
 async def test_capacity_total_limit_and_role_turn_budgets(tmp_path: Path):

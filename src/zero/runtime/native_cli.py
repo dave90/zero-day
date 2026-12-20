@@ -20,7 +20,7 @@ from typing import Awaitable, Callable, Literal
 from urllib.parse import urlsplit
 
 from zero.container.native_egress import GatewayEndpoint
-from zero.llm.codex_app_server import CodexAppServerSession, CodexStdioTransport
+from zero.llm.codex_app_server import AppServerError, CodexAppServerSession, CodexStdioTransport
 from zero.orchestrator.frozen_scope import FrozenScope, Origin, freeze_pentest_md, target_origin
 from zero.runtime.command_review import CommandValidatorAgent, OperatorReview
 from zero.runtime.journal import RuntimeJournal
@@ -34,6 +34,7 @@ _PROVIDER_ORIGINS = (
 )
 MAX_NATIVE_ACTOR_LIMIT = 100
 MAX_NATIVE_TURN_BUDGET = 100
+DAYBREAK_BLUE_MODEL = "gpt-6-sol"
 
 
 class NativeCLIError(ValueError):
@@ -52,6 +53,8 @@ class NativeRunSettings:
     image: str
     goal: str
     target_routes: tuple[str, ...]
+    model: str | None = None
+    cyber_access_program: Literal["daybreakBlue"] | None = None
     execution_mode: NativeExecutionMode = "a"
     max_pentesters: int = 3
     max_concurrent: int = 3
@@ -138,6 +141,15 @@ async def run_native_codex(settings: NativeRunSettings, *,
     """Run one Codex lead, optional pentesters, and independent validators."""
     if not settings.goal.strip():
         raise NativeCLIError("native goal must be nonempty")
+    if (settings.model is not None and (
+            not isinstance(settings.model, str) or not settings.model.strip()
+            or len(settings.model) > 128 or any(ord(char) < 33 for char in settings.model))):
+        raise NativeCLIError("native Codex model is invalid")
+    if (settings.cyber_access_program is not None
+            and settings.cyber_access_program != "daybreakBlue"):
+        raise NativeCLIError("native Codex access program is unsupported")
+    if settings.cyber_access_program and not settings.model:
+        raise NativeCLIError("Daybreak requires an explicit Codex model")
     if settings.execution_mode not in {"a", "c"}:
         raise NativeCLIError("native execution mode must be a or c")
     if (type(settings.max_pentesters) is not int
@@ -184,16 +196,24 @@ async def run_native_codex(settings: NativeRunSettings, *,
         transport = await CodexStdioTransport.start(review_home)
         session = CodexAppServerSession(
             transport, actor_id="command-validator-" + run_id, cwd=review_home,
-            sandbox="read-only",
+            sandbox="read-only", model=settings.model,
+            cyber_access_program=settings.cyber_access_program,
         )
         manager: NativeActorManager | None = None
         try:
+            if settings.cyber_access_program:
+                try:
+                    await session._ensure_thread()
+                except AppServerError as exc:
+                    raise NativeCLIError("Codex Daybreak model is unavailable for this account") from exc
             with RuntimeJournal(journal_path) as journal:
                 reviewer = CommandValidatorAgent(session, scope, timeout=settings.review_timeout)
                 manager = NativeActorManager(
                     journal, engagement, run_root, image=settings.image, run_id=run_id,
                     reviewer=reviewer, auth_source=auth,
                     target_routes=routes, provider_routes=provider_routes,
+                    model=settings.model,
+                    cyber_access_program=settings.cyber_access_program,
                     max_concurrent=(1 if settings.execution_mode == "a"
                                     else settings.max_concurrent),
                     max_total_actors=(1 + settings.max_validations

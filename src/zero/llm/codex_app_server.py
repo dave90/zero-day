@@ -10,7 +10,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Protocol
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Protocol
 
 from zero.llm.agent_session import AgentEvent, AgentSession
 from zero.runtime.provider_process import ProviderProcess, spawn_provider_process
@@ -246,16 +246,23 @@ class CodexAppServerSession(AgentSession):
     def __init__(self, transport: AppServerTransport, *, actor_id: str, cwd: Path,
                  model: str | None = None, thread_id: str | None = None,
                  hook_preflight: Callable[[AppServerTransport], Awaitable[None]] | None = None,
-                 sandbox: str = "read-only") -> None:
+                 sandbox: str = "read-only",
+                 cyber_access_program: Literal["daybreakBlue"] | None = None) -> None:
+        if cyber_access_program is not None and cyber_access_program != "daybreakBlue":
+            raise ValueError("unsupported Codex cyber access program")
+        if cyber_access_program and not model:
+            raise ValueError("Daybreak requires an explicit Codex model")
         self._transport = transport
         self._actor_id = actor_id
         self.cwd = cwd
         self.model = model
+        self.cyber_access_program = cyber_access_program
         self.thread_id = thread_id
         self._hook_preflight = hook_preflight
         self._hook_ready = False
         self.sandbox = sandbox
         self._initialized = False
+        self._daybreak_checked = False
         self._thread_ready = False
         self._active_turn: str | None = None
         self._provider_turn: str | None = None
@@ -267,11 +274,49 @@ class CodexAppServerSession(AgentSession):
 
     async def _ensure_thread(self) -> str:
         if not self._initialized:
-            await self._transport.request("initialize", {"clientInfo": {
+            params: dict[str, Any] = {"clientInfo": {
                 "name": "zero_native", "title": "Zero Native Runtime", "version": "0.1.0",
-            }})
+            }}
+            if self.cyber_access_program:
+                params["capabilities"] = {"experimentalApi": True}
+            await self._transport.request("initialize", params)
             await self._transport.notify("initialized", {})
             self._initialized = True
+        if self.cyber_access_program and not self._daybreak_checked:
+            # App-server clients must explicitly select the access program on
+            # each turn. First check that this account/model exposes it; never
+            # silently fall back to standard refusals when it is unavailable.
+            cursor: str | None = None
+            seen: set[str] = set()
+            for _ in range(25):
+                page = await self._transport.request("model/list", {
+                    "includeHidden": False, "limit": 100, "cursor": cursor,
+                })
+                rows = page.get("data")
+                if not isinstance(rows, list):
+                    raise AppServerError("Codex Daybreak catalog is unavailable")
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    programs = row.get("availableAccessPrograms")
+                    cyber = programs.get("cyber") if isinstance(programs, dict) else None
+                    if ((row.get("model") or row.get("slug") or row.get("id")) == self.model
+                            and isinstance(cyber, list)
+                            and self.cyber_access_program in cyber):
+                        self._daybreak_checked = True
+                        break
+                if self._daybreak_checked:
+                    break
+                cursor = page.get("nextCursor")
+                if cursor is None:
+                    break
+                if not isinstance(cursor, str) or cursor in seen:
+                    raise AppServerError("Codex Daybreak catalog cursor is invalid")
+                seen.add(cursor)
+            if not self._daybreak_checked:
+                raise AppServerError(
+                    f"Codex model {self.model} does not offer {self.cyber_access_program}"
+                )
         if self._hook_preflight is not None and not self._hook_ready:
             await self._hook_preflight(self._transport)
             self._hook_ready = True
@@ -306,9 +351,12 @@ class CodexAppServerSession(AgentSession):
         provider_turn_id = ""
         try:
             thread_id = await self._ensure_thread()
-            reply = await self._transport.request("turn/start", {
+            params: dict[str, Any] = {
                 "threadId": thread_id, "input": [{"type": "text", "text": prompt}],
-            })
+            }
+            if self.cyber_access_program:
+                params["cyberAccessProgram"] = self.cyber_access_program
+            reply = await self._transport.request("turn/start", params)
             turn = reply.get("turn")
             if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
                 raise AppServerError("Codex did not return a turn ID")

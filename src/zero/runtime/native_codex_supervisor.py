@@ -13,7 +13,7 @@ import os
 import shutil
 import uuid
 from pathlib import Path
-from typing import Mapping
+from typing import Literal, Mapping
 
 from zero.container.browser import browser_paths
 from zero.container.native_egress import (
@@ -122,6 +122,8 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         operator: OperatorReview | None = None,
         codex_binary: str = "codex",
         egress_observer: DecisionObserver | None = None,
+        model: str | None = None,
+        cyber_access_program: Literal["daybreakBlue"] | None = None,
     ) -> None:
         super().__init__(journal, layout, image=image, session_id=session_id,
                          run_id=run_id, actor_id=actor_id)
@@ -135,12 +137,16 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             raise ValueError("Codex auth source must be outside engagement and native run")
         if not codex_binary or "\x00" in codex_binary:
             raise ValueError("Codex binary path is invalid")
+        if cyber_access_program and (cyber_access_program != "daybreakBlue" or not model):
+            raise ValueError("Daybreak requires an explicit supported Codex model")
         self.reviewer = reviewer
         self.auth_source = resolved_auth
         self.target_routes = dict(target_routes)
         self.provider_routes = dict(provider_routes or {})
         self.operator = operator
         self.codex_binary = codex_binary
+        self.model = model
+        self.cyber_access_program = cyber_access_program
         self.egress_observer = egress_observer
         self._scope_mount = layout.run_root / "actor-scope.md"
         self._auth_stage = layout.run_root / "auth-stage"
@@ -313,12 +319,17 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         args = ["docker", "exec", "-i", "--user", "0:0", "-w", "/work"]
         for key, value in env.items():
             args.extend(("-e", f"{key}={value}"))
-        return [
+        worker = [
             *args, self.name, "python3", "-u", "-m", "zero.runtime.native_worker",
             "--session-id", self.session_id, "--run-id", self.run_id,
             "--actor-id", self.actor_id, "--backend", "codex",
             "--codex-binary", self.codex_binary,
         ]
+        if self.model is not None:
+            worker.extend(("--model", self.model))
+        if self.cyber_access_program is not None:
+            worker.extend(("--cyber-access-program", self.cyber_access_program))
+        return worker
 
     async def start(self, *, timeout: float = 30) -> None:
         if self._started or self._container_started:
@@ -367,7 +378,11 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             self.journal.append_host(HostEvent(
                 session_id=self.session_id, run_id=self.run_id,
                 event_id=uuid.uuid4().hex, origin="supervisor", actor_id=self.actor_id,
-                kind="session_started", payload={"container": self.name},
+                kind="session_started", payload={
+                    "container": self.name,
+                    "model": self.model,
+                    "cyber_access_program": self.cyber_access_program or "standard",
+                },
             ))
             self._started = True
             shutil.rmtree(self._auth_stage)

@@ -82,6 +82,8 @@ class NativeActorManager:
         supervisor_factory: SupervisorFactory = NativeCodexSessionSupervisor,
         codex_binary: str = "codex",
         operator: OperatorReview | None = None,
+        model: str | None = None,
+        cyber_access_program: Literal["daybreakBlue"] | None = None,
     ) -> None:
         try:
             _identifier(run_id, "run_id")
@@ -123,6 +125,8 @@ class NativeActorManager:
         self.turn_budgets = dict(turn_budgets)
         self.supervisor_factory = supervisor_factory
         self.codex_binary = codex_binary
+        self.model = model
+        self.cyber_access_program = cyber_access_program
         self.operator = operator
         self._findings_store: FindingsStore | None = None
         self._actors: dict[str, _ActorState] = {}
@@ -215,6 +219,10 @@ class NativeActorManager:
                 }
                 if self.operator is not None:
                     options["operator"] = self.operator
+                if self.model is not None:
+                    options["model"] = self.model
+                if self.cyber_access_program is not None:
+                    options["cyber_access_program"] = self.cyber_access_program
                 supervisor = self.supervisor_factory(self.journal, layout, **options)
             except BaseException:
                 shutil.rmtree(layout.run_root)

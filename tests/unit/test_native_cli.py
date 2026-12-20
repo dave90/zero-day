@@ -456,3 +456,106 @@ def test_native_cli_explicit_mode_c_reports_pentester_status(tmp_path, monkeypat
             captured["settings"].validator_max_turns) == (3, 4, 5)
     assert "Execution mode: c" in result.output
     assert "Pentester: pentester-1 completed" in result.output
+
+
+def test_native_cli_daybreak_flag_selects_supported_default_model(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    captured = {}
+
+    async def fake_run(value, *, operator):
+        captured["settings"] = value
+        return NativeRunReport(
+            "native-test", tmp_path / "journal.sqlite3", "a" * 64,
+            NativeSingleFlowResult("no_candidates", "completed"),
+        )
+
+    monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
+    result = CliRunner().invoke(main, [
+        "native-run", "--daybreak-blue", "--goal", settings.goal,
+        "--engagement-dir", str(settings.engagement_dir),
+        "--run-root", str(settings.run_root),
+        "--target-route", settings.target_routes[0],
+    ])
+    assert result.exit_code == 0, result.output
+    assert captured["settings"].model == "gpt-6-sol"
+    assert captured["settings"].cyber_access_program == "daybreakBlue"
+
+
+async def test_daybreak_catalog_preflight_stops_before_native_actor(tmp_path, monkeypatch):
+    settings = replace(_settings(tmp_path), model="gpt-6-sol",
+                       cyber_access_program="daybreakBlue")
+    monkeypatch.setattr("zero.runtime.native_cli.shutil.which", lambda _name: "/fixture/bin")
+
+    class Transport:
+        @classmethod
+        async def start(cls, _cwd):
+            return object()
+
+    class Session:
+        def __init__(self, _transport, **kwargs):
+            assert kwargs["model"] == "gpt-6-sol"
+            assert kwargs["cyber_access_program"] == "daybreakBlue"
+
+        async def _ensure_thread(self):
+            from zero.llm.codex_app_server import AppServerError
+            raise AppServerError("catalog lacks Daybreak")
+
+        async def aclose(self):
+            pass
+
+    def unexpected_manager(*_args, **_kwargs):
+        raise AssertionError("native actor constructed before Daybreak preflight")
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport", Transport)
+    monkeypatch.setattr("zero.runtime.native_cli.CodexAppServerSession", Session)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeActorManager", unexpected_manager)
+    with pytest.raises(NativeCLIError, match="Daybreak model is unavailable"):
+        await run_native_codex(settings)
+    assert not settings.run_root.exists()
+
+
+async def test_daybreak_selection_reaches_reviewer_and_actor_manager(tmp_path, monkeypatch):
+    settings = replace(_settings(tmp_path), model="gpt-6-sol",
+                       cyber_access_program="daybreakBlue")
+    captured = {}
+
+    class Transport:
+        @classmethod
+        async def start(cls, _cwd):
+            return object()
+
+    class Session:
+        def __init__(self, _transport, **kwargs):
+            captured["reviewer"] = kwargs
+            self.actor_id = kwargs["actor_id"]
+
+        async def _ensure_thread(self):
+            captured["catalog_checked"] = True
+
+        async def aclose(self):
+            pass
+
+    class Manager:
+        def __init__(self, _journal, _engagement, _run_root, **kwargs):
+            assert captured["catalog_checked"]
+            captured["manager"] = kwargs
+
+        async def close(self):
+            pass
+
+    class Flow:
+        def __init__(self, _manager, **_kwargs):
+            pass
+
+        async def run(self, _goal):
+            return NativeSingleFlowResult("no_candidates", "completed")
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport", Transport)
+    monkeypatch.setattr("zero.runtime.native_cli.CodexAppServerSession", Session)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeActorManager", Manager)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeSingleAgentFlow", Flow)
+    monkeypatch.setattr("zero.runtime.native_cli.shutil.which", lambda _name: "/fixture/bin")
+    await run_native_codex(settings)
+    for location in ("reviewer", "manager"):
+        assert captured[location]["model"] == "gpt-6-sol"
+        assert captured[location]["cyber_access_program"] == "daybreakBlue"

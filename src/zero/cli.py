@@ -447,6 +447,10 @@ def run(
     help="Existing Codex login file on the host.",
 )
 @click.option("--image", default="zero-sandbox:latest", show_default=True)
+@click.option("--model", default=None,
+              help="Codex model for native actors and the Command Validator.")
+@click.option("--daybreak-blue", is_flag=True,
+              help="Use Daybreak Blue on every native Codex and Command Validator turn.")
 @click.option("--max-pentesters", type=click.IntRange(0, 100), default=3, show_default=True,
               help="Maximum lead-dispatched pentesters in mode c.")
 @click.option("--max-concurrent", type=click.IntRange(1, 100), default=3, show_default=True,
@@ -463,6 +467,7 @@ def run(
 @click.option("--review-timeout", type=click.FloatRange(min=1), default=90, show_default=True)
 def native_run(goal: str, execution_mode: str, engagement_dir: Path, run_root: Path,
                target_route: tuple[str, ...], auth_source: Path, image: str,
+               model: str | None, daybreak_blue: bool,
                max_pentesters: int, max_concurrent: int, max_validations: int,
                lead_max_turns: int, pentester_max_turns: int, validator_max_turns: int,
                actor_timeout: float, turn_timeout: float,
@@ -474,7 +479,9 @@ def native_run(goal: str, execution_mode: str, engagement_dir: Path, run_root: P
     separate from the legacy interactive run, Swarm, and Ralph modes.
     """
     from zero.orchestrator.frozen_scope import ScopeError
-    from zero.runtime.native_cli import NativeCLIError, NativeRunSettings, run_native_codex
+    from zero.runtime.native_cli import (
+        DAYBREAK_BLUE_MODEL, NativeCLIError, NativeRunSettings, run_native_codex,
+    )
     from zero.runtime.native_supervisor import NativeSessionError
 
     async def ask_ambiguous(proposal, verdict) -> bool:
@@ -485,6 +492,8 @@ def native_run(goal: str, execution_mode: str, engagement_dir: Path, run_root: P
     settings = NativeRunSettings(
         engagement_dir=engagement_dir, run_root=run_root, auth_source=auth_source,
         image=image, goal=goal, target_routes=target_route,
+        model=(model or DAYBREAK_BLUE_MODEL) if daybreak_blue else model,
+        cyber_access_program="daybreakBlue" if daybreak_blue else None,
         execution_mode=execution_mode, max_pentesters=max_pentesters,
         max_concurrent=max_concurrent,
         max_validations=max_validations, lead_max_turns=lead_max_turns,

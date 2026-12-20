@@ -92,7 +92,10 @@ def test_confirmed_native_finding_uses_existing_ground_truth_matcher(tmp_path: P
     finding = SimpleNamespace(cwe="CWE-89", endpoint="GET /secret", title="SQL injection",
                               summary="confirmed", evidence="reproduced")
     record = SimpleNamespace(finding=finding, validation=SimpleNamespace(cwe="CWE-89"))
-    result = score_native_blind(SPEC, _Store((record,)), report=_report(), journal_rows=ROWS)
+    result = score_native_blind(
+        SPEC, _Store((record,)), report=_report(), journal_rows=ROWS,
+        model="gpt-6-sol", cyber_access_program="daybreakBlue",
+    )
     assert result.status == "complete"
     assert result.coverage.found == ["sqli"]
     assert result.coverage.missed == []
@@ -104,6 +107,8 @@ def test_confirmed_native_finding_uses_existing_ground_truth_matcher(tmp_path: P
     assert saved["expected_vulns"] == ["sqli"]
     assert saved["artifact_path"] == "journal.sqlite3"
     assert saved["native_tool_proposals"] == 1
+    assert saved["model"] == "gpt-6-sol"
+    assert saved["cyber_access_program"] == "daybreakBlue"
 
 
 def test_no_reviewed_kali_tool_is_incomplete_instead_of_zero_coverage(tmp_path: Path):
