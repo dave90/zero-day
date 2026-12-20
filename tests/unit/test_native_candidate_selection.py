@@ -9,10 +9,12 @@ from zero.runtime.native_candidate_selection import NativeCandidateSelector
 
 def _record(record_id: str, cwe: str, endpoint: str, *, source: str = "lead",
             dedup_hash: str | None = None) -> FindingRecord:
+    prefix = endpoint.split(" ", 1)[0]
+    method = prefix if prefix in {"GET", "POST", "PUT", "PATCH", "DELETE"} else "GET"
     return FindingRecord(
         id=record_id,
         finding=Finding(title=record_id, summary="Observed response", endpoint=endpoint,
-                        cwe=cwe, evidence="Request and response"),
+                        method=method, cwe=cwe, evidence="Request and response"),
         dedup_hash=dedup_hash or record_id,
         submitted_by=source,
         source_turn_id=f"{source}-turn",
@@ -32,7 +34,7 @@ def test_later_distinct_category_uses_reserved_slot_after_early_duplicates():
         _record("g", "CWE-180", "GET /files/{file}"),
     )
     early = selector.offer(first_turn)
-    assert [record.id for record in early] == ["a", "b", "d", "e"]
+    assert [record.id for record in early] == ["a", "b"]
 
     later = _record("h", "CWE-79", "GET /#/search?q=", source="pentester-1")
     next_ready = selector.offer((later,))
@@ -49,12 +51,12 @@ def test_reserved_slots_wait_for_new_category_then_fill_at_finish():
     selector = NativeCandidateSelector(6)
     first = tuple(_record(str(index), "CWE-89", f"GET /item/{index}")
                   for index in range(6))
-    assert len(selector.offer(first)) == 4
+    assert len(selector.offer(first)) == 2
     repeated = _record("6", "CWE-89", "GET /item/6", source="pentester-1")
-    assert selector.offer((repeated,)) == ()
+    assert selector.offer((repeated,)) == (repeated,)
     new_category = _record("7", "CWE-79", "GET /profile", source="pentester-2")
     assert selector.offer((new_category,)) == (new_category,)
-    assert len(selector.finish()) == 1
+    assert len(selector.finish()) == 2
 
 
 def test_duplicate_id_or_hash_never_schedules_twice():
@@ -75,7 +77,7 @@ def test_small_budget_starts_immediately_without_reservation():
     assert selector.finish() == ()
 
 
-def test_category_then_route_then_source_breaks_ties_stably():
+def test_first_claim_from_new_source_precedes_same_source_backlog():
     selector = NativeCandidateSelector(6)
     records = (
         _record("a", "CWE-89", "GET /item"),
@@ -84,9 +86,79 @@ def test_category_then_route_then_source_breaks_ties_stably():
         _record("d", "cwe-79", "GET /item"),
         _record("e", "CWE-?", "GET /unknown"),
     )
-    # A valid new category outranks a fresh route. Once categories are tied,
-    # a fresh route outranks a new source. Query payloads do not split routes.
-    assert [record.id for record in selector.offer(records)] == ["a", "d", "c", "e"]
+    # The first claim from each source keeps its place. Within one source, a
+    # new category outranks a fresh route. Query payloads do not split routes.
+    assert [record.id for record in selector.offer(records)] == ["a", "d", "b", "c"]
+
+
+def test_later_turn_from_same_source_can_advance_new_category():
+    selector = NativeCandidateSelector(6)
+    first = (_record("a", "CWE-552", "GET /files"),
+             _record("b", "CWE-89", "POST /login"))
+    assert selector.offer(first) == first
+    later = _record("c", "CWE-79", "GET /search?q=")
+    assert selector.offer((later,)) == (later,)
+
+
+def test_later_turn_slot_still_leaves_room_for_new_sources():
+    selector = NativeCandidateSelector(6)
+    assert len(selector.offer((
+        _record("lead-1", "CWE-552", "GET /files"),
+        _record("lead-2", "CWE-89", "POST /login"),
+    ))) == 2
+    assert [record.id for record in selector.offer((
+        _record("lead-3", "CWE-79", "GET /search"),
+    ))] == ["lead-3"]
+    assert [record.id for record in selector.offer((
+        _record("basket-1", "CWE-639", "GET /basket", source="basket"),
+        _record("basket-2", "CWE-200", "GET /items", source="basket"),
+    ))] == ["basket-1"]
+    assert [record.id for record in selector.offer((
+        _record("search-1", "CWE-863", "GET /products", source="search"),
+    ))] == ["search-1"]
+    assert [record.id for record in selector.offer((
+        _record("account-1", "CWE-269", "POST /users", source="account"),
+    ))] == ["account-1"]
+    assert selector.finish() == ()
+
+
+def test_large_first_source_keeps_routes_for_later_search_and_account_sources():
+    selector = NativeCandidateSelector(6)
+    basket = (
+        _record("basket-1", "CWE-639", "GET /rest/basket/{id}", source="basket"),
+        _record("basket-2", "CWE-639", "PUT /api/BasketItems/{id}", source="basket"),
+        _record("basket-3", "CWE-639", "POST /rest/basket/{id}/checkout", source="basket"),
+        _record("basket-4", "CWE-20", "PUT /api/BasketItems/{id}", source="basket"),
+        _record("basket-5", "CWE-841", "POST /rest/basket/{id}/checkout", source="basket"),
+        _record("basket-6", "CWE-200", "GET /api/BasketItems/", source="basket"),
+    )
+    search = (
+        _record("search-sqli", "CWE-89", "GET /rest/products/search?q=", source="search"),
+        _record("search-xss", "CWE-79", "GET /#/search?q=", source="search"),
+        _record("search-review", "CWE-862", "PUT /rest/products/{id}/reviews",
+                source="search"),
+    )
+    account = (
+        _record("login-sqli", "CWE-89", "POST /rest/user/login", source="account"),
+        _record("account-priv", "CWE-269", "POST /api/Users", source="account"),
+        _record("account-jwt", "CWE-347", "GET /api/Users", source="account"),
+        _record("account-access", "CWE-863", "GET /api/Users", source="account"),
+    )
+    first = selector.offer(basket)
+    second = selector.offer(search)
+    third = selector.offer(account)
+    final = selector.finish()
+    selected = first + second + third + final
+
+    assert [record.id for record in first] == ["basket-1", "basket-4"]
+    assert [record.id for record in second] == ["search-sqli", "search-xss"]
+    assert [record.id for record in third] == ["login-sqli"]
+    assert len(selected) == 6
+    assert {record.id for record in selected} >= {"search-xss", "login-sqli"}
+    assert len({record.id for record in selected}) == 6
+    assert all(record is next(original for original in basket + search + account
+                              if original.id == record.id) for record in selected)
+    assert all(record.source_event_id == f"event-{record.id}" for record in selected)
 
 
 def test_embedded_method_and_bare_path_share_one_route():

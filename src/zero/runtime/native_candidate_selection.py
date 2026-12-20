@@ -31,32 +31,35 @@ def _route(record: FindingRecord) -> str:
 class NativeCandidateSelector:
     """Select at most ``max_validations`` original records across source turns.
 
-    ``offer`` is called after each completed source turn. The first batch uses
-    only the unreserved portion of the budget. Each later batch can use one
-    reserved slot for a newly submitted CWE category. ``finish`` spends any
-    remaining slots after the source actors stop, including on repeated or
-    unclassified claims. Stable input order breaks ties throughout.
+    ``offer`` is called after each completed source turn. A source gets its
+    first claim and a small share of further distinct claims while one slot
+    stays available for another source. A later turn from the same source may
+    advance one new category. ``finish`` balances any unused slots across the
+    sources that actually produced claims. Stable input order breaks ties.
     """
 
     def __init__(self, max_validations: int) -> None:
         if type(max_validations) is not int or max_validations < 1:
             raise ValueError("max_validations must be positive")
         self.max_validations = max_validations
-        self._reserve = 0 if max_validations <= 2 else max(1, max_validations // 3)
-        self._early_limit = max_validations - self._reserve
+        # The first completed investigator may submit many claims before its
+        # peers finish. A third of the budget per source leaves room for later
+        # endpoint and actor coverage without delaying all validation.
+        self._source_share = (max_validations if max_validations <= 2
+                              else max(1, max_validations // 3))
         self._pending: dict[str, FindingRecord] = {}
         self._seen_ids: set[str] = set()
         self._seen_hashes: set[str] = set()
         self._selected: list[FindingRecord] = []
-        self._batches = 0
-        self._reserved_used = 0
+        self._offered_sources: set[str] = set()
+        self._later_turn_slot_used = False
         self._finished = False
 
     def offer(self, records: Iterable[FindingRecord]) -> tuple[FindingRecord, ...]:
         """Queue a completed turn's records and return those ready to validate."""
         if self._finished:
             raise RuntimeError("candidate selection already finished")
-        new_ids: set[str] = set()
+        new_records: list[FindingRecord] = []
         for record in records:
             if record.id in self._seen_ids:
                 continue
@@ -66,27 +69,43 @@ class NativeCandidateSelector:
             if record.dedup_hash:
                 self._seen_hashes.add(record.dedup_hash)
             self._pending[record.id] = record
-            new_ids.add(record.id)
-        if not new_ids:
+            new_records.append(record)
+        if not new_records:
             return ()
 
-        self._batches += 1
         ready: list[FindingRecord] = []
-        while len(self._selected) < self._early_limit and self._pending:
-            ready.append(self._select(self._pending.values()))
-
-        # Do not let repeated early categories consume the slots set aside for
-        # genuinely new categories discovered in later turns or by pentesters.
-        if (self._batches > 1 and self._reserved_used < self._reserve
-                and len(self._selected) < self.max_validations):
-            seen_categories = {_category(record) for record in self._selected}
-            later = (record for record in self._pending.values()
-                     if record.id in new_ids and _category(record)
-                     and _category(record) not in seen_categories)
-            candidate = self._best(later)
-            if candidate is not None:
-                ready.append(self._take(candidate))
-                self._reserved_used += 1
+        for source in dict.fromkeys(record.submitted_by for record in new_records):
+            source_records = [record for record in new_records
+                              if record.submitted_by == source and record.id in self._pending]
+            prior_offer = source in self._offered_sources
+            self._offered_sources.add(source)
+            if not source_records or len(self._selected) >= self.max_validations:
+                continue
+            count = sum(record.submitted_by == source for record in self._selected)
+            if count == 0:
+                # The first journaled claim from a new investigator retains
+                # its source/turn provenance, even if another actor already
+                # submitted the same claimed CWE.
+                ready.append(self._take(source_records.pop(0)))
+                count = 1
+            while (count < self._source_share and source_records
+                   and (self.max_validations <= 2
+                        or len(self._selected) < self.max_validations
+                        - 1 - int(self._later_turn_slot_used))):
+                chosen = self._best(source_records)
+                assert chosen is not None
+                ready.append(self._take(chosen))
+                source_records.remove(chosen)
+                count += 1
+            if (prior_offer and not self._later_turn_slot_used and source_records
+                    and len(self._selected) < self.max_validations - 2):
+                seen_categories = {_category(record) for record in self._selected}
+                later = (record for record in source_records if _category(record)
+                         and _category(record) not in seen_categories)
+                chosen = self._best(later)
+                if chosen is not None:
+                    ready.append(self._take(chosen))
+                    self._later_turn_slot_used = True
         return tuple(ready)
 
     def finish(self) -> tuple[FindingRecord, ...]:
@@ -96,29 +115,30 @@ class NativeCandidateSelector:
         self._finished = True
         ready: list[FindingRecord] = []
         while len(self._selected) < self.max_validations and self._pending:
-            ready.append(self._select(self._pending.values()))
+            chosen = self._best(self._pending.values(), balance_sources=True)
+            assert chosen is not None
+            ready.append(self._take(chosen))
         return tuple(ready)
-
-    def _select(self, records: Iterable[FindingRecord]) -> FindingRecord:
-        candidate = self._best(records)
-        if candidate is None:
-            raise RuntimeError("candidate selection requires a pending record")
-        return self._take(candidate)
 
     def _take(self, record: FindingRecord) -> FindingRecord:
         del self._pending[record.id]
         self._selected.append(record)
         return record
 
-    def _best(self, records: Iterable[FindingRecord]) -> FindingRecord | None:
+    def _best(self, records: Iterable[FindingRecord], *, balance_sources: bool = False
+              ) -> FindingRecord | None:
         seen_categories = {_category(record) for record in self._selected}
         seen_routes = {_route(record) for record in self._selected}
         seen_sources = {record.submitted_by for record in self._selected}
+        source_counts = {source: sum(record.submitted_by == source
+                                     for record in self._selected)
+                         for source in {record.submitted_by for record in self._pending.values()}}
         best: FindingRecord | None = None
-        best_score = (-1, -1, -1)
+        best_score = (-self.max_validations - 1, -1, -1, -1)
         for record in records:
             category = _category(record)
             score = (
+                -source_counts.get(record.submitted_by, 0) if balance_sources else 0,
                 int(bool(category) and category not in seen_categories),
                 int(_route(record) not in seen_routes),
                 int(record.submitted_by not in seen_sources),
