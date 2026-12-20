@@ -515,6 +515,8 @@ def native_run(goal: str, execution_mode: str, engagement_dir: Path, run_root: P
     for record in report.result.records:
         verdict = record.validation.verdict if record.validation is not None else "pending"
         click.echo(f"Finding: {record.id} {verdict} {record.finding.title}")
+    if report.result.error and report.result.outcome != "failed":
+        click.echo(f"Warning: {report.result.error}")
     if report.result.outcome == "failed":
         raise click.ClickException(report.result.error or "native run failed")
 

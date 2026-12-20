@@ -480,6 +480,36 @@ def test_native_cli_explicit_mode_c_reports_pentester_status(tmp_path, monkeypat
     assert "Pentester: pentester-1 completed" in result.output
 
 
+def test_native_cli_reports_peer_timeout_warning_on_completed_run(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+
+    async def fake_run(_settings, *, operator):
+        assert operator is not None
+        return NativeRunReport(
+            "native-test", tmp_path / "journal.sqlite3", "a" * 64,
+            NativeOrchestratedResult(
+                "no_candidates", "completed",
+                pentesters=(
+                    NativePentesterTurn("pentester-1", "completed"),
+                    NativePentesterTurn("pentester-2", "timed_out", "native wait timed out"),
+                ),
+                error="pentester-2: native wait timed out",
+            ),
+        )
+
+    monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
+    result = CliRunner().invoke(main, [
+        "native-run", "--execution-mode", "c", "--goal", settings.goal,
+        "--engagement-dir", str(settings.engagement_dir),
+        "--run-root", str(settings.run_root),
+        "--target-route", settings.target_routes[0],
+    ])
+    assert result.exit_code == 0, result.output
+    assert "Outcome: no_candidates" in result.output
+    assert "Pentester: pentester-2 timed_out" in result.output
+    assert "Warning: pentester-2: native wait timed out" in result.output
+
+
 def test_native_cli_daybreak_flag_selects_supported_default_model(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     captured = {}

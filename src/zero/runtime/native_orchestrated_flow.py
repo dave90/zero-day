@@ -248,18 +248,28 @@ class NativeOrchestratedFlow:
         records = self._records(completed_actors)
         if self._cancel.is_set():
             return NativeOrchestratedResult("cancelled", lead_status, pentesters, records)
+        # A peer may exhaust one native wait while other independent actors
+        # complete. Keep its error visible, but do not discard the completed
+        # investigation and validator evidence. Startup, teardown, and other
+        # peer errors still fail the run.
         failures = [turn for turn in pentesters if turn.error or turn.status != "completed"]
-        if failures:
-            first = failures[0]
+        hard_failures = [turn for turn in failures if turn.status != "timed_out"]
+        completed_peer = any(turn.status == "completed" for turn in pentesters)
+        failure_report = "; ".join(
+            f"{turn.actor_id}: {turn.error or turn.status}" for turn in failures
+        )
+        if hard_failures or (failures and not completed_peer):
             return NativeOrchestratedResult(
                 "failed", lead_status, pentesters, records,
-                error=f"{first.actor_id}: {first.error or first.status}",
+                error=failure_report,
             )
         if not records:
-            return NativeOrchestratedResult("no_candidates", lead_status, pentesters)
+            return NativeOrchestratedResult(
+                "no_candidates", lead_status, pentesters, error=failure_report,
+            )
         return NativeOrchestratedResult(
             "cancelled" if self._cancel.is_set() else "candidates", lead_status,
-            pentesters, records,
+            pentesters, records, error=failure_report,
         )
 
     async def _run_lead(self, goal: str) -> tuple[str, str, NativeOrchestratedResult | None]:
@@ -389,7 +399,10 @@ class NativeOrchestratedFlow:
                             await self.manager.close_actor(actor_id)
                     except Exception as exc:  # noqa: BLE001
                         return NativePentesterTurn(
-                            actor_id, "failed", f"{type(exc).__name__}: {exc}",
+                            actor_id,
+                            "timed_out" if isinstance(exc, NativeTurnTimeout)
+                            and exc.phase == "wait" else "failed",
+                            f"{type(exc).__name__}: {exc}",
                         )
 
         return tuple(await asyncio.gather(*(

@@ -396,6 +396,102 @@ async def test_failed_peer_does_not_cancel_earlier_completed_turn_validation(tmp
         journal.close()
 
 
+async def test_peer_wait_timeout_keeps_completed_investigation_and_pending_timeout_claim(
+    tmp_path: Path, monkeypatch,
+):
+    manager, journal, engagement = _manager(tmp_path, {
+        "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
+        "pentester-1": _Plan(candidates=1),
+        "pentester-2": _Plan(),
+        "finding-validator-1": _Plan(texts=(VALIDATION,)),
+    }, max_concurrent=2)
+    original_wait = _Supervisor.wait_turn
+
+    async def timeout_after_unfinished_claim(self, turn_id, *, timeout=30):
+        if self.actor_id == "pentester-2":
+            finding = Finding(
+                title="Unfinished peer claim", summary="Unverified response difference",
+                endpoint="/profile", method="GET", cwe="CWE-639",
+                payload_shape="profile", evidence="Peer did not finish the turn",
+            )
+            self._emit("candidate_finding", turn_id,
+                       {"finding": finding.model_dump(mode="json")}, 0)
+            raise NativeSessionTimeout("pentester wait timed out")
+        return await original_wait(self, turn_id, timeout=timeout)
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", timeout_after_unfinished_claim)
+    try:
+        result = await NativeOrchestratedFlow(manager, max_pentesters=2).run("Investigate")
+        assert result.outcome == "candidates" and result.lead_status == "completed"
+        assert [(turn.actor_id, turn.status) for turn in result.pentesters] == [
+            ("pentester-1", "completed"), ("pentester-2", "timed_out"),
+        ]
+        assert "pentester-2: NativeTurnTimeout" in result.error
+        assert "timed out during wait" in result.error
+        assert len(result.records) == 2 and len(result.attempts) == 1
+        completed = next(record for record in result.records
+                         if record.submitted_by == "pentester-1")
+        unfinished = next(record for record in result.records
+                          if record.submitted_by == "pentester-2")
+        assert completed.validation is not None and result.attempts[0].outcome == "confirmed"
+        assert unfinished.validation is None
+        store = FindingsStore(engagement / ".pentest" / "findings")
+        assert len(store.all_records("confirmed")) == 1
+        assert len(store.all_records("pending")) == 1
+        assert manager.active_count == 0
+    finally:
+        journal.close()
+
+
+async def test_peer_wait_timeout_without_completed_pentester_still_fails(
+    tmp_path: Path, monkeypatch,
+):
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(texts=(_plan("Check order"),)),
+        "pentester-1": _Plan(),
+    })
+    original_wait = _Supervisor.wait_turn
+
+    async def timeout_pentester(self, turn_id, *, timeout=30):
+        if self.actor_id == "pentester-1":
+            raise NativeSessionTimeout("pentester wait timed out")
+        return await original_wait(self, turn_id, timeout=timeout)
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", timeout_pentester)
+    try:
+        result = await NativeOrchestratedFlow(manager, max_pentesters=1).run("Investigate")
+        assert result.outcome == "failed"
+        assert result.pentesters[0].status == "timed_out"
+        assert "pentester-1: NativeTurnTimeout" in result.error
+    finally:
+        journal.close()
+
+
+async def test_peer_start_timeout_remains_a_hard_failure(tmp_path: Path, monkeypatch):
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
+        "pentester-1": _Plan(candidates=1),
+        "pentester-2": _Plan(),
+        "finding-validator-1": _Plan(texts=(VALIDATION,)),
+    }, max_concurrent=2)
+    original_start_turn = _Supervisor.start_turn
+
+    async def timeout_start(self, prompt, *, turn_id):
+        if self.actor_id == "pentester-2":
+            raise TimeoutError("turn start timed out")
+        return await original_start_turn(self, prompt, turn_id=turn_id)
+
+    monkeypatch.setattr(_Supervisor, "start_turn", timeout_start)
+    try:
+        result = await NativeOrchestratedFlow(manager, max_pentesters=2).run("Investigate")
+        assert result.outcome == "failed"
+        assert result.pentesters[1].status == "failed"
+        assert "pentester-2: NativeTurnTimeout" in result.error
+        assert "timed out during start" in result.error
+    finally:
+        journal.close()
+
+
 async def test_later_completed_turn_gets_reserved_validator_for_new_cwe(
     tmp_path: Path, monkeypatch,
 ):
