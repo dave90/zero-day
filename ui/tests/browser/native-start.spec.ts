@@ -101,13 +101,15 @@ test("a closed native session starts another native run with its pinned routes",
 });
 
 test("switching a closed native session to the current runtime is explicit", async ({ page }) => {
-  const startBody = await closedNativeFixture(page);
+  const startBody = await closedNativeFixture(page, "a", true);
   await page.getByRole("combobox", { name: "Runtime for next session" }).selectOption("legacy");
   await expect(page.getByRole("textbox", { name: /Pinned target routes/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /codex.*Daybreak Blue/i }))
+    .toHaveCount(0);
   await page.getByRole("textbox", { name: "Assessment goal or message" }).fill("New current-runtime goal");
   await page.getByRole("button", { name: "Start assessment" }).click();
   await expect.poll(startBody).toMatchObject({
-    runtime: "legacy", config: { goal: "New current-runtime goal" },
+    runtime: "legacy", config: { goal: "New current-runtime goal", native_daybreak_blue: false },
   });
   expect(startBody()).not.toHaveProperty("target_routes");
 });
@@ -116,8 +118,11 @@ test("next native run can select Daybreak Blue and an explicit model", async ({ 
   const startBody = await closedNativeFixture(page);
   await page.getByRole("checkbox", { name: "Daybreak Blue" }).check();
   await expect(page.getByRole("checkbox", { name: "Daybreak Blue" })).toBeChecked();
+  await expect(page.getByRole("button", { name: /codex.*gpt-6-sol.*Daybreak Blue/i }))
+    .toBeVisible();
   await page.getByRole("textbox", { name: "Assessment goal or message" })
     .fill("Next Daybreak goal");
+  await page.screenshot({ path: "test-results/studio-native-daybreak.png" });
   await page.getByRole("button", { name: "Start assessment" }).click();
   await expect.poll(startBody).toMatchObject({
     runtime: "native_codex",

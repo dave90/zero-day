@@ -403,7 +403,14 @@ export function Conversation({
   const live = active(state?.lifecycle),
     working = live && state?.lifecycle !== "idle",
     hasOutstandingWork =
-      working || runtimeStatus(state).running || pending.length > 0;
+      working || runtimeStatus(state).running || pending.length > 0,
+    composerConfig = live ? session?.config || config : nextConfig,
+    configuredModel = composerConfig.model &&
+      !(String(composerConfig.model).startsWith("claude") &&
+        composerConfig.backend === "codex")
+        ? composerConfig.model : "Account default",
+    composerModel = String(live
+      ? state?.effective.model || configuredModel : configuredModel);
   useEffect(() => {
     const el = scroll.current;
     if (el)
@@ -737,27 +744,18 @@ export function Conversation({
               </label>
               <button className="composer-config" onClick={onConfigure}>
                 <Layers size={14} />
-                {modeName(session?.config || config)}
+                {modeName(composerConfig)}
                 <ChevronDown size={12} />
               </button>
               <span className="composer-divider" />
               <button className="composer-config" onClick={onConfigure}>
-                {String((session?.config || config).backend || "codex")}
+                {String(composerConfig.backend || "codex")}
                 <span className="model-default">
                   {" "}
                   ·{" "}
-                  {String(
-                    state?.effective.model ||
-                      ((session?.config || config).model &&
-                      !(
-                        String((session?.config || config).model).startsWith(
-                          "claude",
-                        ) && (session?.config || config).backend === "codex"
-                      )
-                        ? (session?.config || config).model
-                        : "Account default"),
-                  )}
-                  {nativeSession && session?.config.native_daybreak_blue &&
+                  {composerModel}
+                  {(live ? nativeSession : nextRuntime === "native_codex") &&
+                    composerConfig.native_daybreak_blue &&
                     <span className="model-default"> · Daybreak Blue</span>}
                 </span>
               </button>
