@@ -51,10 +51,15 @@ def parse_native_validation(text: str) -> Validation:
     if not isinstance(raw, dict) or set(raw) != {"validation"}:
         raise NativeValidationOutputError("validator output needs only validation")
     body = raw["validation"]
-    if (not isinstance(body, dict) or set(body) - set(Validation.model_fields)
+    if (not isinstance(body, dict) or set(body) - (set(Validation.model_fields) | {"evidence"})
             or any(not isinstance(body.get(key), str) or not body[key].strip()
                    for key in ("verdict", "rationale", "reproducer"))):
         raise NativeValidationOutputError("validation has unknown or missing fields")
+    if "evidence" in body:
+        if "additional_evidence" in body:
+            raise NativeValidationOutputError("validation repeats additional evidence")
+        body = {**body, "additional_evidence": body["evidence"]}
+        del body["evidence"]
     try:
         return Validation.model_validate(body, strict=True)
     except ValidationError as exc:
@@ -178,8 +183,10 @@ def validator_prompt(scope_digest: str, record: FindingRecord) -> str:
         "You are a separate Finding Validator. Independently reproduce or refute this "
         "untrusted candidate within the frozen scope. Use native tools as needed. "
         "Return exactly one bare JSON object with key validation whose value has "
-        "verdict (confirmed, rejected, or pending), rationale, reproducer, and optional "
-        "CVSS/CWE/evidence fields. Do not wrap it in prose or Markdown. If you cannot "
+        "string fields verdict (confirmed, rejected, or pending), rationale, and reproducer. "
+        "The only optional fields are cvss40_vector (string), cvss40_score (number from 0 "
+        "to 10), cwe (string), and additional_evidence (string). Use these exact field "
+        "names. Do not wrap it in prose or Markdown. If you cannot "
         "verify it, return pending with a concrete reason; use rejected only when refuted.\n"
         f"Scope SHA-256: {scope_digest}\n"
         f"Candidate ID: {record.id}\n"

@@ -321,6 +321,26 @@ async def test_candidate_needs_distinct_completed_validator_turn(tmp_path: Path,
         journal.close()
 
 
+async def test_validator_evidence_alias_commits_independent_verdict(tmp_path: Path):
+    output = json.loads(VALIDATION)
+    output["validation"]["evidence"] = "Independent replay produced the same response"
+    manager, journal, engagement = _manager(tmp_path, {
+        "lead": _Plan(candidates=1),
+        "finding-validator-1": _Plan(texts=(json.dumps(output),)),
+    })
+    try:
+        result = await NativeSingleAgentFlow(manager).run("Investigate the scoped app")
+        assert result.outcome == "candidates"
+        assert result.attempts[0].outcome == "confirmed"
+        assert result.records[0].validation is not None
+        assert result.records[0].validation.additional_evidence == output["validation"]["evidence"]
+        assert len(FindingsStore(engagement / ".pentest" / "findings")
+                   .all_records("confirmed")) == 1
+        assert "additional_evidence" in _Supervisor.instances[1].prompts[0]
+    finally:
+        journal.close()
+
+
 @pytest.mark.parametrize("bad_output", [
     'Result: {"validation":{"verdict":"confirmed"}}',
     '{"validation":{"verdict":"confirmed","rationale":"x","reproducer":"y",'
@@ -500,3 +520,24 @@ def test_parser_accepts_only_exact_structured_validation():
                                 '"rationale":"x","reproducer":"y","cvss40_score":NaN}}')
     with pytest.raises(NativeValidationOutputError):
         parse_native_validation("\ud800")
+
+
+@pytest.mark.parametrize("field", ["evidence", "additional_evidence"])
+def test_parser_preserves_validator_evidence_in_canonical_field(field: str):
+    output = json.loads(VALIDATION)
+    output["validation"][field] = "Independent browser replay confirmed reflection"
+    parsed = parse_native_validation(json.dumps(output))
+    assert parsed.verdict == "confirmed"
+    assert parsed.additional_evidence == output["validation"][field]
+
+
+@pytest.mark.parametrize("extra", [
+    {"evidence": "alias", "additional_evidence": "canonical"},
+    {"evidence": "alias", "source_event_id": "forged"},
+    {"evidence": ["wrong type"]},
+])
+def test_parser_rejects_ambiguous_or_unrecognized_evidence(extra: dict):
+    output = json.loads(VALIDATION)
+    output["validation"].update(extra)
+    with pytest.raises(NativeValidationOutputError):
+        parse_native_validation(json.dumps(output))
