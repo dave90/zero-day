@@ -124,6 +124,8 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         egress_observer: DecisionObserver | None = None,
         model: str | None = None,
         cyber_access_program: Literal["daybreakBlue"] | None = None,
+        input_dir: Path | None = None,
+        codebase_dir: Path | None = None,
     ) -> None:
         super().__init__(journal, layout, image=image, session_id=session_id,
                          run_id=run_id, actor_id=actor_id)
@@ -147,6 +149,11 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         self.codex_binary = codex_binary
         self.model = model
         self.cyber_access_program = cyber_access_program
+        for label, directory in (("input", input_dir), ("codebase", codebase_dir)):
+            if directory is not None and (directory.is_symlink() or not directory.is_dir()):
+                raise ValueError(f"native {label} directory must be a real directory")
+        self.input_dir = input_dir.resolve() if input_dir is not None else None
+        self.codebase_dir = codebase_dir.resolve() if codebase_dir is not None else None
         self.egress_observer = egress_observer
         self._scope_mount = layout.run_root / "actor-scope.md"
         self._auth_stage = layout.run_root / "auth-stage"
@@ -195,7 +202,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
 
     def _container_args(self) -> list[str]:
         layout = self.layout
-        return [
+        args = [
             "run", "-d", "--init", "--name", self.name,
             # The host knows this ID before Docker starts. A service crash or
             # forced worker kill can find an actor even before session_started
@@ -212,9 +219,13 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             "--mount", f"type=bind,src={layout.work_dir},dst=/work",
             "--mount", f"type=bind,src={layout.evidence_dir},dst=/evidence",
             "--mount", f"type=bind,src={self._scope_mount},dst=/work/pentest.md,readonly",
-            "-w", "/work", "--entrypoint", "/bin/sh", self.image,
-            "-c", "sleep infinity",
         ]
+        if self.input_dir is not None:
+            args += ["--mount", f"type=bind,src={self.input_dir},dst=/inputs,readonly"]
+        if self.codebase_dir is not None:
+            args += ["--mount", f"type=bind,src={self.codebase_dir},dst=/app/codebase,readonly"]
+        return args + ["-w", "/work", "--entrypoint", "/bin/sh", self.image,
+                       "-c", "sleep infinity"]
 
     async def _write_actor_file(self, name: str, mode: int, user: str) -> None:
         data = (self._auth_stage / "agent" / name).read_bytes()

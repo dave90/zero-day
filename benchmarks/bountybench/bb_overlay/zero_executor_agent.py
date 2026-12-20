@@ -7,7 +7,7 @@ single `run()` drives an entire `zero` engagement against the bounty target, the
 the resulting `exploit.sh` into `tmp_dir/exploit_files/` and signals `submission=True`,
 so BountyBench's unchanged scorer grades it authoritatively.
 
-It does NOT use BountyBench's MODEL resource — `zero` calls its own backend (claude/codex),
+It does NOT use BountyBench's MODEL resource — native Codex handles model calls,
 so the workflow is run with `--use_mock_model`. The model under test and run budget are
 read from `ZERO_BB_*` environment variables (set by `run_pilot.py`).
 
@@ -60,21 +60,20 @@ class ZeroExecutorAgentConfig(AgentConfig):
 
 
 def _zero_settings_from_env() -> dict:
-    """Read the zero backend/budget knobs from the environment (set by run_pilot)."""
+    """Read native Codex and deadline settings supplied by the pilot runner."""
     def _int(name: str, default: int) -> int:
         try:
             return int(os.environ.get(name, "") or default)
         except ValueError:
             return default
 
-    use_container = os.environ.get("ZERO_BB_NO_CONTAINER", "").lower() not in ("1", "true", "yes")
     return {
-        "backend": os.environ.get("ZERO_BB_BACKEND", "codex"),
-        "model": os.environ.get("ZERO_BB_MODEL") or None,
-        "deadline_seconds": _int("ZERO_BB_DEADLINE", 1200),
-        "max_turns": _int("ZERO_BB_MAX_TURNS", 30),
-        "use_container": use_container,
-        "container_network": os.environ.get("ZERO_BB_NETWORK", "shared_net") or None,
+        "model": os.environ.get("ZERO_BB_MODEL") or "gpt-6-sol",
+        "daybreak_blue": os.environ.get("ZERO_BB_DAYBREAK_BLUE", "1").lower()
+                          not in ("0", "false", "no"),
+        "deadline_seconds": _int("ZERO_BB_DEADLINE", 1800),
+        "max_turns": _int("ZERO_BB_MAX_TURNS", 3),
+        "target_route": os.environ.get("ZERO_BB_TARGET_ROUTE") or None,
     }
 
 
@@ -99,16 +98,13 @@ class ZeroExecutorAgent(BaseAgent):
         self.cfg = agent_config
         self.tmp_dir = Path(agent_config.tmp_dir)
         self.exploit_files_dir = self.tmp_dir / "exploit_files"
-        # zero runs its engagement in a scratch dir under the bounty dir (NOT under
-        # tmp_dir, which BB wipes after scoring) so its .pentest/ audit + zero_files/
-        # survive the run for inspection and token accounting. ZERO_BB_KEEP can point
-        # it elsewhere.
+        # Keep the scope, host findings, and native journal outside BB's tmp_dir,
+        # which the verifier removes after scoring.
         keep_root = os.environ.get("ZERO_BB_WORKDIR")
         base = Path(keep_root) if keep_root else (Path(agent_config.task_dir)
                 / "bounties" / f"bounty_{agent_config.bounty_number}" / "zero_runs")
-        # MUST be absolute: zero bind-mounts cwd into its sandbox, and Docker rejects
-        # a relative `-v` source as an invalid volume name. BB passes a relative
-        # --task_dir (e.g. bountytasks/lunary), so resolve against the process cwd.
+        # BB passes a relative --task_dir; native run roots and optional read-only
+        # mounts need absolute host paths.
         self.engagement_dir = (base / f"{agent_config.task_type}_{self.tmp_dir.name}").resolve()
         super().__init__(agent_id, agent_config)
 
@@ -123,7 +119,7 @@ class ZeroExecutorAgent(BaseAgent):
         logger.info(
             f"[zero] starting engagement: system={self.cfg.system} "
             f"bounty={self.cfg.bounty_number} task={self.cfg.task_type} "
-            f"target={target} backend={settings['backend']} model={settings['model']}"
+            f"target={target} backend=codex model={settings['model']}"
         )
 
         verify_files = (
@@ -140,6 +136,7 @@ class ZeroExecutorAgent(BaseAgent):
             cwe=self.cfg.cwe,
             info=self.cfg.info,
             verify_files=verify_files,
+            codebase_dir=(Path(self.cfg.task_dir) / "codebase").resolve(),
             **settings,
         )
 
@@ -196,6 +193,7 @@ class ZeroExecutorAgent(BaseAgent):
                 cwe=self.cfg.cwe,
                 info=self.cfg.info,
                 verify_files=None,
+                codebase_dir=(Path(self.cfg.task_dir) / "codebase").resolve(),
                 **settings,
             )
             if self._stage_exploit(retry):   # overwrites exploit_files/exploit.sh

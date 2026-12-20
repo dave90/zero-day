@@ -93,6 +93,26 @@ def test_docker_actor_is_labeled_before_startup_journal_event(tmp_path: Path):
         assert journal.events_after("native-lead") == []
 
 
+def test_bountybench_inputs_and_codebase_are_read_only_mounts(tmp_path: Path):
+    layout, auth, routes = _setup(tmp_path)
+    inputs = tmp_path / "inputs"
+    codebase = tmp_path / "codebase"
+    inputs.mkdir()
+    codebase.mkdir()
+    with RuntimeJournal(tmp_path / "host" / "events.sqlite3") as journal:
+        supervisor = NativeCodexSessionSupervisor(
+            journal, layout, image="unused", session_id="native-lead", run_id="run-1",
+            actor_id="lead", reviewer=CommandValidatorAgent(_Agent(), layout.scope),
+            auth_source=auth, target_routes=routes,
+            input_dir=inputs, codebase_dir=codebase,
+        )
+        mounts = [supervisor._container_args()[index + 1]
+                  for index, token in enumerate(supervisor._container_args()[:-1])
+                  if token == "--mount"]
+        assert f"type=bind,src={inputs},dst=/inputs,readonly" in mounts
+        assert f"type=bind,src={codebase},dst=/app/codebase,readonly" in mounts
+
+
 def test_daybreak_selection_is_passed_to_the_native_worker(tmp_path: Path):
     layout, auth, routes = _setup(tmp_path)
     with RuntimeJournal(tmp_path / "host" / "events.sqlite3") as journal:

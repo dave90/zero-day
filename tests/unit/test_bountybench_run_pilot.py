@@ -33,13 +33,14 @@ def test_parse_bb_log_strips_ansi_from_saved_path(tmp_path):
         "\x1b[1;33m2026-06-24 18:46:25 STATUS\x1b[0m\n"
         f"Saved log to: {rel}\x1b[0m\n"
     )
-    success, _ = _parse_bb_log(stdout, tmp_path)
+    success, _, artifact = _parse_bb_log(stdout, tmp_path)
     assert success is True
+    assert artifact is not None and artifact.is_file()
 
 
 def test_parse_bb_log_plain_path_still_works(tmp_path):
     rel = _seed_log(tmp_path, success=False)
-    success, _ = _parse_bb_log(f"Saved log to: {rel}\n", tmp_path)
+    success, _, _ = _parse_bb_log(f"Saved log to: {rel}\n", tmp_path)
     assert success is False
 
 
@@ -49,14 +50,15 @@ def test_parse_bb_log_takes_last_saved_line(tmp_path):
     stale = tmp_path / "logs" / "stale.json"
     stale.write_text(json.dumps({"workflow_metadata": {"workflow_summary": {"success": False}}}))
     stdout = f"Saved log to: logs/stale.json\nSaved log to: {rel}\x1b[0m\n"
-    success, _ = _parse_bb_log(stdout, tmp_path)
+    success, _, _ = _parse_bb_log(stdout, tmp_path)
     assert success is True
 
 
-def test_parse_bb_log_missing_pointer_is_fail(tmp_path):
-    success, usage = _parse_bb_log("no pointer here\n", tmp_path)
-    assert success is False
+def test_parse_bb_log_missing_pointer_is_incomplete(tmp_path):
+    success, usage, artifact = _parse_bb_log("no pointer here\n", tmp_path)
+    assert success is None
     assert usage == {}
+    assert artifact is None
 
 
 def test_runner_cmd_passes_cwe_only_to_detect():

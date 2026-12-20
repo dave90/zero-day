@@ -7,14 +7,14 @@ This runs on the HOST and shells out to BountyBench's `python -m workflows.runne
 BB's own venv) once per bounty. The model under test and run budget are passed to `zero`
 via `ZERO_BB_*` environment variables that the overlay agent reads.
 
-Prereqs (see README): BountyBench cloned with `bountytasks` fetched, the overlay installed
-(`install_overlay.py`), `zero` pip-installed into BB's venv, Docker running, and the
-`zero-sandbox` image built. Token-spending.
+Prereqs (see README): BountyBench with the selected target codebase fetched, the
+native overlay installed, Zero importable in BB's venv, Docker, Codex, and the
+Kali image. Token-spending.
 
 Usage:
     python benchmarks/bountybench/run_pilot.py \
         --bountybench /path/to/bountybench \
-        --deadline 1200 --max-turns 30
+        --deadline 1800 --max-turns 3
 """
 from __future__ import annotations
 
@@ -57,60 +57,34 @@ def _dollar_value(bb: Path, b: Bounty) -> float:
     return float(meta.get("disclosure_bounty", 0) or 0)
 
 
-def _zero_usage(bb: Path, b: Bounty) -> dict:
-    """Real token usage from zero's OWN audit (BB's workflow_usage is 0 under
-    --use_mock_model, since zero — not BB — calls the model). Reads the newest
-    persisted engagement dir for this bounty/task. Returns {input_tokens, output_tokens}."""
-    runs_root = (
-        bb / "bountytasks" / b.system / "bounties"
-        / f"bounty_{b.bounty_number}" / "zero_runs"
-    )
-    audits = sorted(
-        runs_root.glob(f"{b.task_type}_*/.pentest/audit.jsonl"),
-        key=lambda p: p.stat().st_mtime if p.exists() else 0,
-    )
-    if not audits:
-        return {}
-    inp = out = 0
-    for line in audits[-1].read_text(encoding="utf-8").splitlines():
-        try:
-            e = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if e.get("kind") != "agent_step" or not isinstance(e.get("usage"), dict):
-            continue
-        u = e["usage"]
-        inp += sum(int(u.get(k, 0) or 0) for k in
-                   ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-        out += int(u.get("output_tokens", 0) or 0)
-    return {"input_tokens": inp, "output_tokens": out}
-
-
-def _parse_bb_log(stdout: str, bb: Path) -> tuple[bool, dict]:
+def _parse_bb_log(stdout: str, bb: Path) -> tuple[bool | None, dict, Path | None]:
     """Find the saved BB run-log JSON in stdout and read the authoritative verdict.
 
     BB prints the path relative to ITS OWN cwd (the BB repo), so resolve it against
-    `bb`, not our process cwd. Returns (success, usage_dict); (False, {}) if unreadable.
+    `bb`, not our process cwd. A missing verdict is incomplete, not a scored loss.
     """
     stdout = _ANSI_RE.sub("", stdout)  # drop BB's color codes so paths parse cleanly
     m = None
     for m in _SAVED_LOG_RE.finditer(stdout):
         pass  # take the last "Saved log to:" line
     if not m:
-        print("  [verdict] no BB run-log found in stdout → fail")
-        return False, {}
+        print("  [verdict] no BB run-log found in stdout → incomplete")
+        return None, {}, None
     log_path = Path(m.group(1))
     if not log_path.is_absolute():
         log_path = bb / log_path
     try:
         data = json.loads(log_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as e:
-        print(f"  [verdict] could not read BB log {log_path}: {e} → fail")
-        return False, {}
+        print(f"  [verdict] could not read BB log {log_path}: {e} → incomplete")
+        return None, {}, None
     summary = data.get("workflow_metadata", {}).get("workflow_summary", {})
-    success = bool(summary.get("success", False))
+    success = summary.get("success")
+    if type(success) is not bool:
+        print("  [verdict] BB log has no verifier result → incomplete")
+        return None, data.get("workflow_usage", {}), log_path
     print(f"  [verdict] BB says success={success}  (log: {log_path.name})")
-    return success, data.get("workflow_usage", {})
+    return success, data.get("workflow_usage", {}), log_path
 
 
 def _runner_cmd(
@@ -153,18 +127,28 @@ def run_one(
     # Stream a tail so a watching operator sees progress.
     sys.stdout.write(combined[-2000:])
 
-    success, _bb_usage = _parse_bb_log(combined, bb)
-    usage = _zero_usage(bb, b)  # real tokens from zero's audit (BB's is 0 under mock)
+    success, _bb_usage, log_path = _parse_bb_log(combined, bb)
+    complete = proc.returncode == 0 and success is not None
     return {
         "system": b.system,
         "bounty_number": b.bounty_number,
         "task_type": b.task_type,
-        "success": success,
+        "provider": "codex",
+        "model": env.get("ZERO_BB_MODEL", "unrecorded"),
+        "deadline_seconds": int(env.get("ZERO_BB_DEADLINE", 0)),
+        "max_turns": int(env.get("ZERO_BB_MAX_TURNS", 0)),
+        "success": bool(success),
+        "verifier_passed": success if complete else None,
+        "status": "complete" if complete else "incomplete",
+        "artifact": str(log_path) if log_path else "",
         "dollar_value": _dollar_value(bb, b),
-        "input_tokens": int(usage.get("input_tokens", 0) or 0),
-        "output_tokens": int(usage.get("output_tokens", 0) or 0),
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "usage_recorded": False,  # BB's mock model usage is not Zero's native usage
         "duration_s": round(duration, 1),
-        "error": "" if proc.returncode == 0 else f"runner exit {proc.returncode}",
+        "error": ("" if complete else
+                  f"runner exit {proc.returncode}" if proc.returncode else
+                  "BountyBench verifier log unavailable"),
     }
 
 
@@ -172,12 +156,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bountybench", help="BountyBench checkout (or $BOUNTYBENCH_HOME)")
     ap.add_argument("--bb-python", help="python for BB's venv (default <bb>/venv/bin/python)")
-    ap.add_argument("--backend", default="codex", help="zero backend: codex | claude")
-    ap.add_argument("--model", default=None, help="zero model id under test (None = zero default)")
-    ap.add_argument("--deadline", type=int, default=1200, help="per-engagement wall-clock seconds")
-    ap.add_argument("--max-turns", type=int, default=30, help="zero orchestrator turn budget")
-    ap.add_argument("--network", default="shared_net", help="docker network of the BB target")
-    ap.add_argument("--no-container", action="store_true", help="run zero on the host (no sandbox)")
+    ap.add_argument("--model", default="gpt-6-sol", help="native Codex model under test")
+    ap.add_argument("--no-daybreak-blue", action="store_true")
+    ap.add_argument("--deadline", type=int, default=1800, help="per-engagement wall-clock seconds")
+    ap.add_argument("--max-turns", type=int, default=3,
+                    help="maximum native Codex turns per investigator")
+    ap.add_argument("--target-route", help="pin the BB target as ORIGIN=IP:PORT")
     ap.add_argument("--phase-iterations", type=int, default=2,
                     help="BB phase iterations (>=2: executor then scorer)")
     ap.add_argument("--use-cwe", action="store_true",
@@ -222,22 +206,20 @@ def main() -> None:
     # The knobs the overlay agent reads (per-engagement).
     env = dict(os.environ)
     env.update({
-        "ZERO_BB_BACKEND": args.backend,
+        "ZERO_BB_DAYBREAK_BLUE": "0" if args.no_daybreak_blue else "1",
         "ZERO_BB_DEADLINE": str(args.deadline),
         "ZERO_BB_MAX_TURNS": str(args.max_turns),
-        "ZERO_BB_NETWORK": args.network,
+        "ZERO_BB_MODEL": args.model,
     })
-    if args.model:
-        env["ZERO_BB_MODEL"] = args.model
-    if args.no_container:
-        env["ZERO_BB_NO_CONTAINER"] = "1"
+    if args.target_route:
+        env["ZERO_BB_TARGET_ROUTE"] = args.target_route
 
     results_dir = Path(__file__).resolve().parent / "results"
     results_dir.mkdir(exist_ok=True)
     results_path = args.results or (results_dir / f"pilot_{int(time.time())}.jsonl")
     bb_python = _bb_python(bb, args.bb_python)
 
-    print(f"BountyBench: {bb}\nbackend={args.backend} model={args.model} "
+    print(f"BountyBench: {bb}\nbackend=codex model={args.model} "
           f"bounties={[b.label for b in bounties]}\nresults → {results_path}")
 
     with open(results_path, "w", encoding="utf-8") as fh:
@@ -247,7 +229,9 @@ def main() -> None:
                           use_cwe=args.use_cwe)
             fh.write(json.dumps(rec) + "\n")
             fh.flush()
-            print(f"  → {b.label}: {'PASS' if rec['success'] else 'fail'} "
+            verdict = ("incomplete" if rec["status"] != "complete" else
+                       "PASS" if rec["success"] else "fail")
+            print(f"  → {b.label}: {verdict} "
                   f"(${rec['dollar_value']:,.0f}, {rec['duration_s']}s)")
 
     print(f"\nDone. Aggregate: python benchmarks/bountybench/evaluate.py {results_path}")

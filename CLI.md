@@ -47,3 +47,8 @@ Use `uv run zero run --help` for the complete option list. `zero reset` removes 
 The command prints its run ID, frozen scope digest, host SQLite journal path, outcome, actor statuses, and finding verdicts. Candidate evidence is untrusted until an independent Finding Validator confirms it. A completed assessment does not guarantee exhaustive vulnerability discovery. Keep the private run directory and journal if you need to inspect or retain evidence.
 
 The root test suite is offline by default: `uv run pytest -q`. The blind capability benchmark is opt in and uses the unchanged target and scoring logic in `tests/regression/`. See [README.md](README.md#development-checks).
+For an HTML comparison of saved blind and BountyBench results, run
+`uv run python -m benchmarks.capability_run --out-dir benchmarks/results/current
+--bountybench-home /path/to/bountybench`. See
+[benchmarks/capability_compare.md](benchmarks/capability_compare.md) for
+`--no-blind`, `--no-bountybench`, and saved-evidence options.

@@ -70,6 +70,8 @@ class NativeRunSettings:
     run_id: str | None = None
     on_ready: ReadyCallback | None = None
     cancel_event: asyncio.Event | None = None
+    input_dir: Path | None = None
+    codebase_dir: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +177,10 @@ async def run_native_codex(settings: NativeRunSettings, *,
         raise NativeCLIError("native run root must be disjoint from the engagement")
     if not settings.auth_source.is_file() or settings.auth_source.is_symlink():
         raise NativeCLIError("Codex login file is missing or is a symlink")
+    for label, directory in (("input", settings.input_dir),
+                             ("codebase", settings.codebase_dir)):
+        if directory is not None and (directory.is_symlink() or not directory.is_dir()):
+            raise NativeCLIError(f"native {label} directory must be a real directory")
     auth = settings.auth_source.resolve(strict=True)
     if auth.is_relative_to(engagement) or auth.is_relative_to(run_root):
         raise NativeCLIError("Codex login file must be outside the engagement and run root")
@@ -227,6 +233,8 @@ async def run_native_codex(settings: NativeRunSettings, *,
                     target_routes=routes, provider_routes=provider_routes,
                     model=settings.model,
                     cyber_access_program=settings.cyber_access_program,
+                    input_dir=settings.input_dir,
+                    codebase_dir=settings.codebase_dir,
                     max_concurrent=(1 if settings.execution_mode == "a"
                                     else settings.max_concurrent),
                     max_total_actors=(1 + settings.max_validations

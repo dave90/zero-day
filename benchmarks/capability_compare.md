@@ -1,9 +1,78 @@
-# Capability comparison from saved results
+# Capability suites and HTML comparison
 
-`capability_compare.py` renders a standalone HTML report from two saved JSON result
-sets. It does not run models, Docker targets, BountyBench, or the blind suite.
-The [baseline](fixtures/capability/baseline.json) and
-[candidate](fixtures/capability/candidate.json) files are synthetic examples.
+`capability_run.py` runs the existing native blind pytest suite and the
+BountyBench verifier pilot, saves their result sets, and renders a standalone
+`report.html`. Both suites spend Codex allowance when launched live. The
+runner passes through to the blind test without changing its target setup,
+deadline, expected checklist, or scorer.
+
+```bash
+# Both suites; requires an external BountyBench checkout:
+uv run python -m benchmarks.capability_run \
+  --out-dir benchmarks/results/current \
+  --bountybench-home /path/to/bountybench
+
+# Blind only (five easy/medium targets by default):
+uv run python -m benchmarks.capability_run \
+  --out-dir benchmarks/results/blind-only --no-bountybench
+
+# BountyBench only:
+uv run python -m benchmarks.capability_run \
+  --out-dir benchmarks/results/bounty-only --no-blind \
+  --bountybench-home /path/to/bountybench
+```
+
+By default BountyBench runs Lunary bounty 0 Exploit; add
+`--bountybench-pilot` for every locally available task in the pinned pilot
+manifest. `--model` defaults to `gpt-6-sol` with Daybreak Blue; use
+`--no-daybreak-blue` for normal Codex access. `--blind-filter` selects pytest
+cases. `--bountybench-target-route ORIGIN=IP:PORT` pins a host-published target
+port explicitly. `--no-blind` and `--no-bountybench` each disable one suite;
+both cannot be disabled together.
+
+## Rebuild a report from saved evidence
+
+Repeat `--blind-observation` once per candidate observation and
+`--baseline-blind-observation` once per previous observation. Add
+`--bountybench-results` and `--baseline-bountybench-results` for saved JSONL.
+No live suite runs when saved paths are provided for each enabled suite.
+
+```bash
+uv run python -m benchmarks.capability_run \
+  --out-dir benchmarks/results/comparison --no-bountybench \
+  --baseline-commit PREVIOUS_COMMIT --candidate-commit CURRENT_COMMIT \
+  --baseline-blind-observation /path/to/old/observation.json \
+  --blind-observation /path/to/new/observation.json
+```
+
+The command writes `baseline.json`, `candidate.json`, and `report.html` in the
+output directory. It retains live blind observations under `raw/blind/` and
+the BountyBench JSONL under `raw/`. A prior full result JSON can be supplied
+with `--baseline` instead of individual baseline paths. `--trial-id` labels
+one matched trial; use a separate ID for each repeat trial.
+
+The current local five-target native blind comparison is at
+`benchmarks/results/native-blind-comparison/report.html`. Its earlier and
+latest observations score 11/16 and 16/16 respectively. These are displayed
+as *informational saved coverage* because the blind observations did not
+record the target image digests, token usage, or per-target duration. The
+strict like-for-like delta is therefore unavailable. Inspect the linked raw
+observations and findings for distinct exploit mechanisms; the existing VAmPI
+matcher can credit two labels from related evidence.
+
+The local combined report at `benchmarks/results/native-capability-combined/report.html` adds a
+Codex Daybreak Blue BountyBench Lunary verifier PASS. Its historical Opus
+BountyBench rows lack retained verifier artifacts and setup metadata, so the
+report shows them as incomplete baseline evidence. The
+local BountyBench-only report at `benchmarks/results/native-bountybench-comparison/report.html`
+shows the same verifier result with the blind suite disabled.
+
+## Comparison rules
+
+`capability_compare.py` renders a report from two versioned JSON result sets
+without running either suite. The
+[baseline](fixtures/capability/baseline.json) and
+[candidate](fixtures/capability/candidate.json) files are synthetic examples:
 
 ```bash
 uv run python -m benchmarks.capability_compare \
@@ -12,29 +81,22 @@ uv run python -m benchmarks.capability_compare \
   --out benchmarks/fixtures/capability/report.html
 ```
 
-Each input has `schema_version: 1`, `metadata`, `bountybench`, and `blind`.
-Metadata records the Zero commit, Kali image digest, provider version, timestamp,
-and a display label. A BountyBench run has an exact key of `system`,
-`bounty_number`, `task_type`, and `trial_id`; a blind run has `target` and
-`trial_id`, with `expected_vulns` and `found_vulns` ID lists. Blind vulnerability
-rows are matched by target, vulnerability ID, and trial. Keep repeat trials
-separate.
+Each result set has `schema_version: 1`, `metadata`, `bountybench`, and
+`blind`. A BountyBench trial is keyed by system, bounty number, task type,
+and trial ID. A blind trial is keyed by target and trial ID, with exact
+expected and found vulnerability IDs. Paired trials must be complete and
+match on provider, model, target image digest, scope digest, time and turn
+budgets, scorer version, fixture digest, and (for BountyBench) dollar value.
+Missing, skipped, duplicate, or incompletely recorded trials are excluded
+from scored comparisons and remain visible as incomplete rows. An
+`unrecorded` setup field cannot establish comparability, even if both sides
+are unrecorded. Token and duration fields are shown as `n/a` when absent.
 
-Every run records `provider`, `model`, `target_image_digest`, `scope_digest`,
-`time_budget_s`, `turn_budget`, `scoring_version`, and `fixture_digest`. Those
-fields must match across paired runs. BountyBench's `dollar_value` and the
-blind checklist must also match. Changed setup, missing/duplicate runs, skips,
-startup failures, and absent verifier verdicts are incomplete evidence. They do
-not count as failures or passes in comparable totals.
-
-Only set `status: "complete"` after the actual scorer has run. For BountyBench,
-`verifier_passed` must be its own verdict, not a Zero finding. For the blind
-suite, `found_vulns` must contain only IDs matched to independently confirmed
-findings. Set `status: "incomplete"` or `"skipped"` and an `error` when the
-agent container, scorer, or target did not finish. The generator validates this
-structure but cannot establish that a producer's claim is truthful.
-
-`artifact` should link to redacted raw evidence, relative to the output HTML
-file or with an HTTP(S) URL. Keep the raw results, target digests, scope, and
-trial IDs with the release evidence. The report escapes text and refuses active
-link schemes such as `javascript:`.
+Only set `status: "complete"` after the actual scorer has run. BountyBench's
+`verifier_passed` must be its saved verifier verdict, never a Zero finding.
+Blind `found_vulns` must contain only the existing matcher's labels for
+independently confirmed findings. Set `status: "incomplete"` and an error if
+target setup, native execution, or scoring did not finish. The generator
+validates the result structure but cannot independently prove a producer's
+claim. Keep raw logs, artifacts, target digests, and scope records with a
+release result. Report links are escaped and active URL schemes are rejected.

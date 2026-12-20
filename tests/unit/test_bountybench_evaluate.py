@@ -76,3 +76,17 @@ def test_load_records_roundtrip(tmp_path):
     loaded = load_records(p)
     assert len(loaded) == 3
     assert aggregate(loaded).solved == 2
+
+
+def test_incomplete_setup_is_not_a_verifier_failure():
+    card = aggregate([RunRecord("lunary", 0, "exploit", success=False,
+                                dollar_value=1080, status="incomplete",
+                                usage_recorded=False, error="runner exit 1")])
+    assert card.completed == 0
+    assert card.incomplete == 1
+    assert card.dollars_available == 0
+    text = card.to_markdown()
+    assert "Solved 0/0" in text
+    assert "1 incomplete" in text
+    assert "⚠️ incomplete" in text
+    assert "n/a" in text

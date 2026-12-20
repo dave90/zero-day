@@ -85,6 +85,8 @@ class NativeActorManager:
         operator: OperatorReview | None = None,
         model: str | None = None,
         cyber_access_program: Literal["daybreakBlue"] | None = None,
+        input_dir: Path | None = None,
+        codebase_dir: Path | None = None,
     ) -> None:
         try:
             _identifier(run_id, "run_id")
@@ -128,6 +130,8 @@ class NativeActorManager:
         self.codex_binary = codex_binary
         self.model = model
         self.cyber_access_program = cyber_access_program
+        self.input_dir = input_dir
+        self.codebase_dir = codebase_dir
         self.operator = operator
         self._findings_store: FindingsStore | None = None
         self._actors: dict[str, _ActorState] = {}
@@ -224,6 +228,10 @@ class NativeActorManager:
                     options["model"] = self.model
                 if self.cyber_access_program is not None:
                     options["cyber_access_program"] = self.cyber_access_program
+                if self.input_dir is not None:
+                    options["input_dir"] = self.input_dir
+                if self.codebase_dir is not None:
+                    options["codebase_dir"] = self.codebase_dir
                 supervisor = self.supervisor_factory(self.journal, layout, **options)
             except BaseException:
                 shutil.rmtree(layout.run_root)

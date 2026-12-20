@@ -1,5 +1,9 @@
 # Candidate Kali browser runtime
 
+> Historical browser integration record. Native Codex actors now launch
+> this browser through the active `zero run` and Studio paths. See
+> [architecture.md](../../architecture.md) for current execution.
+
 The candidate image contains Codex CLI 0.173.0, Playwright MCP 0.0.88, and the
 Chromium revision downloaded by Playwright 1.67.0-alpha-2026-12-17. The npm
 lockfile pins this combination. The image still starts the legacy tool RPC

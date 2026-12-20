@@ -1,5 +1,9 @@
 # Native runtime protocol · version 1 foundation
 
+> Historical design record. The native protocol and host journal now power
+> `zero run` and Studio. See [architecture.md](../architecture.md) for the
+> active boundary and entry points.
+
 `zero.runtime` defines the planned host/container message boundary. It is not
 connected to the current host agent loop, Docker tool RPC, CLI, or Studio worker.
 The existing [Studio contract](../ui/contracts.md) remains a separate UI journal.

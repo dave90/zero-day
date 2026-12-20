@@ -45,6 +45,7 @@ def test_fixture_matches_bounty_and_each_blind_vulnerability_by_trial():
         (("vampi", "sqli", "trial-1"), "regressed"),
     ]
     report = render_html(comparison)
+    assert "Saved BountyBench results (informational)" in report
     assert "1/1 (100%)" in report and "0/1 (0%)" in report
     assert "$1,080.00" in report and "-1,080.00 USD" in report
     assert "1/2 (50%)" in report
@@ -156,3 +157,18 @@ def test_zero_vulnerability_checklist_is_a_complete_but_unscored_target():
     assert comparison.blind_targets[0][1].outcome == "unchanged"
     assert comparison.blind_vulns == ()
     assert "0/0 (n/a)" in render_html(comparison)
+
+
+def test_unrecorded_setup_and_usage_show_observations_without_claiming_comparability():
+    baseline, candidate = _pair()
+    baseline = _replace_blind(baseline, target_image_digest="unrecorded",
+                              input_tokens=None, output_tokens=None, duration_s=None)
+    candidate = _replace_blind(candidate, target_image_digest="unrecorded",
+                               input_tokens=None, output_tokens=None, duration_s=None)
+    pair = compare(baseline, candidate).blind_targets[0][1]
+    assert pair.outcome == "incomplete"
+    assert pair.reason == "setup unrecorded: target_image_digest"
+    report = render_html(compare(baseline, candidate))
+    assert "Saved blind coverage (informational)" in report
+    assert "n/a" in report
+    assert "setup unrecorded: target_image_digest" in report

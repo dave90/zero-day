@@ -1,5 +1,10 @@
 # Studio contracts · version 1
 
+> Historical Studio contract for the retired host runtime. New Studio
+> sessions use the native Codex worker; see [ui/README.md](README.md) and
+> [architecture.md](../architecture.md). Routes and backend choices below
+> record the earlier API and should not be used as current operator guidance.
+
 ## Shared boundary
 
 `Orchestrator.run_headless(frontend, terminal_announcements=False)` initializes the same

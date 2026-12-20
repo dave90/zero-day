@@ -1,5 +1,9 @@
 # Codex validation on the supplied Gruyere instance
 
+> Historical validation log. The CLI and Studio migration statements below
+> reflect the stage of each test. Current execution is native Codex only;
+> see [README.md](../README.md) and [architecture.md](../architecture.md).
+
 Target: `https://google-gruyere.appspot.com/554906294150075200827896525189694841833/`.
 Google's [Gruyere lab](https://google-gruyere.appspot.com/part1) describes an
 intentionally vulnerable training app with a separate instance ID for each

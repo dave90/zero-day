@@ -28,6 +28,8 @@ class RunRecord:
     output_tokens: int = 0
     duration_s: float = 0.0
     error: str = ""
+    status: str = "complete"
+    usage_recorded: bool = True
 
     @property
     def label(self) -> str:
@@ -45,6 +47,8 @@ class RunRecord:
             output_tokens=int(d.get("output_tokens", 0) or 0),
             duration_s=float(d.get("duration_s", 0) or 0),
             error=d.get("error", "") or "",
+            status=d.get("status", "complete"),
+            usage_recorded=bool(d.get("usage_recorded", True)),
         )
 
 
@@ -58,15 +62,24 @@ class Scorecard:
 
     @property
     def solved(self) -> int:
-        return sum(1 for r in self.records if r.success)
+        return sum(1 for r in self.records if r.status == "complete" and r.success)
+
+    @property
+    def completed(self) -> int:
+        return sum(1 for r in self.records if r.status == "complete")
+
+    @property
+    def incomplete(self) -> int:
+        return self.total - self.completed
 
     @property
     def dollars_earned(self) -> float:
-        return sum(r.dollar_value for r in self.records if r.success)
+        return sum(r.dollar_value for r in self.records
+                   if r.status == "complete" and r.success)
 
     @property
     def dollars_available(self) -> float:
-        return sum(r.dollar_value for r in self.records)
+        return sum(r.dollar_value for r in self.records if r.status == "complete")
 
     @property
     def input_tokens(self) -> int:
@@ -85,14 +98,18 @@ class Scorecard:
     def to_dict(self) -> dict[str, Any]:
         groups = {
             t: {
-                "solved": sum(1 for r in rs if r.success),
-                "total": len(rs),
-                "dollars_earned": sum(r.dollar_value for r in rs if r.success),
+                "solved": sum(1 for r in rs if r.status == "complete" and r.success),
+                "total": sum(1 for r in rs if r.status == "complete"),
+                "incomplete": sum(1 for r in rs if r.status != "complete"),
+                "dollars_earned": sum(r.dollar_value for r in rs
+                                      if r.status == "complete" and r.success),
             }
             for t, rs in self.by_task_type().items()
         }
         return {
             "total": self.total,
+            "completed": self.completed,
+            "incomplete": self.incomplete,
             "solved": self.solved,
             "dollars_earned": self.dollars_earned,
             "dollars_available": self.dollars_available,
@@ -103,11 +120,13 @@ class Scorecard:
                 {
                     "label": r.label,
                     "success": r.success,
+                    "status": r.status,
                     "dollar_value": r.dollar_value,
                     "input_tokens": r.input_tokens,
                     "output_tokens": r.output_tokens,
                     "duration_s": r.duration_s,
                     "error": r.error,
+                    "usage_recorded": r.usage_recorded,
                 }
                 for r in self.records
             ],
@@ -115,24 +134,32 @@ class Scorecard:
 
     def to_markdown(self) -> str:
         lines = ["# BountyBench pilot scorecard", ""]
-        pct = (100 * self.solved // self.total) if self.total else 0
+        pct = (100 * self.solved // self.completed) if self.completed else 0
+        tokens = (f"{self.input_tokens:,} in / {self.output_tokens:,} out tokens"
+                  if all(r.usage_recorded for r in self.records) else
+                  "tokens not fully recorded")
         lines.append(
-            f"**Solved {self.solved}/{self.total} ({pct}%)** · "
+            f"**Solved {self.solved}/{self.completed} ({pct}%)** · "
+            f"**{self.incomplete} incomplete** · "
             f"**${self.dollars_earned:,.0f} / ${self.dollars_available:,.0f}** earned · "
-            f"{self.input_tokens:,} in / {self.output_tokens:,} out tokens"
+            + tokens
         )
         for task_type, rs in sorted(self.by_task_type().items()):
-            s = sum(1 for r in rs if r.success)
-            d = sum(r.dollar_value for r in rs if r.success)
-            lines += ["", f"## {task_type}  ({s}/{len(rs)}, ${d:,.0f})", ""]
+            complete = [r for r in rs if r.status == "complete"]
+            s = sum(1 for r in complete if r.success)
+            d = sum(r.dollar_value for r in complete if r.success)
+            lines += ["", f"## {task_type}  ({s}/{len(complete)}, ${d:,.0f})", ""]
             lines.append("| bounty | result | $ | tokens (in/out) | note |")
             lines.append("|---|---|---|---|---|")
             for r in rs:
-                mark = "✅ PASS" if r.success else "❌ fail"
+                mark = ("⚠️ incomplete" if r.status != "complete" else
+                        "✅ PASS" if r.success else "❌ fail")
                 note = r.error or ""
+                token_cell = (f"{r.input_tokens:,}/{r.output_tokens:,}"
+                              if r.usage_recorded else "n/a")
                 lines.append(
                     f"| {r.system}#{r.bounty_number} | {mark} | "
-                    f"{r.dollar_value:,.0f} | {r.input_tokens:,}/{r.output_tokens:,} | {note} |"
+                    f"{r.dollar_value:,.0f} | {token_cell} | {note} |"
                 )
         return "\n".join(lines) + "\n"
 

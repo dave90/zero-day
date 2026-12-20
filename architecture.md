@@ -42,5 +42,10 @@ The host journal is `src/zero/runtime/journal.py`. Its native messages are versi
 - `uv run --project ui/server pytest ui/server/tests -q` checks Studio service behavior.
 - `npm --prefix ui/web test`, `npm --prefix ui/web run build`, and `npm --prefix ui/web run test:e2e` check the frontend and Chromium journey.
 - `tests/regression/test_regression_blind_native.py` runs opt in, token spending Codex capability checks against known vulnerable Docker targets. Its setup, deadline, and scoring logic are separate from the production runtime and were not changed by the entry point cutover.
+- `benchmarks/capability_run.py` selects the blind suite and external BountyBench
+  verifier pilot, reuses saved evidence when supplied, and renders an HTML
+  comparison. BountyBench's native adapter mounts its task brief and target
+  codebase read-only into each actor; the external verifier still scores the
+  submitted `exploit.sh`.
 
 See [CLI.md](CLI.md) for operator commands and [refactor.md](refactor.md) for the original design record.

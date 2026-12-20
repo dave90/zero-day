@@ -1,5 +1,9 @@
 # Native Codex Studio service route
 
+> Historical route and UI selection record. New Studio sessions use native
+> Codex only; legacy selection is gone. See [ui/README.md](../ui/README.md)
+> for current operation.
+
 Studio can launch a Docker-native Codex lead in single-agent or bounded
 orchestrated mode through its session API. The
 request must explicitly select `native_codex` and provide one pinned TCP route

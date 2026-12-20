@@ -1,5 +1,9 @@
 # Codex native single-goal command
 
+> Historical migration record. The active command is `zero run`; see
+> [CLI.md](../CLI.md). References below to `zero native-run` and an active
+> legacy `zero run` describe the earlier integration stage.
+
 `zero native-run` connects the native control loops to a user-facing command.
 The default `--execution-mode a` starts one Codex lead in Kali. Explicit
 `--execution-mode c` starts a lead that can dispatch up to `--max-pentesters`

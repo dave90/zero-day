@@ -1,5 +1,12 @@
 # Native runtime refactor work record
 
+> Historical migration log. This file preserves what each slice established
+> at the time. `zero run` and new Studio sessions now use native Codex only;
+> the latest blind sweep completed five targets and scored 16/16 labels, and a
+> native Codex BountyBench Lunary pilot passed its verifier. See
+> [architecture.md](../architecture.md) and
+> [native-blind-regression.md](native-blind-regression.md) for current status.
+
 **Date:** 2026-12-20. **Branch:** `refactor`. **Starting revision:** `adf1aa7`.
 This records work against the local `refactor.md` proposal, not release approval.
 The operator accepted Codex's hook crash/timeout behavior and the same login-file
@@ -253,7 +260,7 @@ this workspace, so the unchanged BountyBench verifier has not been run.
   supplied instance, `200 OK`, and `Gruyere: Home` (14.60 seconds). No real
   finding was produced.
 
-## Next dependency
+## Historical next dependency at the time of this record
 
 The real Codex Command Validator and separate Finding Validator now have one
 confirmed exact-instance Gruyere result through the dedicated native CLI.

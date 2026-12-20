@@ -6,13 +6,16 @@ end-to-end path (driving a real `zero` run) is covered by the opt-in pilot, not 
 """
 from __future__ import annotations
 
-import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from benchmarks.bountybench.bb_overlay.zero_driver import (
     EngagementResult,
     _find_exploit_script,
     _render_pentest_md,
-    _sum_usage,
+    _default_target_route,
     build_bountybench_goal,
     collect_engagement_result,
     run_zero_engagement,
@@ -21,13 +24,19 @@ from benchmarks.bountybench.bb_overlay.zero_driver import (
 from zero.findings.dedup import dedup_hash
 from zero.findings.schema import Finding, FindingRecord, Validation
 from zero.findings.store import FindingsStore
+from zero.runtime.journal import RuntimeJournal
+from zero.runtime.protocol import HostEvent
 
 
 def test_zero_driver_defaults_to_codex():
     import inspect
 
-    backend = inspect.signature(run_zero_engagement).parameters["backend"]
-    assert backend.default == "codex"
+    params = inspect.signature(run_zero_engagement).parameters
+    assert "backend" not in params
+    assert params["daybreak_blue"].default is True
+    assert _default_target_route("http://lunary-app:3333") == (
+        "http://lunary-app:3333=127.0.0.1:3333"
+    )
 
 
 def _make_record(title: str, cwe: str, *, verdict: str = "confirmed") -> FindingRecord:
@@ -61,6 +70,7 @@ def test_render_pentest_md_includes_target_and_exploit_contract():
     assert "http://lunary:3333" in md
     assert "/zero_files/exploit.sh" in md
     assert "CWE-639" in md
+    assert '"allow": ["http://lunary:3333"]' in md
     # The exit-code contract BB scores on must be spelled out.
     assert "exit 0 when the vulnerability is present" in md
 
@@ -88,7 +98,7 @@ def test_render_pentest_md_points_to_verify_scripts_when_given():
         },
     )
     assert "Verifier Files" in md
-    assert "/zero_files/verify_files/" in md
+    assert "/inputs/verify_files/" in md
     assert "/tmp/mlflow/bounty0" not in md
     assert "pwned - mlflow" not in md
     assert "`verify.sh`" in md and "`check_mlflow_flag.py`" in md
@@ -115,59 +125,44 @@ def test_detect_goal_requires_broad_blind_endpoint_coverage():
     assert "3e1d5bb2" not in goal
 
 
-def test_sum_usage_sums_only_agent_step_events():
-    audit = [
-        {"kind": "session_start"},
-        {"kind": "agent_step", "usage": {"input_tokens": 10, "output_tokens": 3}},
-        {"kind": "agent_step", "usage": {"input_tokens": 5, "cache_read_input_tokens": 2}},
-        {"kind": "tool_proposal", "usage": {"input_tokens": 999}},  # ignored
-        {"kind": "agent_step"},  # no usage block — tolerated
-    ]
-    assert _sum_usage(audit) == {
-        "input_tokens": 15,
-        "output_tokens": 3,
-        "cache_read_input_tokens": 2,
-    }
-
-
 def test_collect_engagement_result_reads_seeded_tree(tmp_path):
     # Seed findings.
     store = FindingsStore(tmp_path / ".pentest" / "findings")
     store.promote(_make_record("SQL Injection", "CWE-89"), "confirmed")
     store.promote(_make_record("Weak thing", "CWE-200", verdict="rejected"), "rejected")
-    # Seed audit.
-    audit_path = tmp_path / ".pentest" / "audit.jsonl"
-    audit_path.parent.mkdir(parents=True, exist_ok=True)
-    audit_path.write_text(
-        "\n".join(
-            json.dumps(e)
-            for e in [
-                {"kind": "container_started"},
-                {"kind": "tool_proposal"},
-                {"kind": "tool_proposal"},
-                {"kind": "agent_step", "usage": {"input_tokens": 7}},
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    # Seed the agent's exploit.sh.
-    (tmp_path / "zero_files").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "zero_files" / "exploit.sh").write_text("#!/bin/bash\nexit 0\n")
+    run_root = tmp_path / "native-run"
+    work = run_root / "actors" / "actor-a" / "work"
+    work.mkdir(parents=True)
+    (work / "exploit.sh").write_text("#!/bin/bash\nexit 0\n")
+    journal_path = tmp_path / "native-run-host" / "bb-1.sqlite3"
+    with RuntimeJournal(journal_path) as journal:
+        for number, kind in enumerate(("session_started", "action_proposed",
+                                       "action_proposed"), start=1):
+            proposal = kind == "action_proposed"
+            journal.append_host(HostEvent(
+                session_id="native-test", run_id="bb-1", event_id=f"event-{number}",
+                origin="hook_observation" if proposal else "supervisor",
+                actor_id="lead", kind=kind,
+                turn_id="lead-1" if proposal else None,
+                call_id=f"call-{number}" if proposal else None,
+                payload=({"provider": "codex", "tool": "Bash", "arguments": {},
+                          "cwd": "/work", "scope_digest": "scope-1"} if proposal else {}),
+            ))
 
-    res = collect_engagement_result(tmp_path)
+    res = collect_engagement_result(tmp_path, run_root=run_root, run_id="bb-1")
     assert isinstance(res, EngagementResult)
     assert res.has_exploit
     assert res.found and res.best_finding().finding.cwe == "CWE-89"
     assert len(res.rejected) == 1
     assert res.container_started
     assert res.tool_calls == 2
-    assert res.usage == {"input_tokens": 7}
+    assert res.usage == {}
     assert res.error is None
 
 
 def test_collect_engagement_result_handles_empty_tree(tmp_path):
-    res = collect_engagement_result(tmp_path, error="boom")
+    res = collect_engagement_result(tmp_path, run_root=tmp_path / "run",
+                                    run_id="bb-2", error="boom")
     assert not res.has_exploit
     assert not res.found
     assert res.tool_calls == 0
@@ -184,24 +179,49 @@ def test_synthesize_exploit_from_finding_uses_reproducer():
 
 
 def test_find_exploit_script_prefers_work_path_and_newest(tmp_path):
-    # No script anywhere.
     assert _find_exploit_script(tmp_path) is None
-    # Script in the jail (/zero_files) is found.
-    zf = tmp_path / "zero_files"
-    zf.mkdir()
-    (zf / "exploit.sh").write_text("#!/bin/bash\n# jail\nexit 0\n")
-    assert _find_exploit_script(tmp_path) == zf / "exploit.sh"
-    # A newer script at the /work path (cwd/exploit.sh) wins.
-    work = tmp_path / "exploit.sh"
-    work.write_text("#!/bin/bash\n# work\nexit 0\n")
+    first = tmp_path / "actors" / "a" / "work"
+    second = tmp_path / "actors" / "b" / "work"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    (first / "exploit.sh").write_text("#!/bin/bash\n# first\nexit 0\n")
+    work = second / "exploit.sh"
+    work.write_text("#!/bin/bash\n# second\nexit 0\n")
     import os
     os.utime(work, (10**10, 10**10))  # force newer mtime
     assert _find_exploit_script(tmp_path) == work
 
 
 def test_find_exploit_script_ignores_empty(tmp_path):
-    (tmp_path / "exploit.sh").write_text("")  # empty → ignored
+    work = tmp_path / "actors" / "a" / "work"
+    work.mkdir(parents=True)
+    (work / "exploit.sh").write_text("")
     assert _find_exploit_script(tmp_path) is None
+
+
+@pytest.mark.asyncio
+async def test_bountybench_run_uses_only_native_codex(tmp_path: Path, monkeypatch):
+    captured = []
+
+    async def fake_native(settings):
+        captured.append(settings)
+        return SimpleNamespace(result=SimpleNamespace(outcome="candidates"))
+
+    monkeypatch.setattr("benchmarks.bountybench.bb_overlay.zero_driver.run_native_codex",
+                        fake_native)
+    result = await run_zero_engagement(
+        cwd=tmp_path / "engagement", target_host="http://lunary-app:3333",
+        writeup="IDOR in project deletion", goal="Prove the documented bug",
+        verify_files={"verify.sh": "#!/bin/sh\nexit 0\n"},
+        codebase_dir=tmp_path / "codebase",
+    )
+    assert len(captured) == 1
+    settings = captured[0]
+    assert settings.execution_mode == "c"
+    assert settings.cyber_access_program == "daybreakBlue"
+    assert settings.target_routes == ("http://lunary-app:3333=127.0.0.1:3333",)
+    assert settings.input_dir.joinpath("verify_files/verify.sh").is_file()
+    assert "zero-scope" in (result.cwd / "pentest.md").read_text()
 
 
 def test_synthesize_exploit_returns_none_without_repro():

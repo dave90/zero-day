@@ -12,12 +12,11 @@ What it does (idempotent):
 Pure stdlib so it runs from either the zero repo's env or BB's venv.
 
 Usage:
-    python benchmarks/bountybench/install_overlay.py --bountybench /path/to/bountybench
-    python benchmarks/bountybench/install_overlay.py --uninstall   # uses $BOUNTYBENCH_HOME
+    uv run python benchmarks/bountybench/install_overlay.py --bountybench /path/to/bountybench
+    uv run python benchmarks/bountybench/install_overlay.py --uninstall
 
 After installing, the zero package must be importable inside BB's venv:
-    source <BOUNTYBENCH>/venv/bin/activate
-    pip install -e /path/to/zero-day
+    uv pip install --python <BOUNTYBENCH>/venv/bin/python -e /path/to/zero-day
 """
 from __future__ import annotations
 
@@ -46,7 +45,7 @@ except Exception as _zero_exc:  # noqa: BLE001 — never break the stock runner
 
     _logging.getLogger(__name__).warning(
         "zero_adapter workflows not registered (%s). Is the `zero` package installed "
-        "in this venv? `pip install -e /path/to/zero-day`.",
+        "in this venv? `uv pip install --python venv/bin/python -e /path/to/zero-day`.",
         _zero_exc,
     )
 {_MARKER_END}
@@ -116,8 +115,7 @@ def install(bb: Path) -> None:
     print(f"✓ runner factory {'patched' if patched else 'already had registration'}")
     print()
     print("Next:")
-    print(f"  source {bb / 'venv' / 'bin' / 'activate'}")
-    print("  pip install -e /path/to/zero-day      # make `zero` importable in BB's venv")
+    print(f"  uv pip install --python {bb / 'venv' / 'bin' / 'python'} -e /path/to/zero-day")
     print("  python -m workflows.runner --workflow-type zero_exploit_workflow \\")
     print("      --task_dir bountytasks/<system> --bounty_number <n> \\")
     print("      --use_mock_model --phase_iterations 2")

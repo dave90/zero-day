@@ -1,5 +1,9 @@
 # Candidate native orchestrated flow
 
+> Historical candidate description. This flow now powers orchestrated
+> `zero run` and Studio sessions. See [architecture.md](../architecture.md)
+> for the current behavior and evidence.
+
 `NativeOrchestratedFlow` is a one-run host API built on `NativeActorManager`.
 It starts one lead Codex actor in Kali. The lead investigates with reviewed
 native tools, submits candidates through the finding MCP, and ends with one

@@ -38,9 +38,9 @@ class Run:
     turn_budget: int
     scoring_version: str
     fixture_digest: str
-    input_tokens: int
-    output_tokens: int
-    duration_s: float
+    input_tokens: int | None
+    output_tokens: int | None
+    duration_s: float | None
     artifact: str
     error: str
 
@@ -163,11 +163,14 @@ def _common(item: dict) -> dict:
         "complete", "incomplete", "skipped",
     }:
         raise ValueError("status must be complete, incomplete, or skipped")
-    for key in ("time_budget_s", "turn_budget", "input_tokens", "output_tokens"):
+    for key in ("time_budget_s", "turn_budget"):
         if type(item[key]) is not int or item[key] < 0:
             raise ValueError(f"{key} must be a nonnegative integer")
-    if not _nonnegative_number(item["duration_s"]):
-        raise ValueError("duration_s must be a finite nonnegative number")
+    for key in ("input_tokens", "output_tokens"):
+        if item[key] is not None and (type(item[key]) is not int or item[key] < 0):
+            raise ValueError(f"{key} must be a nonnegative integer or null")
+    if item["duration_s"] is not None and not _nonnegative_number(item["duration_s"]):
+        raise ValueError("duration_s must be a finite nonnegative number or null")
     return {k: item.get(k, "") for k in Run.__dataclass_fields__}
 
 
@@ -277,6 +280,11 @@ def _incomplete_reason(old: Run | None, new: Run | None) -> str:
     changed = [key for key in COMPARABILITY_FIELDS if getattr(old, key) != getattr(new, key)]
     if changed:
         return "setup differs: " + ", ".join(changed)
+    unavailable = [key for key in COMPARABILITY_FIELDS
+                   if getattr(old, key) == "unrecorded" or
+                   (key in {"time_budget_s", "turn_budget"} and getattr(old, key) == 0)]
+    if unavailable:
+        return "setup unrecorded: " + ", ".join(unavailable)
     return ""
 
 
@@ -307,24 +315,51 @@ def render_html(comparison: Comparison) -> str:
                     for key, pair in comparison.blind_vulns if pair.comparable)
     old_runs = [pair.baseline for pair in bounty_pairs + blind_target_pairs]
     new_runs = [pair.candidate for pair in bounty_pairs + blind_target_pairs]
-    old_tokens = sum(run.input_tokens + run.output_tokens for run in old_runs)
-    new_tokens = sum(run.input_tokens + run.output_tokens for run in new_runs)
-    old_duration = sum(run.duration_s for run in old_runs)
-    new_duration = sum(run.duration_s for run in new_runs)
+    old_tokens = _token_total(old_runs)
+    new_tokens = _token_total(new_runs)
+    old_duration = _duration_total(old_runs)
+    new_duration = _duration_total(new_runs)
+    all_old_blind = [run for run in comparison.baseline.blind if run.status == "complete"]
+    all_new_blind = [run for run in comparison.candidate.blind if run.status == "complete"]
+    old_saved_found = sum(len(run.found_vulns) for run in all_old_blind)
+    new_saved_found = sum(len(run.found_vulns) for run in all_new_blind)
+    all_old_bounties = [run for run in comparison.baseline.bountybench
+                        if run.status == "complete"]
+    all_new_bounties = [run for run in comparison.candidate.bountybench
+                        if run.status == "complete"]
+    old_saved_passes = sum(bool(run.verifier_passed) for run in all_old_bounties)
+    new_saved_passes = sum(bool(run.verifier_passed) for run in all_new_bounties)
+    old_saved_dollars = sum(run.dollar_value for run in all_old_bounties
+                            if run.verifier_passed)
+    new_saved_dollars = sum(run.dollar_value for run in all_new_bounties
+                            if run.verifier_passed)
 
     summary = [
         _summary_row("BountyBench verifier passes", _ratio(old_solved, len(bounty_pairs)),
                      _ratio(new_solved, len(bounty_pairs)), f"{new_solved - old_solved:+d}"),
+        _summary_row("Saved BountyBench results (informational)",
+                     f"{_ratio(old_saved_passes, len(all_old_bounties))}; "
+                     f"{_money(old_saved_dollars)} credited",
+                     f"{_ratio(new_saved_passes, len(all_new_bounties))}; "
+                     f"{_money(new_saved_dollars)} credited",
+                     "not a comparable delta"),
         _summary_row("BountyBench dollars earned", _money(old_dollars), _money(new_dollars),
                      _signed_money(new_dollars - old_dollars)),
         _summary_row("BountyBench dollars available", _money(available_dollars),
                      _money(available_dollars), "—"),
         _summary_row("Blind vulnerabilities found", _ratio(old_found, len(blind_vuln_pairs)),
                      _ratio(new_found, len(blind_vuln_pairs)), f"{new_found - old_found:+d}"),
-        _summary_row("Tokens, in + out", f"{old_tokens:,}", f"{new_tokens:,}",
-                     f"{new_tokens - old_tokens:+,}"),
-        _summary_row("Duration", f"{old_duration:,.1f}s", f"{new_duration:,.1f}s",
-                     f"{new_duration - old_duration:+,.1f}s"),
+        _summary_row("Saved blind coverage (informational)",
+                     _ratio(old_saved_found,
+                            sum(len(run.expected_vulns) for run in all_old_blind)),
+                     _ratio(new_saved_found,
+                            sum(len(run.expected_vulns) for run in all_new_blind)),
+                     f"observed {new_saved_found - old_saved_found:+d} labels; "
+                     "setup unrecorded"),
+        _summary_row("Tokens, in + out", _count(old_tokens), _count(new_tokens),
+                     _delta_count(old_tokens, new_tokens)),
+        _summary_row("Duration", _seconds(old_duration), _seconds(new_duration),
+                     _delta_seconds(old_duration, new_duration)),
     ]
     bounty_rows = [_bounty_row(key, pair) for key, pair in comparison.bounties]
     target_rows = [_blind_target_row(key, pair) for key, pair in comparison.blind_targets]
@@ -347,9 +382,11 @@ def render_html(comparison: Comparison) -> str:
         "code{font-size:.85em;overflow-wrap:anywhere}a{color:#0755aa}"
         "</style></head><body>",
         "<h1>Zero capability comparison</h1>",
-        "<p>Scored totals use only complete trials with matching task setup. "
+        "<p>Scored totals use only complete trials with matching recorded task setup. "
         "BountyBench passes are its verifier results; blind findings are independently "
-        "confirmed matches. Missing or skipped runs remain incomplete.</p>",
+        "confirmed matcher labels. Missing, skipped, and unrecorded setup remain incomplete. "
+        "The informational rows show saved observations without claiming a "
+        "like-for-like comparison; inspect the linked findings for each mechanism.</p>",
         f'<p class="small">{_e(warning)}</p>',
         "<h2>Release evidence</h2>",
         '<table><thead><tr><th>Field</th><th>Baseline</th><th>Candidate</th></tr></thead><tbody>',
@@ -421,11 +458,43 @@ def _run_state(run: BountyRun | None) -> str:
 
 
 def _usage(run: Run | None) -> str:
-    return "—" if run is None else f"{run.input_tokens:,}/{run.output_tokens:,}"
+    if run is None:
+        return "—"
+    if run.input_tokens is None or run.output_tokens is None:
+        return "n/a"
+    return f"{run.input_tokens:,}/{run.output_tokens:,}"
 
 
 def _duration(run: Run | None) -> str:
-    return "—" if run is None else f"{run.duration_s:,.1f}s"
+    return "—" if run is None else _seconds(run.duration_s)
+
+
+def _token_total(runs: list[Run]) -> int | None:
+    if not runs or any(run.input_tokens is None or run.output_tokens is None for run in runs):
+        return None
+    return sum(run.input_tokens + run.output_tokens for run in runs)
+
+
+def _duration_total(runs: list[Run]) -> float | None:
+    if not runs or any(run.duration_s is None for run in runs):
+        return None
+    return sum(run.duration_s for run in runs)
+
+
+def _count(value: int | None) -> str:
+    return "n/a" if value is None else f"{value:,}"
+
+
+def _delta_count(old: int | None, new: int | None) -> str:
+    return "n/a" if old is None or new is None else f"{new - old:+,}"
+
+
+def _seconds(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:,.1f}s"
+
+
+def _delta_seconds(old: float | None, new: float | None) -> str:
+    return "n/a" if old is None or new is None else f"{new - old:+,.1f}s"
 
 
 def _artifact_link(run: Run | None) -> str:

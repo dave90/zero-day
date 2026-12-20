@@ -1,5 +1,20 @@
 # Native Codex blind regression adapter
 
+## Current saved result
+
+The latest Codex Daybreak Blue five-target sweep completed on Juice Shop,
+SQLi Labs, VAmPI, DVNA, and DVWA. The unchanged blind matcher scored 16/16
+expected labels; the prior saved sweep scored 11/16. The
+HTML comparison at `benchmarks/results/native-blind-comparison/report.html`
+displays both as informational coverage because the observations did not
+retain the exact target image digests, native token usage, or per-target
+duration. The current VAmPI labels include JWT bypass and mass assignment
+credited from related evidence; they do not independently prove every
+distinct mechanism. See [capability_compare.md](../benchmarks/capability_compare.md)
+for the combined runner and strict comparison rules.
+
+## Adapter and retained evidence
+
 This opt-in test starts a known-vulnerable local target and runs the existing
 Codex-only native orchestrated flow in networkless Kali. It pins the allowed
 `host.docker.internal` origin to the target's published host loopback port.
@@ -51,9 +66,16 @@ can be recorded. The native deadline first requests cooperative cancellation,
 then force-removes run-labeled actor containers if needed and verifies no such
 container remains before writing an incomplete result.
 
-The observation is a first native capability record, not yet a comparable
-`capability_compare.py` result set. It lacks measured native token usage and a
-matched baseline trial. An incomplete row must not be treated as zero coverage.
+The observation is converted into a `capability_compare.py` result row by
+`capability_run.py`. It lacks measured native token usage and exact target
+image digest, so saved coverage is informational rather than a strict
+like-for-like comparison. An incomplete row must not be treated as zero coverage.
+
+## Earlier migration pilots
+
+The following runs record historical integration failures before the completed
+five-target sweep above. They are retained to explain the handoff fixes, not
+as the current capability result.
 
 One Codex-only local pilot on `sqli-labs` ran at Zero `e4dc139` with Kali image
 `sha256:fc9948ac05278ae3b2e308650ec0ea1918965b43167eb26715d0dde5ad8bc1b8`,
