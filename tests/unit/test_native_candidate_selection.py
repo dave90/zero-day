@@ -318,6 +318,62 @@ def test_first_account_slot_keeps_earlier_login_claim_after_search_sqli():
     assert all(record.source_event_id == f"event-{record.id}" for record in selected)
 
 
+def test_live_followup_budget_keeps_later_critical_import_claim():
+    selector = NativeCandidateSelector(6, min_followup_severity="high")
+    first = selector.offer((
+        _record("admin-list", "CWE-862", "GET /app/admin/users", source="imports"),
+        _record("xml-import", "CWE-611", "POST /app/bulkproducts", source="imports",
+                severity_hint="high"),
+    ))
+    second = selector.offer((
+        _record("cross-user", "CWE-639", "POST /app/useredit", source="access",
+                severity_hint="high"),
+        _record("hash-list", "CWE-862", "GET /app/admin/usersapi", source="access",
+                severity_hint="high"),
+    ))
+    third = selector.offer((
+        _record("user-search", "CWE-89", "POST /app/usersearch", source="input",
+                severity_hint="high"),
+        _record("ping", "CWE-78", "POST /app/ping", source="input",
+                severity_hint="critical"),
+    ))
+    selector.offer((_record("deserialization", "CWE-502", "POST /app/bulkproductslegacy",
+                            source="imports", severity_hint="critical"),))
+    selector.offer((_record("enumeration", "CWE-204", "POST /forgotpw", source="access",
+                            severity_hint="low"),))
+    selected = first + second + third + selector.finish()
+    assert "deserialization" in {record.id for record in selected}
+    assert "enumeration" not in {record.id for record in selected}
+    assert len(selected) == 6
+
+
+def test_live_followup_budget_keeps_later_file_inclusion_claim():
+    selector = NativeCandidateSelector(6, min_followup_severity="high")
+    selected = list(selector.offer((
+        _record("backup", "CWE-552", "GET /setup.php.bak", severity_hint="high"),
+    )))
+    selected.extend(selector.offer((
+        _record("command", "CWE-78", "GET /vulnerabilities/exec/", source="input",
+                severity_hint="critical"),
+        _record("sqli", "CWE-89", "GET /vulnerabilities/sqli/", source="input",
+                severity_hint="high"),
+    )))
+    selected.extend(selector.offer((
+        _record("csrf", "CWE-352", "GET /vulnerabilities/csrf/", source="access"),
+        _record("brute-force", "CWE-307", "GET /vulnerabilities/brute/",
+                source="access"),
+    )))
+    selected.extend(selector.offer((
+        _record("file-inclusion", "CWE-22", "GET /vulnerabilities/fi/", source="files",
+                severity_hint="high"),
+    )))
+    selector.offer((_record("upload", "CWE-434", "POST /vulnerabilities/upload/",
+                            source="files", severity_hint="critical"),))
+    selected.extend(selector.finish())
+    assert "file-inclusion" in {record.id for record in selected}
+    assert "brute-force" not in {record.id for record in selected}
+
+
 def test_two_explicit_origins_with_same_path_remain_distinct():
     selector = NativeCandidateSelector(2)
     records = (

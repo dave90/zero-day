@@ -113,7 +113,9 @@ class NativeOrchestratedFlow:
         self._actor_slots = asyncio.Semaphore(manager.max_concurrent)
         self._validator_slots = asyncio.Semaphore(max(1, manager.max_concurrent - 1))
         self._validation_tasks: list[asyncio.Task[NativeValidationAttempt | None]] = []
-        self._candidate_selector = NativeCandidateSelector(max_validations)
+        self._candidate_selector = NativeCandidateSelector(
+            max_validations, min_followup_severity="high",
+        )
         self._timed_out_handoff_actors: set[str] = set()
         self._used = False
         self._candidate_actor_ids = [lead_actor_id]
@@ -457,6 +459,8 @@ class NativeOrchestratedFlow:
             "Divide specialist goals by failure mode, not only by endpoint. When the target "
             "offers them, cover user-controlled input and its server-side or browser rendering, "
             "identity and access control, and data exposure as distinct lines of inquiry. "
+            "Include a parameterized read or lookup route in the input goal when one is "
+            "available; injection can hide behind otherwise normal lookup responses. "
             "Give each specialist a short, bounded list of concrete routes or user flows "
             "seen in reconnaissance. Avoid open-ended requests to exhaust a whole category; "
             "specialists must finish their assigned checks so validators can run. "
@@ -481,6 +485,7 @@ class NativeOrchestratedFlow:
             "blocking prerequisite and delegate concrete independent goals early. "
             "Keep input handling, identity/access control, and data exposure distinct when "
             "those surfaces exist. Bound each goal to concrete routes or user flows. "
+            "Include a parameterized read or lookup route in the input goal if available. "
             "Return exactly one bare JSON object with key pentester_goals containing an "
             "array of distinct goals, or [] if none is warranted. "
             "Do not put findings in the JSON text. "
@@ -508,7 +513,9 @@ class NativeOrchestratedFlow:
             "zero_findings.submit_candidate_finding with concrete evidence. A final text "
             "answer is not a finding. Complete the delegated test promptly and submit "
             "each observed candidate as soon as its evidence is concrete. Use representative "
-            "probes for each assigned flow and stop when those flows are accounted for.\n"
+            "probes for each assigned flow and stop when those flows are accounted for. "
+            "For suspected injection, compare a control request with benign true and false "
+            "predicates before ruling it out; a literal quote alone is inconclusive.\n"
             f"{continuation}"
             f"Scope SHA-256: {self.manager.scope.digest}\n"
             f"Original goal: {original_goal}\nDelegated goal: {delegated_goal}"
