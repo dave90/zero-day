@@ -1068,6 +1068,10 @@ def test_dispatch_parser_rejects_prose_extras_duplicates_and_budget():
     assert parse_native_dispatch_plan(
         '{"pentester_goals":[{"name":"Input","goal":" A "}]}', max_pentesters=1,
     ) == ("A",)
+    assert parse_native_dispatch_plan(
+        '{"pentester_goals":[{"name":"Input","routes":["/search","/ping"],'
+        '"goal":"Test both inputs."}]}', max_pentesters=1,
+    ) == ("Test both inputs. Assigned routes: /search, /ping",)
     for invalid in (
         "Let me delegate: " + _plan("A"),
         '{"pentester_goals":[],"pentester_goals":["A"]}',
@@ -1078,6 +1082,8 @@ def test_dispatch_parser_rejects_prose_extras_duplicates_and_budget():
         '{"pentester_goals":[{"goal":"A","finding":"confirmed"}]}',
         '{"pentester_goals":[{"name":5,"goal":"A"}]}',
         '{"pentester_goals":[{"name":"A","goal":"B","finding":"confirmed"}]}',
+        '{"pentester_goals":[{"routes":["/a","/b","/c","/d"],"goal":"A"}]}',
+        '{"pentester_goals":[{"routes":[5],"goal":"A"}]}',
         '{"pentester_goals":[{"goal":"A","goal":"B"}]}',
         _plan(""),
         _plan("line one\nline two"),

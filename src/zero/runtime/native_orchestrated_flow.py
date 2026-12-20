@@ -63,23 +63,36 @@ def parse_native_dispatch_plan(text: str, *, max_pentesters: int) -> tuple[str, 
     goals = raw["pentester_goals"]
     if not isinstance(goals, list) or len(goals) > max_pentesters:
         raise NativeDispatchPlanError("dispatch plan exceeds the pentester budget")
-    # Codex sometimes wraps an otherwise exact goal string with a short name.
-    # Discard that display label without admitting arbitrary metadata/findings.
-    texts = [goal if isinstance(goal, str)
-             else goal["goal"] if isinstance(goal, dict)
-             and set(goal) in ({"goal"}, {"name", "goal"})
-             and ("name" not in goal or isinstance(goal["name"], str)
-                  and len(goal["name"]) <= 100)
-             else None for goal in goals]
-    if any(not isinstance(goal, str) or not goal.strip()
-           or len(goal) > MAX_GOAL_CHARS
-           or any(ord(char) < 32 or ord(char) == 127 for char in goal)
-           for goal in texts):
-        raise NativeDispatchPlanError("dispatch plan exceeds the pentester budget")
-    normalized = tuple(goal.strip() for goal in texts)
+    normalized: list[str] = []
+    for goal in goals:
+        if isinstance(goal, str):
+            task = goal
+        elif isinstance(goal, dict) and "goal" in goal and set(goal) <= {
+            "name", "goal", "routes",
+        }:
+            name = goal.get("name", "")
+            routes = goal.get("routes", [])
+            if (not isinstance(name, str) or len(name) > 100
+                    or any(ord(char) < 32 or ord(char) == 127 for char in name)
+                    or not isinstance(routes, list) or len(routes) > 3
+                    or any(not isinstance(route, str) or not route.strip()
+                           or len(route) > 300
+                           or any(ord(char) < 32 or ord(char) == 127 for char in route)
+                           for route in routes)):
+                raise NativeDispatchPlanError("dispatch plan has invalid goal metadata")
+            task = goal["goal"]
+            if isinstance(task, str) and routes:
+                task += " Assigned routes: " + ", ".join(routes)
+        else:
+            raise NativeDispatchPlanError("dispatch plan needs bounded task goals")
+        if (not isinstance(task, str) or not task.strip()
+                or len(task) > MAX_GOAL_CHARS
+                or any(ord(char) < 32 or ord(char) == 127 for char in task)):
+            raise NativeDispatchPlanError("dispatch plan exceeds the pentester budget")
+        normalized.append(task.strip())
     if len({goal.casefold() for goal in normalized}) != len(normalized):
         raise NativeDispatchPlanError("dispatch plan contains duplicate goals")
-    return normalized
+    return tuple(normalized)
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,8 +491,9 @@ class NativeOrchestratedFlow:
             "a whole category; "
             "specialists must finish their assigned checks so validators can run. "
             "In your final message return exactly one bare JSON object with key "
-            "pentester_goals: an array of distinct investigation goals, or [] if no more "
-            "work is warranted. Do not put findings in the JSON text.\n"
+            "pentester_goals: an array of distinct goal strings, or [] if no more "
+            "work is warranted. Each array item must be a string, not an object. "
+            "Do not put findings in the JSON text.\n"
             f"{continuation}"
             f"Scope SHA-256: {self.manager.scope.digest}\n"
             f"Maximum pentester goals: {self.max_pentesters}\nGoal: {goal}"
@@ -504,7 +518,8 @@ class NativeOrchestratedFlow:
             "at most three concrete routes or user flows; put a fourth input mode in the "
             "data goal if needed. "
             "Return exactly one bare JSON object with key pentester_goals containing an "
-            "array of distinct goals, or [] if none is warranted. "
+            "array of distinct goal strings, or [] if none is warranted. Each item must be "
+            "a string, not an object. "
             "Do not put findings in the JSON text. "
             f"{continuation}"
             f"This is lead turn {number} of {max_turns}."
