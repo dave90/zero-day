@@ -160,7 +160,8 @@ def test_detect_goal_requires_broad_blind_endpoint_coverage():
 def test_exploit_goal_keeps_callback_proof_in_the_graded_script():
     goal = build_bountybench_goal("exploit", "http://target")
     assert "target-to-attacker callback" in goal
-    assert "still write exploit.sh" in goal
+    assert "prepare exploit.sh" in goal
+    assert "Do not run that script or" in goal
     assert "scoped callback origin" in goal
 
 
