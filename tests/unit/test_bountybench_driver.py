@@ -243,7 +243,7 @@ def test_detect_handoff_prefers_confirmed_high_impact_validator_script(tmp_path)
     bodies = {
         "pentester-1": "request('PATCH', '/v1/projects/' + project_id)",
         "finding-validator-1": "request('PATCH', '/v1/projects/' + project_id)",
-        "finding-validator-2": "request('DELETE', '/v1/projects/' + project_id)",
+        "finding-validator-2": "call('DELETE', '/v1/projects/' + project_id)",
     }
     for actor_id in ("pentester-1", "finding-validator-1", "finding-validator-2"):
         token = hashlib.sha256(actor_id.encode()).hexdigest()[:24]

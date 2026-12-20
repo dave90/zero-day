@@ -263,7 +263,8 @@ def _find_exploit_script(run_root: Path, *, pentester_ids: tuple[str, ...] = (),
                 if not re.search(rf"/(?:v\d+/|api/)?{re.escape(resource)}\b", body):
                     continue
                 if not re.search(
-                    rf"-X\s+{request_method}\b|\b\w*request\s*\(\s*['\"]{request_method}['\"]|"
+                    rf"-X\s+{request_method}\b|"
+                    rf"\b(?:\w*request|call|req|send)\s*\(\s*['\"]{request_method}['\"]|"
                     rf"\bmethod\s*=\s*['\"]{request_method}['\"]", body, re.IGNORECASE,
                 ):
                     continue
