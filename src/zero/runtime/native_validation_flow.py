@@ -208,7 +208,11 @@ def validator_prompt(scope_digest: str, record: FindingRecord) -> str:
         "string fields verdict (confirmed, rejected, or pending), rationale, and reproducer. "
         "The only optional fields are cvss40_vector (string), cvss40_score (number from 0 "
         "to 10), cwe (string), and additional_evidence (string). Use these exact field "
-        "names. Do not wrap it in prose or Markdown. If you cannot "
+        "names. Put every optional field inside validation, with no top-level sibling keys. "
+        "Example JSON (format only; replace the values with your own decision):\n"
+        '{"validation":{"verdict":"pending","rationale":"Evidence is inconclusive",'
+        '"reproducer":"Repeat the request and compare responses","cwe":""}}\n'
+        "Do not wrap it in prose or Markdown. If you cannot "
         "verify it, return pending with a concrete reason; use rejected only when refuted.\n"
         f"Scope SHA-256: {scope_digest}\n"
         f"Candidate ID: {record.id}\n"
