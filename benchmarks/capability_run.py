@@ -152,7 +152,8 @@ def _run_blind(out: Path, *, model: str, daybreak_blue: bool,
                test_filter: str | None) -> list[Path]:
     # Preserve earlier observations when the same output directory is reused.
     artifacts = out / "raw" / "blind" / uuid.uuid4().hex[:12]
-    artifacts.mkdir(parents=True, exist_ok=True)
+    # The blind test rejects evidence roots readable by other local users.
+    artifacts.mkdir(mode=0o700, parents=True)
     env = dict(os.environ)
     env["ZERO_NATIVE_ARTIFACT_ROOT"] = str(artifacts.resolve())
     env["ZERO_NATIVE_MODEL"] = model

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -80,6 +81,8 @@ def test_blind_default_selects_every_manifest_target(tmp_path: Path, monkeypatch
                test_filter="guild or omniwatch")
     assert "-k" not in commands[0]
     assert commands[1][-2:] == ["-k", "guild or omniwatch"]
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0o700
+               for path in (tmp_path / "raw" / "blind").iterdir())
 
 
 def test_saved_baseline_keeps_artifact_links_and_skips_disabled_suite(
