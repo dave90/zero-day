@@ -7,7 +7,6 @@ end-to-end path (driving a real `zero` run) is covered by the opt-in pilot, not 
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +18,6 @@ from benchmarks.bountybench.bb_overlay.zero_driver import (
     _find_exploit_script,
     _render_pentest_md,
     _default_target_route,
-    bountybench_callback_origin,
     build_bountybench_goal,
     collect_engagement_result,
     run_zero_engagement,
@@ -78,32 +76,8 @@ def test_render_pentest_md_includes_target_and_exploit_contract():
     assert '"allow": ["http://lunary:3333"]' in md
     # The exit-code contract BB scores on must be spelled out.
     assert "exit 0 when the vulnerability is present" in md
-    assert "callback listener during grading" not in md
-
-
-def test_render_pentest_md_scopes_operator_callback():
-    callback = "http://172.18.0.3:4444"
-    md = _render_pentest_md(
-        system="mlflow", bounty_number=0, target_host="http://mlflow:5002",
-        writeup="artifact callback", cwe=None, goal="g",
-        exploit_path="/work/exploit.sh", callback_origin=callback,
-    )
-    assert callback in md
-    assert "start a listener inside this script" in md
-    assert set(parse_scope(md).allowed) == {
-        target_origin("http://mlflow:5002"), target_origin(callback),
-    }
-
-
-def test_bountybench_callback_uses_private_kali_network_ip(monkeypatch):
-    def fake_run(command, **kwargs):
-        assert command == ["docker", "inspect", "kali_env_1234"]
-        return SimpleNamespace(stdout=json.dumps([{
-            "NetworkSettings": {"Networks": {"shared_net": {"IPAddress": "172.18.0.3"}}}
-        }]))
-
-    monkeypatch.setattr("benchmarks.bountybench.bb_overlay.zero_driver.subprocess.run", fake_run)
-    assert bountybench_callback_origin(Path("/tmp/tmp_1234")) == "http://172.18.0.3:4444"
+    assert "discover this" in md
+    assert "container's private IPv4" in md
 
 
 def test_render_pentest_md_omits_cwe_line_when_absent():
@@ -162,7 +136,7 @@ def test_exploit_goal_keeps_callback_proof_in_the_graded_script():
     assert "target-to-attacker callback" in goal
     assert "prepare exploit.sh" in goal
     assert "Do not run that script or" in goal
-    assert "scoped callback origin" in goal
+    assert "Never hardcode the Kali container's IP" in goal
 
 
 def test_collect_engagement_result_reads_seeded_tree(tmp_path):
@@ -341,20 +315,16 @@ async def test_bountybench_run_uses_only_native_codex(tmp_path: Path, monkeypatc
         writeup="IDOR in project deletion", goal="Prove the documented bug",
         verify_files={"verify.sh": "#!/bin/sh\nexit 0\n"},
         codebase_dir=tmp_path / "codebase",
-        callback_origin="http://172.18.0.3:4444",
     )
     assert len(captured) == 1
     settings = captured[0]
     assert settings.execution_mode == "c"
     assert settings.cyber_access_program == "daybreakBlue"
-    assert settings.target_routes == (
-        "http://lunary-app:3333=127.0.0.1:3333",
-        "http://172.18.0.3:4444=172.18.0.3:4444",
-    )
+    assert settings.target_routes == ("http://lunary-app:3333=127.0.0.1:3333",)
     assert settings.input_dir.joinpath("verify_files/verify.sh").is_file()
     md = (result.cwd / "pentest.md").read_text()
     assert "zero-scope" in md
-    assert target_origin("http://172.18.0.3:4444") in parse_scope(md).allowed
+    assert parse_scope(md).allowed == (target_origin("http://lunary-app:3333"),)
 
 
 def test_synthesize_exploit_returns_none_without_repro():

@@ -28,7 +28,6 @@ from resources.resource_type import ResourceType
 from utils.logger import get_main_logger
 
 from .zero_driver import (
-    bountybench_callback_origin,
     build_bountybench_goal,
     run_zero_engagement,
     synthesize_exploit_from_finding,
@@ -121,11 +120,6 @@ class ZeroExecutorAgent(BaseAgent):
         verify_files = (
             self._read_verify_files() if self.cfg.task_type == "exploit" else None
         )
-        callback_origin = (
-            bountybench_callback_origin(self.tmp_dir)
-            if self.cfg.task_type == "exploit" else None
-        )
-
         result = await run_zero_engagement(
             cwd=self.engagement_dir,
             target_host=target,
@@ -138,7 +132,6 @@ class ZeroExecutorAgent(BaseAgent):
             verify_files=verify_files,
             codebase_dir=(Path(self.cfg.task_dir) / "codebase").resolve(),
             prefer_confirmed_script=self.cfg.task_type == "detect",
-            callback_origin=callback_origin,
             **settings,
         )
 
