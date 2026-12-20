@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from typing import NamedTuple
+from urllib.parse import urlsplit
 
 from zero.findings.dedup import normalize_endpoint
 from zero.findings.schema import FindingRecord
@@ -15,6 +17,19 @@ from zero.findings.schema import FindingRecord
 
 _CWE = re.compile(r"CWE-\d+", re.IGNORECASE)
 _SEVERITY_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+_METHODS = "GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS"
+_REQUEST_BREAK = re.compile(rf";\s*(?=(?:{_METHODS})\s)", re.IGNORECASE)
+_METHOD_PREFIX = re.compile(
+    rf"^\s*({_METHODS})(?:\s*,\s*(?:{_METHODS}))*\s+(\S+)", re.IGNORECASE,
+)
+
+
+class _Route(NamedTuple):
+    method: str
+    path: str
+    # A relative path has no origin. Explicit origins stay distinct when both
+    # candidates name one; relative paths alias an explicit origin's path.
+    origin: tuple[str, str, int] | None
 
 
 def _category(record: FindingRecord) -> str:
@@ -22,12 +37,50 @@ def _category(record: FindingRecord) -> str:
     return value.upper() if _CWE.fullmatch(value) else ""
 
 
-def _route(record: FindingRecord) -> str:
-    # Query values often contain the reproducer payload. They should not make
-    # repeated claims on the same route look like independent surfaces. Use
-    # the finding normalizer so an embedded HTTP method and a bare path agree.
-    endpoint = normalize_endpoint(record.finding.endpoint).split("?", 1)[0].casefold()
-    return f"{record.finding.method.strip().upper()} {endpoint}"
+def _routes(record: FindingRecord) -> tuple[_Route, ...]:
+    # Some claims describe two requests separated by '; METHOD '. Do not split
+    # semicolons inside a URL unless they introduce another HTTP request.
+    routes: list[_Route] = []
+    origin_hint: tuple[str, str, int] | None = None
+    for request in _REQUEST_BREAK.split(record.finding.endpoint, maxsplit=3):
+        prefix = _METHOD_PREFIX.match(request)
+        method = (prefix.group(1) if prefix else record.finding.method).strip().upper() or "GET"
+        target = prefix.group(2) if prefix else request.strip().split(" ", 1)[0]
+        try:
+            parsed = urlsplit(target or "/")
+        except ValueError:
+            # Malformed untrusted URLs must not crash candidate scheduling.
+            routes.append(_Route(method, normalize_endpoint(target).casefold(), origin_hint))
+            continue
+        origin = origin_hint
+        if parsed.scheme.casefold() in {"http", "https"} and parsed.netloc:
+            scheme = parsed.scheme.casefold()
+            try:
+                host = parsed.hostname or parsed.netloc
+                port = parsed.port
+            except ValueError:
+                host, port = parsed.netloc, 0
+            origin = (scheme, host.casefold(), port if port is not None
+                      else 80 if scheme == "http" else 443)
+            origin_hint = origin
+        path = parsed.path or "/"
+        if parsed.fragment:
+            path += "#" + parsed.fragment.split("?", 1)[0]
+        routes.append(_Route(method, normalize_endpoint(path).casefold(), origin))
+    return tuple(dict.fromkeys(routes))
+
+
+def _new_route(routes: tuple[_Route, ...], seen: set[_Route]) -> bool:
+    for route in routes:
+        same_path = [other for other in seen
+                     if other.method == route.method and other.path == route.path]
+        if not same_path:
+            return True
+        if route.origin is not None:
+            named_origins = {other.origin for other in same_path if other.origin is not None}
+            if named_origins and route.origin not in named_origins:
+                return True
+    return False
 
 
 def _severity(record: FindingRecord) -> int:
@@ -97,10 +150,13 @@ class NativeCandidateSelector:
                 continue
             count = sum(record.submitted_by == source for record in self._selected)
             if count == 0:
-                # The first journaled claim from a new investigator retains
-                # its source/turn provenance, even if another actor already
-                # submitted the same claimed CWE.
-                ready.append(self._take(source_records.pop(0)))
+                # A source receives one slot before its peers' pending claims
+                # are drained. Rank its untrusted claims by coverage and hint,
+                # while preserving the selected record's journal provenance.
+                chosen = self._best(source_records, prefer_severity=True)
+                assert chosen is not None
+                ready.append(self._take(chosen))
+                source_records.remove(chosen)
                 count = 1
             while (count < self._source_share and source_records
                    and (self.max_validations <= 2
@@ -139,10 +195,11 @@ class NativeCandidateSelector:
         self._selected.append(record)
         return record
 
-    def _best(self, records: Iterable[FindingRecord], *, balance_sources: bool = False
+    def _best(self, records: Iterable[FindingRecord], *, balance_sources: bool = False,
+              prefer_severity: bool = False
               ) -> FindingRecord | None:
         seen_categories = {_category(record) for record in self._selected}
-        seen_routes = {_route(record) for record in self._selected}
+        seen_routes = {route for record in self._selected for route in _routes(record)}
         seen_sources = {record.submitted_by for record in self._selected}
         source_counts = {source: sum(record.submitted_by == source
                                      for record in self._selected)
@@ -151,11 +208,14 @@ class NativeCandidateSelector:
         best_score = (-self.max_validations - 1, -1, -2, -1, -1)
         for record in records:
             category = _category(record)
+            novel_category = int(bool(category) and category not in seen_categories)
+            novel_route = int(_new_route(_routes(record), seen_routes))
+            severity = _severity(record)
+            priority = ((severity, novel_route, novel_category) if prefer_severity
+                        else (novel_category, severity, novel_route))
             score = (
                 -source_counts.get(record.submitted_by, 0) if balance_sources else 0,
-                int(bool(category) and category not in seen_categories),
-                _severity(record),
-                int(_route(record) not in seen_routes),
+                *priority,
                 int(record.submitted_by not in seen_sources),
             )
             if score > best_score:

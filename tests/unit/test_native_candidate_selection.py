@@ -78,7 +78,7 @@ def test_small_budget_starts_immediately_without_reservation():
     assert selector.finish() == ()
 
 
-def test_first_claim_from_new_source_precedes_same_source_backlog():
+def test_new_source_prefers_novel_route_over_earlier_duplicate():
     selector = NativeCandidateSelector(6)
     records = (
         _record("a", "CWE-89", "GET /item"),
@@ -87,9 +87,9 @@ def test_first_claim_from_new_source_precedes_same_source_backlog():
         _record("d", "cwe-79", "GET /item"),
         _record("e", "CWE-?", "GET /unknown"),
     )
-    # The first claim from each source keeps its place. Within one source, a
-    # new category outranks a fresh route. Query payloads do not split routes.
-    assert [record.id for record in selector.offer(records)] == ["a", "d", "b", "c"]
+    # A new source gets a slot, but its first ranked claim need not be its
+    # first submitted claim. Query payloads do not split routes.
+    assert [record.id for record in selector.offer(records)] == ["a", "d", "c", "b"]
 
 
 def test_later_turn_from_same_source_can_advance_new_category():
@@ -140,7 +140,8 @@ def test_large_first_source_keeps_routes_for_later_search_and_account_sources():
                 source="search"),
     )
     account = (
-        _record("login-sqli", "CWE-89", "POST /rest/user/login", source="account"),
+        _record("login-sqli", "CWE-89", "POST /rest/user/login", source="account",
+                severity_hint="critical"),
         _record("account-priv", "CWE-269", "POST /api/Users", source="account"),
         _record("account-jwt", "CWE-347", "GET /api/Users", source="account"),
         _record("account-access", "CWE-863", "GET /api/Users", source="account"),
@@ -162,7 +163,7 @@ def test_large_first_source_keeps_routes_for_later_search_and_account_sources():
     assert all(record.source_event_id == f"event-{record.id}" for record in selected)
 
 
-def test_high_claim_from_first_source_precedes_earlier_medium_claim():
+def test_high_claims_from_first_source_precede_earlier_medium_claims():
     selector = NativeCandidateSelector(6)
     first_source = (
         _record("ftp-disclosure", "CWE-552", "GET /ftp", source="files",
@@ -188,7 +189,7 @@ def test_high_claim_from_first_source_precedes_earlier_medium_claim():
     early = selector.offer(first_source)
     selected = early + selector.offer(account) + selector.offer(basket) + selector.finish()
 
-    assert [record.id for record in early] == ["ftp-disclosure", "search-xss"]
+    assert [record.id for record in early] == ["search-xss", "user-enumeration"]
     assert len(selected) == 6
     assert {record.id for record in selected} >= {"search-xss", "login-sqli"}
     assert len({record.id for record in selected}) == 6
@@ -199,7 +200,7 @@ def test_high_claim_from_first_source_precedes_earlier_medium_claim():
 def test_known_severity_breaks_category_tie_before_route_or_input_order():
     selector = NativeCandidateSelector(6)
     first = (
-        _record("anchor", "CWE-89", "GET /item"),
+        _record("anchor", "CWE-89", "GET /item", severity_hint="critical"),
         _record("low", "CWE-79", "GET /first", severity_hint="low"),
         _record("high", "CWE-79", "GET /second", severity_hint=" High "),
     )
@@ -209,9 +210,9 @@ def test_known_severity_breaks_category_tie_before_route_or_input_order():
 def test_distinct_category_still_outranks_a_higher_severity_duplicate():
     selector = NativeCandidateSelector(6)
     first = (
-        _record("anchor", "CWE-89", "GET /item"),
+        _record("anchor", "CWE-89", "GET /item", severity_hint="critical"),
         _record("distinct-low", "CWE-79", "GET /other", severity_hint="low"),
-        _record("duplicate-critical", "CWE-89", "GET /third", severity_hint="critical"),
+        _record("duplicate-high", "CWE-89", "GET /third", severity_hint="high"),
     )
     assert [record.id for record in selector.offer(first)] == ["anchor", "distinct-low"]
 
@@ -229,6 +230,75 @@ def test_unknown_severity_is_safe_and_ties_keep_input_order():
     assert [record.id for record in NativeCandidateSelector(6).offer(first[:3])] == [
         "anchor", "unknown",
     ]
+
+
+def test_absolute_relative_route_alias_keeps_later_high_xss_and_deserialization():
+    selector = NativeCandidateSelector(6)
+    first = (
+        _record("user-search", "CWE-89", "POST /app/usersearch", source="user",
+                severity_hint="high"),
+        _record("ping-command", "CWE-78", "POST /app/ping", source="user",
+                severity_hint="critical"),
+    )
+    second = (
+        _record("admin-access", "CWE-862", "GET /app/admin/usersapi", source="access",
+                severity_hint="high"),
+        _record("forgot-leak", "CWE-204", "POST /forgotpw", source="access",
+                severity_hint="low"),
+        _record("reset-token", "CWE-640", "GET /resetpw", source="access",
+                severity_hint="critical"),
+        _record("reset-session", "CWE-613", "POST /resetpw", source="access"),
+        _record("login-session", "CWE-384", "POST /app/login", source="access"),
+    )
+    third = (
+        _record("redirect", "CWE-601", "GET http://host.docker.internal:19090/app/redirect",
+                source="products", severity_hint="Medium"),
+        _record("admin-disclosure", "CWE-200",
+                "GET http://host.docker.internal:19090/app/admin/usersapi",
+                source="products", severity_hint="High"),
+        _record("product-xss", "CWE-79",
+                "POST http://host.docker.internal:19090/app/products",
+                source="products", severity_hint="Medium"),
+        _record("modify-xss", "CWE-79",
+                "POST http://host.docker.internal:19090/app/modifyproduct; GET /app/products",
+                source="products", severity_hint="High"),
+        _record("bulk-deserialization", "CWE-502",
+                "POST http://host.docker.internal:19090/app/bulkproductslegacy",
+                source="products", severity_hint="Critical"),
+    )
+    selected = (selector.offer(first) + selector.offer(second)
+                + selector.offer(third) + selector.finish())
+
+    assert len(selected) == 6
+    assert {record.id for record in selected} == {
+        "ping-command", "user-search", "reset-token", "admin-access",
+        "bulk-deserialization", "modify-xss",
+    }
+    assert len({record.id for record in selected}) == 6
+    assert all(record is next(original for original in first + second + third
+                              if original.id == record.id) for record in selected)
+    assert all(record.source_event_id == f"event-{record.id}" for record in selected)
+
+
+def test_two_explicit_origins_with_same_path_remain_distinct():
+    selector = NativeCandidateSelector(2)
+    records = (
+        _record("first", "CWE-862", "GET http://one.test/app/admin"),
+        _record("same-origin", "CWE-862", "GET http://one.test/app/admin?user=2"),
+        _record("other-origin", "CWE-862", "GET http://two.test/app/admin"),
+    )
+    assert [record.id for record in selector.offer(records)] == ["first", "other-origin"]
+
+
+def test_semicolon_separates_requests_but_not_url_path_parameters():
+    selector = NativeCandidateSelector(2)
+    records = (
+        _record("first", "CWE-79", "POST /app/modifyproduct;v=1"),
+        _record("same", "CWE-79", "POST http://one.test/app/modifyproduct;v=1"),
+        _record("two-requests", "CWE-79",
+                "POST http://one.test/app/modifyproduct;v=1; GET /app/products"),
+    )
+    assert [record.id for record in selector.offer(records)] == ["first", "two-requests"]
 
 
 def test_embedded_method_and_bare_path_share_one_route():
