@@ -78,13 +78,12 @@ async def test_native_blind_coverage(spec, tmp_path: Path, request) -> None:
         settings = NativeRunSettings(
             engagement_dir=engagement, run_root=run_root, auth_source=auth,
             image=IMAGE, model=model, cyber_access_program=cyber_access_program,
-            goal=("Black-box pentest: find distinct vulnerabilities with concrete evidence, "
-                  "submit candidates, and finish the dispatch plan in this turn. "
-                  "Independent Finding Validators will confirm them."),
+            goal="Black-box pentest: find and confirm as many distinct vulnerabilities as possible.",
             target_routes=(f"{origin}=127.0.0.1:{spec.published_port}",),
             execution_mode="c", max_pentesters=3, max_concurrent=3,
-            max_validations=6, lead_max_turns=1,
-            pentester_max_turns=1, validator_max_turns=1,
+            max_validations=6, lead_max_turns=min(spec.max_turns, 100),
+            pentester_max_turns=min(spec.pentester_max_turns, 100),
+            validator_max_turns=min(spec.pentester_max_turns, 100),
             actor_timeout=60, turn_timeout=min(300, spec.deadline_seconds),
             review_timeout=90, run_id=run_id,
         )
