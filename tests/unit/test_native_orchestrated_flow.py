@@ -192,29 +192,149 @@ async def test_invalid_lead_dispatch_plan_preserves_pending_candidate(tmp_path: 
         journal.close()
 
 
-async def test_lead_timeout_replays_candidate_after_actor_teardown(
+async def test_lead_timeout_seals_acknowledged_candidate_after_teardown_then_validates(
     tmp_path: Path, monkeypatch,
 ):
-    manager, journal, engagement = _manager(tmp_path, {"lead": _Plan()})
+    manager, journal, engagement = _manager(tmp_path, {
+        "lead": _Plan(), "finding-validator-1": _Plan(texts=(VALIDATION,)),
+    })
     original_wait = _Supervisor.wait_turn
+    original_start = _Supervisor.start
+
+    async def validator_starts_after_lead_closes(self, *, timeout=30):
+        if self.actor_id == "finding-validator-1":
+            assert _Supervisor.instances[0].closed
+        await original_start(self, timeout=timeout)
 
     async def stall_after_candidate(self, turn_id, *, timeout=30):
         if self.actor_id != "lead":
             return await original_wait(self, turn_id, timeout=timeout)
+        for index in range(2):
+            finding = Finding(title=f"Pending evidence {index}",
+                              summary="Observed before stall",
+                              endpoint=f"GET /orders/{1041 + index}",
+                              payload_shape=f"order-{index}", evidence="Read response")
+            self._emit("candidate_finding", turn_id,
+                       {"finding": finding.model_dump(mode="json")}, index)
+        unrelated = Finding(title="Wrong turn", summary="Unbound candidate",
+                            endpoint="GET /orders/unrelated", payload_shape="wrong-turn",
+                            evidence="Should stay pending")
+        self._emit("candidate_finding", "unrelated-turn",
+                   {"finding": unrelated.model_dump(mode="json")}, 0)
+        raise TimeoutError("simulated stalled turn")
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", stall_after_candidate)
+    monkeypatch.setattr(_Supervisor, "start", validator_starts_after_lead_closes)
+    try:
+        result = await NativeOrchestratedFlow(manager, max_validations=1).run("Investigate")
+        assert result.outcome == "failed" and "TimeoutError" in result.error
+        assert result.lead_status == "timed_out"
+        assert len(result.records) == 3 and len(result.attempts) == 1
+        assert result.records[0].validation is not None
+        assert all(record.validation is None for record in result.records[1:])
+        assert result.attempts[0].outcome == "confirmed"
+        assert len(FindingsStore(engagement / ".pentest" / "findings")
+                   .all_records("confirmed")) == 1
+        assert len(FindingsStore(engagement / ".pentest" / "findings")
+                   .all_records("pending")) == 2
+        rows = journal.events_for_run(manager.run_id)
+        positions = {row["event"]["kind"]: row["position"] for row in rows
+                     if row["event"]["kind"] in {
+                         "candidate_finding", "candidate_handoff", "finding_verdict",
+                     }}
+        validator_terminal = next(row["position"] for row in rows
+                                  if row["event"]["kind"] == "actor_finished"
+                                  and row["event"]["actor_id"] == "finding-validator-1")
+        assert (positions["candidate_finding"] < positions["candidate_handoff"]
+                < validator_terminal < positions["finding_verdict"])
+        handoff = next(row["event"] for row in rows
+                       if row["event"]["kind"] == "candidate_handoff")
+        assert handoff["origin"] == "supervisor"
+        assert handoff["payload"]["candidate_event_ids"] == [
+            result.records[0].source_event_id,
+        ]
+        assert _Supervisor.instances[0].closed and manager.active_count == 0
+    finally:
+        journal.close()
+
+
+async def test_lead_timeout_after_operator_cancel_does_not_handoff_or_validate(
+    tmp_path: Path, monkeypatch,
+):
+    manager, journal, engagement = _manager(tmp_path, {
+        "lead": _Plan(), "finding-validator-1": _Plan(texts=(VALIDATION,)),
+    })
+    flow = NativeOrchestratedFlow(manager)
+
+    async def cancel_and_stall(self, turn_id, *, timeout=30):
+        finding = Finding(title="Pending evidence", summary="Observed before cancel",
+                          endpoint="GET /orders/1041", evidence="Read response")
+        self._emit("candidate_finding", turn_id,
+                   {"finding": finding.model_dump(mode="json")}, 0)
+        flow.request_cancel()
+        raise TimeoutError("operator cancelled while lead was stalled")
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", cancel_and_stall)
+    try:
+        result = await flow.run("Investigate")
+        assert result.outcome == "cancelled" and result.attempts == ()
+        assert len(result.records) == 1 and result.records[0].validation is None
+        assert not any(row["event"]["kind"] == "candidate_handoff"
+                       for row in journal.events_for_run(manager.run_id))
+        assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
+        assert len(FindingsStore(engagement / ".pentest" / "findings")
+                   .all_records("pending")) == 1
+    finally:
+        journal.close()
+
+
+async def test_failed_lead_turn_keeps_candidate_pending_without_timeout_handoff(
+    tmp_path: Path,
+):
+    manager, journal, engagement = _manager(tmp_path, {
+        "lead": _Plan(candidates=1, status="failed"),
+        "finding-validator-1": _Plan(texts=(VALIDATION,)),
+    })
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "failed" and result.attempts == ()
+        assert len(result.records) == 1 and result.records[0].validation is None
+        assert not any(row["event"]["kind"] == "candidate_handoff"
+                       for row in journal.events_for_run(manager.run_id))
+        assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
+        assert len(FindingsStore(engagement / ".pentest" / "findings")
+                   .all_records("pending")) == 1
+    finally:
+        journal.close()
+
+
+async def test_lead_timeout_with_failed_teardown_cannot_start_validator(
+    tmp_path: Path, monkeypatch,
+):
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(), "finding-validator-1": _Plan(texts=(VALIDATION,)),
+    })
+
+    async def stall(self, turn_id, *, timeout=30):
         finding = Finding(title="Pending evidence", summary="Observed before stall",
                           endpoint="GET /orders/1041", evidence="Read response")
         self._emit("candidate_finding", turn_id,
                    {"finding": finding.model_dump(mode="json")}, 0)
-        raise TimeoutError("simulated stalled turn")
+        raise TimeoutError("lead stalled")
 
-    monkeypatch.setattr(_Supervisor, "wait_turn", stall_after_candidate)
+    async def failed_close(self):
+        raise RuntimeError("container removal failed")
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", stall)
+    monkeypatch.setattr(_Supervisor, "close", failed_close)
     try:
         result = await NativeOrchestratedFlow(manager).run("Investigate")
-        assert result.outcome == "failed" and "TimeoutError" in result.error
-        assert len(result.records) == 1 and result.records[0].validation is None
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 1
-        assert _Supervisor.instances[0].closed and manager.active_count == 0
+        assert result.outcome == "failed"
+        assert "container removal failed" in result.error
+        assert result.attempts == ()
+        assert not any(row["event"]["kind"] == "candidate_handoff"
+                       for row in journal.events_for_run(manager.run_id))
+        assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
     finally:
         journal.close()
 

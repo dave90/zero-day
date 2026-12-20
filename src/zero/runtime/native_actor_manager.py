@@ -16,7 +16,7 @@ from typing import Callable, Literal, Mapping
 
 from zero.container.native_egress import GatewayEndpoint
 from zero.container.native_layout import NativeLayout, _validate_layout
-from zero.findings.schema import Validation
+from zero.findings.schema import FindingRecord, Validation
 from zero.findings.store import FindingsStore
 from zero.orchestrator.frozen_scope import FrozenScope, Origin, ScopeError, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent, OperatorReview
@@ -56,6 +56,7 @@ class _ActorState:
     turns_started: int = 0
     active_turn: str | None = None
     cancelled_turns: set[str] = field(default_factory=set)
+    timed_out_turns: set[str] = field(default_factory=set)
     turn_commands: dict[str, str] = field(default_factory=dict)
     completed_turns: set[str] = field(default_factory=set)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
@@ -294,7 +295,13 @@ class NativeActorManager:
             async with state.turn_lock:
                 if state.status != "running" or state.active_turn != turn_id:
                     raise NativeActorManagerError("turn is not active for this actor")
-            event = await state.supervisor.wait_turn(turn_id, timeout=timeout)
+            try:
+                event = await state.supervisor.wait_turn(turn_id, timeout=timeout)
+            except TimeoutError:
+                async with state.turn_lock:
+                    if state.active_turn == turn_id:
+                        state.timed_out_turns.add(turn_id)
+                raise
             async with state.turn_lock:
                 payload = event.get("payload") if isinstance(event, dict) else None
                 if (not isinstance(payload, dict)
@@ -314,6 +321,49 @@ class NativeActorManager:
                     # before returning a cancelled terminal event.
                     state.status = "closed"
             return event
+
+    def seal_lead_timeout_handoff(self, actor_id: str, turn_id: str, *,
+                                  max_candidates: int) -> tuple[FindingRecord, ...]:
+        """Preserve acknowledged claims after a timed-out lead is fully removed.
+
+        A timeout is not a completed investigation. The host seal only lets a
+        distinct Finding Validator examine these pending claims; callers must
+        still report the overall run as incomplete.
+        """
+        if type(max_candidates) is not int or not 1 <= max_candidates <= 100:
+            raise NativeActorManagerError("invalid timeout handoff candidate limit")
+        state = self._state(actor_id)
+        if (state.handle.role != "lead" or state.status != "closed"
+                or turn_id not in state.turn_commands
+                or turn_id not in state.timed_out_turns
+                or turn_id in state.completed_turns
+                or turn_id in state.cancelled_turns):
+            raise NativeActorManagerError("lead timeout handoff needs a closed incomplete turn")
+        rows = self.journal.events_after(state.handle.session_id)
+        if any(row["origin"] == "runtime"
+               and row["event"]["kind"] == "actor_finished"
+               and row["event"]["run_id"] == self.run_id
+               and row["event"]["actor_id"] == actor_id
+               and row["event"]["turn_id"] == turn_id for row in rows):
+            raise NativeActorManagerError("lead turn already has a terminal event")
+        records = tuple(record for record in self.project_candidate_findings(actor_id).records
+                        if record.submitted_by == actor_id
+                        and record.source_turn_id == turn_id)[:max_candidates]
+        if records:
+            event_id = "candidate-handoff:" + hashlib.sha256(
+                f"{self.run_id}:{actor_id}:{turn_id}".encode(),
+            ).hexdigest()
+            self.journal.append_host(HostEvent(
+                session_id=state.handle.session_id, run_id=self.run_id,
+                event_id=event_id, origin="supervisor", actor_id=actor_id,
+                kind="candidate_handoff", turn_id=turn_id,
+                payload={
+                    "candidate_event_ids": [record.source_event_id for record in records],
+                    "source_command_id": state.turn_commands[turn_id],
+                    "reason": "lead_timeout",
+                },
+            ))
+        return records
 
     def commit_finding_verdict(self, *, candidate_actor_id: str,
                                candidate_event_id: str, validator_actor_id: str,
@@ -349,12 +399,11 @@ class NativeActorManager:
                       and row["event"]["event_id"] == candidate_event_id]
         if (len(candidates) != 1
                 or candidates[0]["event"]["run_id"] != self.run_id
-                or candidates[0]["event"]["actor_id"] != candidate_actor_id
-                or candidates[0]["event"]["turn_id"] not in candidate_state.completed_turns):
-            raise NativeActorManagerError("candidate is not from a completed manager actor turn")
+                or candidates[0]["event"]["actor_id"] != candidate_actor_id):
+            raise NativeActorManagerError("candidate has no matching manager actor turn")
         candidate = candidates[0]
         candidate_turn = candidate["event"]["turn_id"]
-        if not any(
+        completed = candidate_turn in candidate_state.completed_turns and any(
             row["origin"] == "runtime"
             and row["position"] > candidate["position"]
             and row["event"]["kind"] == "actor_finished"
@@ -365,10 +414,39 @@ class NativeActorManager:
             and row["event"]["payload"].get("command_id")
                 == candidate_state.turn_commands.get(candidate_turn)
             for row in rows
-        ):
-            raise NativeActorManagerError("candidate has no completed journal turn")
+        )
+        handoff = next((row for row in rows
+                        if row["origin"] == "supervisor"
+                        and row["position"] > candidate["position"]
+                        and row["event"]["kind"] == "candidate_handoff"
+                        and row["event"]["run_id"] == self.run_id
+                        and row["event"]["actor_id"] == candidate_actor_id
+                        and row["event"]["turn_id"] == candidate_turn
+                        and row["event"]["payload"].get("source_command_id")
+                            == candidate_state.turn_commands.get(candidate_turn)
+                        and candidate_event_id in row["event"]["payload"].get(
+                            "candidate_event_ids", [])), None)
+        if handoff is None and candidate_turn not in candidate_state.completed_turns:
+            raise NativeActorManagerError(
+                "candidate is not from a completed manager actor turn or timeout handoff"
+            )
+        if not completed and handoff is None:
+            raise NativeActorManagerError(
+                "candidate has no completed journal turn or timeout handoff"
+            )
         if validator_turn_id not in validator_state.completed_turns:
             raise NativeActorManagerError("finding validator turn has not completed")
+        if handoff is not None and not any(
+            row["origin"] == "runtime"
+            and row["position"] > handoff["position"]
+            and row["event"]["kind"] == "actor_finished"
+            and row["event"]["run_id"] == self.run_id
+            and row["event"]["actor_id"] == validator_actor_id
+            and row["event"]["turn_id"] == validator_turn_id
+            and row["event"]["payload"].get("status") == "completed"
+            for row in self.journal.events_after(validator_state.handle.session_id)
+        ):
+            raise NativeActorManagerError("validator turn did not follow timeout handoff")
         projector = self._finding_projector(candidate_state)
         event = projector.commit_validator_verdict(
             candidate_event_id, validator_actor_id, validation,

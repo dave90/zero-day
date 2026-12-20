@@ -22,6 +22,15 @@ class NativeValidationOutputError(ValueError):
     """A Finding Validator did not return one exact structured decision."""
 
 
+class NativeTurnTimeout(TimeoutError):
+    """A host turn timed out before start acknowledgement or terminal evidence."""
+
+    def __init__(self, turn_id: str, phase: Literal["start", "wait"]) -> None:
+        super().__init__(f"native turn {turn_id} timed out during {phase}")
+        self.turn_id = turn_id
+        self.phase = phase
+
+
 def _unique_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -158,10 +167,18 @@ async def run_bounded_actor_turns(
                 "Otherwise return the final answer requested in the original goal. "
                 f"This is native turn {number} of {max_turns}."
             )
-        await asyncio.wait_for(
-            manager.start_turn(actor_id, prompt, turn_id=turn_id), turn_timeout,
-        )
-        terminal = await wait_or_cancel_turn(manager, cancel, actor_id, turn_id, turn_timeout)
+        try:
+            await asyncio.wait_for(
+                manager.start_turn(actor_id, prompt, turn_id=turn_id), turn_timeout,
+            )
+        except TimeoutError as exc:
+            raise NativeTurnTimeout(turn_id, "start") from exc
+        try:
+            terminal = await wait_or_cancel_turn(
+                manager, cancel, actor_id, turn_id, turn_timeout,
+            )
+        except TimeoutError as exc:
+            raise NativeTurnTimeout(turn_id, "wait") from exc
         status = terminal["payload"]["status"]
         if status != "completed" or cancel.is_set():
             return "cancelled" if cancel.is_set() else status, turn_id

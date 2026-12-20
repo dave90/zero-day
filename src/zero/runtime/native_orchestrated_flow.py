@@ -17,6 +17,7 @@ from zero.runtime.native_actor_manager import NativeActorManager, NativeActorMan
 from zero.runtime.native_validation_flow import (
     NativeValidationAttempt,
     NativeValidationOutputError,
+    NativeTurnTimeout,
     completed_actor_message,
     run_bounded_actor_turns,
     validate_candidate,
@@ -162,12 +163,34 @@ class NativeOrchestratedFlow:
                                               timeout=self.actor_timeout)
         if self._cancel.is_set():
             return NativeOrchestratedResult("cancelled", "not_started")
-        lead_status, turn_id = await run_bounded_actor_turns(
-            self.manager, self._cancel, actor_id=lead.actor_id,
-            session_id=lead.session_id, first_turn_id="lead-1",
-            first_prompt=self._lead_prompt(goal), turn_timeout=self.turn_timeout,
-            max_turns=self.manager.turn_budgets["lead"],
-        )
+        try:
+            lead_status, turn_id = await run_bounded_actor_turns(
+                self.manager, self._cancel, actor_id=lead.actor_id,
+                session_id=lead.session_id, first_turn_id="lead-1",
+                first_prompt=self._lead_prompt(goal), turn_timeout=self.turn_timeout,
+                max_turns=self.manager.turn_budgets["lead"],
+            )
+        except NativeTurnTimeout as exc:
+            # A provider turn may spend its entire wait on reviewed native
+            # actions without returning the dispatch JSON. After verified
+            # teardown, host-acknowledged claims can still receive independent
+            # validation. The run remains failed/incomplete for scoring.
+            await self.manager.close_actor(lead.actor_id)
+            if self._cancel.is_set():
+                return NativeOrchestratedResult("cancelled", "cancelled")
+            if exc.phase != "wait":
+                raise
+            sealed = self.manager.seal_lead_timeout_handoff(
+                lead.actor_id, exc.turn_id, max_candidates=self.max_validations,
+            )
+            records = self._records((lead.actor_id,))
+            attempts, error = await self._validate_records(sealed)
+            return NativeOrchestratedResult(
+                "cancelled" if self._cancel.is_set() else "failed", "timed_out",
+                records=records, attempts=attempts,
+                error=f"lead TimeoutError before dispatch plan: {exc}"
+                      + (f"; {error}" if error else ""),
+            )
         await self.manager.close_actor(lead.actor_id)
         self.manager.project_candidate_findings(lead.actor_id)
         if self._cancel.is_set() or lead_status == "cancelled":
@@ -208,6 +231,19 @@ class NativeOrchestratedFlow:
         if not records:
             return NativeOrchestratedResult("no_candidates", lead_status, pentesters)
 
+        attempts, error = await self._validate_records(records)
+        if error:
+            return NativeOrchestratedResult(
+                "failed", lead_status, pentesters, self._records(completed_actors),
+                attempts, error,
+            )
+        return NativeOrchestratedResult(
+            "cancelled" if self._cancel.is_set() else "candidates", lead_status,
+            pentesters, self._records(completed_actors), attempts,
+        )
+
+    async def _validate_records(self, records: tuple[FindingRecord, ...]
+                                ) -> tuple[tuple[NativeValidationAttempt, ...], str]:
         attempts: list[NativeValidationAttempt] = []
         for index, record in enumerate(records[:self.max_validations], start=1):
             if self._cancel.is_set():
@@ -218,14 +254,8 @@ class NativeOrchestratedFlow:
                     actor_timeout=self.actor_timeout, turn_timeout=self.turn_timeout,
                 ))
             except Exception as exc:  # noqa: BLE001
-                return NativeOrchestratedResult(
-                    "failed", lead_status, pentesters, self._records(completed_actors),
-                    tuple(attempts), f"validator setup failed: {type(exc).__name__}: {exc}",
-                )
-        return NativeOrchestratedResult(
-            "cancelled" if self._cancel.is_set() else "candidates", lead_status,
-            pentesters, self._records(completed_actors), tuple(attempts),
-        )
+                return tuple(attempts), f"validator setup failed: {type(exc).__name__}: {exc}"
+        return tuple(attempts), ""
 
     async def _dispatch(self, plan: tuple[str, ...], original_goal: str,
                         ) -> tuple[NativePentesterTurn, ...]:

@@ -20,7 +20,7 @@ RUNTIME_KINDS = frozenset({
 })
 HOST_KINDS = {
     "supervisor": frozenset({"session_started", "turn_cancelled", "session_closed",
-                             "runtime_interrupted"}),
+                             "runtime_interrupted", "candidate_handoff"}),
     "scope_guard": frozenset({"scope_decision"}),
     "command_validator": frozenset({"review_decision"}),
     "operator": frozenset({"operator_decision"}),
@@ -169,6 +169,21 @@ class HostEvent:
                 raise ProtocolError("operator_decision has an invalid decision")
         if self.kind == "turn_cancelled" and self.turn_id is None:
             raise ProtocolError("turn_cancelled requires turn_id")
+        if self.kind == "candidate_handoff":
+            candidates = self.payload.get("candidate_event_ids")
+            if (self.turn_id is None
+                    or set(self.payload) != {
+                        "candidate_event_ids", "source_command_id", "reason",
+                    }
+                    or self.payload["reason"] != "lead_timeout"
+                    or not isinstance(candidates, list) or not candidates
+                    or len(candidates) > 100
+                    or any(not isinstance(candidate, str) for candidate in candidates)
+                    or len(set(candidates)) != len(candidates)):
+                raise ProtocolError("candidate handoff needs bounded timeout provenance")
+            _identifier(self.payload["source_command_id"], "source_command_id")
+            for candidate in candidates:
+                _identifier(candidate, "candidate_event_id")
         if self.kind == "finding_verdict":
             if self.payload.get("verdict") not in {"confirmed", "rejected", "pending"}:
                 raise ProtocolError("finding_verdict has an invalid verdict")

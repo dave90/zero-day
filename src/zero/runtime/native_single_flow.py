@@ -16,6 +16,7 @@ from zero.runtime.native_actor_manager import NativeActorManager, NativeActorMan
 from zero.runtime.native_validation_flow import (
     NativeValidationAttempt,
     NativeValidationOutputError,
+    NativeTurnTimeout,
     parse_native_validation,
     run_bounded_actor_turns,
     validate_candidate,
@@ -76,8 +77,11 @@ class NativeSingleAgentFlow:
             try:
                 result = await self._run(prompt)
             except Exception as exc:  # noqa: BLE001
+                error_type = (
+                    "TimeoutError" if isinstance(exc, NativeTurnTimeout) else type(exc).__name__
+                )
                 result = NativeSingleFlowResult(
-                    "failed", "unknown", error=f"{type(exc).__name__}: {exc}",
+                    "failed", "unknown", error=f"{error_type}: {exc}",
                 )
         finally:
             try:
