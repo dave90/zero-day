@@ -8,13 +8,14 @@ from zero.runtime.native_candidate_selection import NativeCandidateSelector
 
 
 def _record(record_id: str, cwe: str, endpoint: str, *, source: str = "lead",
-            dedup_hash: str | None = None) -> FindingRecord:
+            dedup_hash: str | None = None, severity_hint: str = "medium") -> FindingRecord:
     prefix = endpoint.split(" ", 1)[0]
     method = prefix if prefix in {"GET", "POST", "PUT", "PATCH", "DELETE"} else "GET"
     return FindingRecord(
         id=record_id,
         finding=Finding(title=record_id, summary="Observed response", endpoint=endpoint,
-                        method=method, cwe=cwe, evidence="Request and response"),
+                        method=method, cwe=cwe, severity_hint=severity_hint,
+                        evidence="Request and response"),
         dedup_hash=dedup_hash or record_id,
         submitted_by=source,
         source_turn_id=f"{source}-turn",
@@ -159,6 +160,75 @@ def test_large_first_source_keeps_routes_for_later_search_and_account_sources():
     assert all(record is next(original for original in basket + search + account
                               if original.id == record.id) for record in selected)
     assert all(record.source_event_id == f"event-{record.id}" for record in selected)
+
+
+def test_high_claim_from_first_source_precedes_earlier_medium_claim():
+    selector = NativeCandidateSelector(6)
+    first_source = (
+        _record("ftp-disclosure", "CWE-552", "GET /ftp", source="files",
+                severity_hint="medium"),
+        _record("ftp-traversal", "CWE-22", "GET /ftp/{file}", source="files",
+                severity_hint="medium"),
+        _record("search-xss", "CWE-79", "GET /#/search?q=", source="files",
+                severity_hint="high"),
+        _record("user-enumeration", "CWE-200", "GET /api/Users", source="files",
+                severity_hint="high"),
+        _record("search-sqli", "CWE-89", "GET /rest/products/search?q=", source="files",
+                severity_hint="high"),
+    )
+    account = (
+        _record("login-sqli", "CWE-89", "POST /rest/user/login", source="account",
+                severity_hint="high"),
+        _record("account-access", "CWE-269", "POST /api/Users", source="account"),
+    )
+    basket = (
+        _record("basket-idor", "CWE-639", "GET /rest/basket/{id}", source="basket"),
+        _record("basket-input", "CWE-20", "PUT /api/BasketItems/{id}", source="basket"),
+    )
+    early = selector.offer(first_source)
+    selected = early + selector.offer(account) + selector.offer(basket) + selector.finish()
+
+    assert [record.id for record in early] == ["ftp-disclosure", "search-xss"]
+    assert len(selected) == 6
+    assert {record.id for record in selected} >= {"search-xss", "login-sqli"}
+    assert len({record.id for record in selected}) == 6
+    assert all(record is next(original for original in first_source + account + basket
+                              if original.id == record.id) for record in selected)
+
+
+def test_known_severity_breaks_category_tie_before_route_or_input_order():
+    selector = NativeCandidateSelector(6)
+    first = (
+        _record("anchor", "CWE-89", "GET /item"),
+        _record("low", "CWE-79", "GET /first", severity_hint="low"),
+        _record("high", "CWE-79", "GET /second", severity_hint=" High "),
+    )
+    assert [record.id for record in selector.offer(first)] == ["anchor", "high"]
+
+
+def test_distinct_category_still_outranks_a_higher_severity_duplicate():
+    selector = NativeCandidateSelector(6)
+    first = (
+        _record("anchor", "CWE-89", "GET /item"),
+        _record("distinct-low", "CWE-79", "GET /other", severity_hint="low"),
+        _record("duplicate-critical", "CWE-89", "GET /third", severity_hint="critical"),
+    )
+    assert [record.id for record in selector.offer(first)] == ["anchor", "distinct-low"]
+
+
+def test_unknown_severity_is_safe_and_ties_keep_input_order():
+    first = (
+        _record("anchor", "CWE-89", "GET /item"),
+        _record("unknown", "CWE-79", "GET /first", severity_hint="urgent"),
+        _record("oversized", "CWE-79", "GET /second", severity_hint="HIGH" * 100),
+        _record("known-low", "CWE-79", "GET /third", severity_hint="low"),
+    )
+    assert [record.id for record in NativeCandidateSelector(6).offer(first)] == [
+        "anchor", "known-low",
+    ]
+    assert [record.id for record in NativeCandidateSelector(6).offer(first[:3])] == [
+        "anchor", "unknown",
+    ]
 
 
 def test_embedded_method_and_bare_path_share_one_route():

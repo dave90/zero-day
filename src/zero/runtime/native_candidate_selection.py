@@ -1,7 +1,8 @@
 """Bounded, incremental selection of native candidate findings for validation.
 
-Candidate fields are untrusted. CWE, endpoint, and source only spread a limited
-validator budget across different claims; they never determine a verdict.
+Candidate fields are untrusted. CWE, severity hint, endpoint, and source only
+spread a limited validator budget across different claims; they never determine
+a verdict.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from zero.findings.schema import FindingRecord
 
 
 _CWE = re.compile(r"CWE-\d+", re.IGNORECASE)
+_SEVERITY_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
 def _category(record: FindingRecord) -> str:
@@ -26,6 +28,18 @@ def _route(record: FindingRecord) -> str:
     # the finding normalizer so an embedded HTTP method and a bare path agree.
     endpoint = normalize_endpoint(record.finding.endpoint).split("?", 1)[0].casefold()
     return f"{record.finding.method.strip().upper()} {endpoint}"
+
+
+def _severity(record: FindingRecord) -> int:
+    # Only exact, short known labels influence scheduling. Unknown text ranks
+    # below a known low estimate; the validator alone decides actual severity.
+    value = record.finding.severity_hint
+    if not isinstance(value, str) or len(value) > 32:
+        return -1
+    label = value.strip().casefold()
+    if label in {"info", "informational"}:
+        label = "none"
+    return _SEVERITY_RANK.get(label, -1)
 
 
 class NativeCandidateSelector:
@@ -134,12 +148,13 @@ class NativeCandidateSelector:
                                      for record in self._selected)
                          for source in {record.submitted_by for record in self._pending.values()}}
         best: FindingRecord | None = None
-        best_score = (-self.max_validations - 1, -1, -1, -1)
+        best_score = (-self.max_validations - 1, -1, -2, -1, -1)
         for record in records:
             category = _category(record)
             score = (
                 -source_counts.get(record.submitted_by, 0) if balance_sources else 0,
                 int(bool(category) and category not in seen_categories),
+                _severity(record),
                 int(_route(record) not in seen_routes),
                 int(record.submitted_by not in seen_sources),
             )
