@@ -291,8 +291,11 @@ class NativeOrchestratedFlow:
                     )
                 if exc.phase != "wait":
                     raise
+                # Seal the manager's bounded source-turn set before applying
+                # the smaller validator budget. Truncating here would hide a
+                # later distinct category from candidate selection.
                 sealed = self.manager.seal_lead_timeout_handoff(
-                    lead.actor_id, exc.turn_id, max_candidates=self.max_validations,
+                    lead.actor_id, exc.turn_id, max_candidates=100,
                 )
                 self._offer_records(sealed)
                 return "timed_out", exc.turn_id, NativeOrchestratedResult(

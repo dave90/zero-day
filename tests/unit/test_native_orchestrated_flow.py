@@ -589,7 +589,7 @@ async def test_lead_timeout_seals_acknowledged_candidate_after_teardown_then_val
                        if row["event"]["kind"] == "candidate_handoff")
         assert handoff["origin"] == "supervisor"
         assert handoff["payload"]["candidate_event_ids"] == [
-            result.records[0].source_event_id,
+            record.source_event_id for record in result.records[:2]
         ]
         late_position = next(row["position"] for row in rows
                              if row["event"]["kind"] == "candidate_finding"
@@ -597,6 +597,47 @@ async def test_lead_timeout_seals_acknowledged_candidate_after_teardown_then_val
                                  == result.records[-1].source_event_id)
         assert handoff["payload"]["timeout_cutoff_position"] < late_position
         assert _Supervisor.instances[0].closed and manager.active_count == 0
+    finally:
+        journal.close()
+
+
+async def test_timeout_handoff_keeps_later_candidate_category_for_selection(
+    tmp_path: Path, monkeypatch,
+):
+    plans = {
+        "lead": _Plan(),
+        **{f"finding-validator-{index}": _Plan(texts=(VALIDATION,))
+           for index in range(1, 7)},
+    }
+    manager, journal, _engagement = _manager(tmp_path, plans, max_concurrent=3)
+    original_wait = _Supervisor.wait_turn
+
+    async def timeout_after_eight_candidates(self, turn_id, *, timeout=30):
+        if self.actor_id != "lead":
+            return await original_wait(self, turn_id, timeout=timeout)
+        for index in range(8):
+            finding = Finding(
+                title=f"Candidate {index}", summary="Observed response difference",
+                endpoint=f"/route/{index}", method="GET",
+                cwe="CWE-79" if index == 7 else "CWE-639",
+                payload_shape=f"shape-{index}", evidence="Captured request and response",
+            )
+            self._emit("candidate_finding", turn_id,
+                       {"finding": finding.model_dump(mode="json")}, index)
+        raise NativeSessionTimeout("lead timed out after candidate submissions")
+
+    monkeypatch.setattr(_Supervisor, "wait_turn", timeout_after_eight_candidates)
+    try:
+        result = await NativeOrchestratedFlow(manager, max_validations=6).run("Investigate")
+        assert result.outcome == "failed" and result.lead_status == "timed_out"
+        assert len(result.records) == 8 and len(result.attempts) == 6
+        xss = next(record for record in result.records if record.finding.cwe == "CWE-79")
+        assert xss.validation is not None
+        handoff = next(row["event"] for row in journal.events_for_run(manager.run_id)
+                       if row["event"]["kind"] == "candidate_handoff")
+        assert len(handoff["payload"]["candidate_event_ids"]) == 8
+        assert xss.source_event_id in handoff["payload"]["candidate_event_ids"]
+        assert manager.active_count == 0
     finally:
         journal.close()
 
