@@ -61,13 +61,19 @@ def parse_native_dispatch_plan(text: str, *, max_pentesters: int) -> tuple[str, 
     if not isinstance(raw, dict) or set(raw) != {"pentester_goals"}:
         raise NativeDispatchPlanError("dispatch plan needs only pentester_goals")
     goals = raw["pentester_goals"]
-    if (not isinstance(goals, list) or len(goals) > max_pentesters
-            or any(not isinstance(goal, str) or not goal.strip()
-                   or len(goal) > MAX_GOAL_CHARS
-                   or any(ord(char) < 32 or ord(char) == 127 for char in goal)
-                   for goal in goals)):
+    if not isinstance(goals, list) or len(goals) > max_pentesters:
         raise NativeDispatchPlanError("dispatch plan exceeds the pentester budget")
-    normalized = tuple(goal.strip() for goal in goals)
+    # Codex sometimes wraps an otherwise exact goal string as {"goal": ...}.
+    # Accept that single-key shape without admitting metadata or findings.
+    texts = [goal if isinstance(goal, str)
+             else goal["goal"] if isinstance(goal, dict) and set(goal) == {"goal"}
+             else None for goal in goals]
+    if any(not isinstance(goal, str) or not goal.strip()
+           or len(goal) > MAX_GOAL_CHARS
+           or any(ord(char) < 32 or ord(char) == 127 for char in goal)
+           for goal in texts):
+        raise NativeDispatchPlanError("dispatch plan exceeds the pentester budget")
+    normalized = tuple(goal.strip() for goal in texts)
     if len({goal.casefold() for goal in normalized}) != len(normalized):
         raise NativeDispatchPlanError("dispatch plan contains duplicate goals")
     return normalized

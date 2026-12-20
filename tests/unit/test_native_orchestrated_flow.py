@@ -1062,6 +1062,9 @@ async def test_malformed_finding_validator_output_keeps_pentester_pending(tmp_pa
 
 def test_dispatch_parser_rejects_prose_extras_duplicates_and_budget():
     assert parse_native_dispatch_plan(_plan("A", " B "), max_pentesters=2) == ("A", "B")
+    assert parse_native_dispatch_plan(
+        '{"pentester_goals":[{"goal":" A "},"B"]}', max_pentesters=2,
+    ) == ("A", "B")
     for invalid in (
         "Let me delegate: " + _plan("A"),
         '{"pentester_goals":[],"pentester_goals":["A"]}',
@@ -1069,6 +1072,8 @@ def test_dispatch_parser_rejects_prose_extras_duplicates_and_budget():
         _plan("A", "B"),
         _plan("A", " a "),
         '{"pentester_goals":"A"}',
+        '{"pentester_goals":[{"goal":"A","finding":"confirmed"}]}',
+        '{"pentester_goals":[{"goal":"A","goal":"B"}]}',
         _plan(""),
         _plan("line one\nline two"),
         '{"pentester_goals":' + '9' * 5000 + '}',
