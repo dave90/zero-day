@@ -489,8 +489,11 @@ class NativeOrchestratedFlow:
         continuation = ""
         if self.manager.turn_budgets["pentester"] > 1:
             continuation = (
-                "If a concrete unfinished test needs another turn, return exactly this "
-                f"sentence: {CONTINUE_MARKER} Otherwise give your final response now.\n"
+                "After submitting one or two distinct candidates, finish this turn promptly "
+                "so independent validation can start. If a concrete unfinished test needs "
+                "another turn, return "
+                f"exactly this sentence: {CONTINUE_MARKER} The next turn keeps your actor state. "
+                "Otherwise give your final response now.\n"
             )
         return (
             "You are an independent pentester in Zero's orchestrated run. Investigate the "
@@ -514,6 +517,7 @@ class NativeOrchestratedFlow:
         return (
             "Continue the same delegated test within the frozen scope using reviewed native "
             "tools. Submit each observed candidate with concrete evidence promptly. "
+            "After one or two new candidates, finish this turn so validation can start. "
             f"Delegated goal: {delegated_goal}. "
             f"{continuation}"
             f"This is pentester turn {number} of {max_turns}."
