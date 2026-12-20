@@ -67,6 +67,8 @@ single-agent or bounded orchestrated runs; legacy sessions remain available.
 | Studio Daybreak Blue and pending-session label | `codex/refactor-daybreak-studio` `9444df5`; current branch | `0770658`, `7a0948b` | Studio exposes native-only Daybreak selection, model eligibility errors, saved configuration, and a correct next-session composer label. Independent review found and fixed a native-to-legacy label leak. Frontend 82, Studio backend 127, build, and full Chromium UI 25 passed; the selected Daybreak screenshot was visually inspected. |
 | Native Finding Validator evidence alias | `codex/refactor-validator-evidence-alias` `b733502` | `c297e72` | A real Daybreak validator independently reproduced a Gruyere XSS candidate but used `evidence`, which the strict host parser previously rejected. The prompt now names canonical fields and the parser maps only that one alias, rejecting alias collisions and unknown fields. Independent exact-head review and 1,021 offline unit tests passed. A fresh Daybreak run committed one independently confirmed Gruyere finding through the host verdict path. |
 | Curl local relay scope assessment | `codex/refactor-native-proxy-scope` `b4b4452` | `0d8565f` | The deterministic reviewer no longer treats the fixed local relay as an out-of-scope target when it is a direct curl proxy option after vetted no-argument flags. Other targets and ambiguous option-consumption cases remain checked. Independent review found and fixed a positional-URL bypass in the first candidate; focused tests and exact journal replay passed. |
+| Durable native blind evidence | `codex/refactor-native-blind-artifacts` `c1717b4` | `64b2577`, `c0b4aaf` | Blind trials retain a private observation, frozen scope brief, structured findings, and a consistent host SQLite backup when available; a missing or failed backup cannot claim a retained journal or complete run. Independent exact-head review, 22 focused offline tests, and Ruff passed. |
+| Timed-out lead candidate handoff | `codex/refactor-blind-handoff` `d3319ef`, `419b181` | `7b1302d`, `18ca72d` | A typed supervisor timeout records a journal position cutoff. After verified lead teardown, the host seals only earlier acknowledged candidates for distinct Finding Validators; operator cancellation, unrelated failure, and failed teardown do not hand off. The run stays incomplete. Independent exact-head review and 61 focused offline tests passed; one real Daybreak blind trial recorded a seal and validator start but reached its whole-target deadline before a verdict. |
 
 ## Release gates
 
@@ -81,7 +83,7 @@ single-agent or bounded orchestrated runs; legacy sessions remain available.
 | Both provider configurations | This machine has no Claude Code CLI. Live validation used Codex only as requested. Claude support in the proposal is not verified. | Unverified |
 
 The rebuilt integrated `zero-sandbox:latest` image is
-`sha256:2eae546287d210d3eae573dac445e8ffcb823e5b41520ab00477df6490f8214d`
+`sha256:4208053a8a73df573aed4b66f6d0f45f41ac63d9b688e8d927fbc4d2435ab1ba`
 (linux/arm64).
 No real BountyBench or blind-target baseline/candidate result sets have been
 saved in the comparison schema. The fixture pair is synthetic.
@@ -93,13 +95,13 @@ this workspace, so the unchanged BountyBench verifier has not been run.
 ## Latest integrated verification
 
 - Rebuilt `zero-sandbox:latest` to the image ID above after integrating
-  Daybreak selection, strict validator evidence aliasing, and the curl relay
-  scope correction. The final default suite passed **1,092** unit and Docker
-  tests; 62 live tests were deselected (144.75 seconds). Full-repo Ruff passed.
-  Studio backend passed 127 tests with one skip. Frontend Vitest passed 82,
-  the production build passed, and the complete Chromium UI suite passed 25.
-  The selected Daybreak screen was visually inspected. No Claude model or CLI
-  test was run.
+  durable blind evidence and the typed lead timeout handoff. The final default
+  suite passed **1,100** unit and Docker tests; 62 live tests were deselected
+  (143.24 seconds). Full-repo Ruff passed. Studio backend passed 127 tests
+  with one skip, frontend Vitest passed 82, and the production build passed
+  before these host-side blind changes. The complete Chromium UI suite passed
+  25 again, and the selected Daybreak screen was visually inspected. No Claude
+  model or CLI test was run.
 - Codex `gpt-6-sol` with `daybreakBlue` made a reviewed read-only Kali GET to
   the exact supplied Gruyere instance and reported HTTP 200 and
   `Gruyere: Home`; the actor container was removed. A separate targeted run
@@ -121,8 +123,17 @@ this workspace, so the unchanged BountyBench verifier has not been run.
   **incomplete** result; `0/1` is not measured target coverage. The actor
   and target containers were removed. Pytest later purged the temporary raw
   journal, so these counts are captured run observations, not retained replay
-  evidence. The earlier standard Codex pilot had refused before tool use. A
-  bounded lead-to-validator handoff remains open.
+  evidence. The earlier standard Codex pilot had refused before tool use.
+- A new Codex Daybreak Blue `sqli-labs` trial on the rebuilt image recorded 90
+  native proposals and 14 untrusted candidate submissions. The first lead
+  turn completed; the second timed out. The host sealed six candidates at
+  journal position 906 after the lead's cancelled terminal at 904, and started
+  a distinct Finding Validator at 908. The 600-second whole-target deadline
+  then cancelled that validator before a verdict. All 14 findings remain
+  pending, the observation is **incomplete**, and `0/1` is not measured
+  coverage. The retained SQLite journal passes its integrity check, and both
+  run-labeled actors and the target were removed. The private artifact path
+  and run details are in `docs/native-blind-regression.md`.
 - On the earlier image
   `sha256:fc9948ac05278ae3b2e308650ec0ea1918965b43167eb26715d0dde5ad8bc1b8`,
   after the native blind adapter integration, the default
@@ -246,9 +257,11 @@ this workspace, so the unchanged BountyBench verifier has not been run.
 
 The real Codex Command Validator and separate Finding Validator now have one
 confirmed exact-instance Gruyere result through the dedicated native CLI.
-The opt-in blind target run still needs a bounded lead-to-validator handoff:
-its first turn timed out with pending candidates, so no comparable capability
-score exists. The dedicated native CLI and explicit Studio route support
+The opt-in blind target run now has a tested timeout handoff, but its latest
+600-second target deadline ended while the first Finding Validator was active.
+It needs a host-owned time budget that leaves room for independent validation
+and a complete comparable capability score. The dedicated native CLI and
+explicit Studio route support
 single-agent and bounded orchestrated Codex runs; interactive `zero run`,
 Swarm, and Ralph still use the legacy path. Raw-socket tools need a
 scope-preserving network design, provider conversation resume is unfinished,

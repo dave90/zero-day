@@ -78,3 +78,19 @@ a lead budgeting/handoff gap, not a Daybreak eligibility or reviewer refusal.
 The 52-proposal and 17-candidate counts were captured while the test ran;
 pytest has since purged its temporary observation and journal, so those raw
 events are no longer available for independent replay.
+
+After the durable evidence and timeout handoff changes, a new Codex Daybreak
+Blue run used image
+`sha256:4208053a8a73df573aed4b66f6d0f45f41ac63d9b688e8d927fbc4d2435ab1ba`
+and run ID `blind-sqli-labs-2279405f`. Its first lead turn completed; the
+second timed out after 90 native proposals and 14 untrusted candidate
+submissions across the run. The host journal recorded a six-candidate
+`candidate_handoff` at position 906, after the lead's cancelled terminal at
+904 and before `finding-validator-1` started at 908. That validator was
+cancelled by the 600-second whole-target deadline before a verdict. The
+observation is **incomplete**, and all 14 findings remain pending; its `0/1`
+must not be read as measured coverage. The retained journal passed SQLite's
+integrity check. The runner verified removal of both native actors and the
+local target. Private evidence is at
+`.pentest/native-blind-runs/blind-sqli-labs-2279405f/`. The remaining gap is
+time allocation between lead exploration and independent validation.
