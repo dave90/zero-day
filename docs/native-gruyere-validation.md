@@ -102,3 +102,49 @@ container was removed. This demonstrates an in-scope target action through a
 working real reviewer; it submitted no finding and did not test a vulnerability.
 The private scratch journal is at
 `/private/tmp/zero-gruyere-real-review-5i_r40p5`.
+
+On the rebuilt Daybreak image (`sha256:51326d1e54ccf2751172b53c629c1c1f86bce86871b0d8681abf99b0d1e2bb7d`),
+the dedicated native CLI selected Codex `gpt-6-sol` with `daybreakBlue` for
+both the Kali actor and the separate Command Validator. The first read-only
+turn approved a command that used a temporary response file, but Codex's
+command runner blocked its cleanup step before curl ran. The reviewer then
+rejected a revised GET as a second request. The journal records no completed
+target tool action in that turn, so it is not target reachability evidence.
+
+A fresh Daybreak turn with a streaming curl command did complete. The frozen
+scope allowed the exact supplied instance; the real Command Validator approved
+the Bash proposal; the Kali tool exited 0. Codex reported HTTP 200 and the
+title `Gruyere: Home`. No candidate finding was submitted, and both native
+actor containers were removed. The two private journals are under
+`/private/tmp/zero-daybreak-gruyere.4B5rom/`.
+
+A targeted Daybreak turn then investigated reflected XSS in `snippets.gtl`'s
+`uid` parameter under the same exact-instance scope. The lead submitted one
+pending CWE-79 candidate after observing a `200 text/html` response with its
+injected script and a Playwright alert. A separate Daybreak Finding Validator
+repeated the request, observed the alert, and returned a JSON `confirmed`
+decision. The host kept the record **pending** because the strict parser
+rejected the validator's `evidence` field: the prompt had invited that name,
+while the schema expects `additional_evidence`. Offline replay proves that
+mapping the alias yields a valid `confirmed` validation, but it does not
+retroactively commit the old finding. The alias/prompt fix was integrated as
+`c297e72`; a fresh run was required for a host-committed verdict. The journal
+and pending finding are under
+`/private/tmp/zero-daybreak-gruyere.4B5rom/pentest-native-run-host/` and
+`/private/tmp/zero-daybreak-gruyere.4B5rom/pentest-engagement/`.
+
+After the strict alias fix and the narrow curl relay fix, a **fresh** Daybreak
+run used a separate engagement and the rebuilt Kali image
+`sha256:2eae546287d210d3eae573dac445e8ffcb823e5b41520ab00477df6490f8214d`.
+The lead submitted one reflected XSS candidate on the supplied instance's
+`snippets.gtl?uid=` endpoint. Its evidence includes the exact GET, `HTTP 200`
+HTML response lines containing the unescaped script element, and two browser
+console events from a harmless `console.log` marker. A distinct Finding
+Validator reproduced the same result and returned `confirmed`. The host
+committed finding `82b9411062` to
+`/private/tmp/zero-daybreak-gruyere.4B5rom/pentest-engagement-2/.pentest/findings/confirmed/82b9411062.md`.
+The host journal has two `session_started` rows selecting `gpt-6-sol` and
+`daybreakBlue`, one candidate, one `finding_verdict` with
+`validator_actor_id=finding-validator-1`, 20 scope/reviewer decisions, and zero
+scope exclusions. Both native actor containers were removed. The journal is
+`/private/tmp/zero-daybreak-gruyere.4B5rom/pentest-native-run-2-host/native-7f263cffb3134552b691206c32b1368d.sqlite3`.

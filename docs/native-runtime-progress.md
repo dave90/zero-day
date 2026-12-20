@@ -1,6 +1,6 @@
 # Native runtime refactor work record
 
-**Date:** 2026-12-19. **Branch:** `refactor`. **Starting revision:** `adf1aa7`.
+**Date:** 2026-12-20. **Branch:** `refactor`. **Starting revision:** `adf1aa7`.
 This records work against the local `refactor.md` proposal, not release approval.
 The operator accepted Codex's hook crash/timeout behavior and the same login-file
 trust model as direct Codex use; those are explicit changes to the proposal's
@@ -63,21 +63,25 @@ single-agent or bounded orchestrated runs; legacy sessions remain available.
 | Inspected Codex provider TLS route | `codex/refactor-provider-tls` `95527ca` | `5d1e309`, `6c304ee` | Provider CONNECT now terminates at the host CA, binds canonical CONNECT/SNI/decrypted Host, verifies upstream TLS on a pre-resolved public IP, and streams HTTP/1.1, SSE, and WebSocket responses. No opaque provider tunnel remains. Independent exact-head review found a stalled-send shutdown race; the amendment registers sockets before releasing the shutdown lock and bounds connect/write to 10 seconds. Focused unit and networkless Kali tests passed, and benign real Codex sessions kept two turns over the inspected provider route. |
 | Real Codex reviewer on exact HTTPS target | Current branch | Validation only | A separate real Codex Command Validator approved one read-only Kali Bash GET after the frozen scope allowed it. Host journal positions 17/18/19/22 record proposal, scope allowance, reviewer approval, and completed tool (exit 0). The gateway saw exactly one GET to the supplied Gruyere instance home; Codex reported 200 and `Gruyere: Home`. No finding was submitted; actor container was removed. |
 | Codex native blind regression adapter | `codex/refactor-native-regression` `61ee1db` | `e4dc139` | An opt-in seven-target runner starts the actual networkless Kali Codex flow and scores only host-confirmed findings against the existing blind matcher. It records incomplete startup, cancellation, cleanup, and missing native action separately from missed vulnerabilities. The scope omits ground-truth hints; SQLi lesson initialization is host-side. Independent exact-head review passed; a no-model two-container Docker check confirmed that loopback-published targets remain reachable through `host.docker.internal`. One local sqli-labs Codex pilot started but the lead declined offensive reconnaissance, yielding zero proposals and an incomplete result; matched baseline results remain pending. |
+| Codex Daybreak Blue native selection | `codex/refactor-daybreak-native` `e72b66c`, `843d3d1` | `5252c7b`, `49e7d0b` | The host and Kali Codex sessions check account/model eligibility and request `daybreakBlue` on every turn; the native CLI and blind adapter select `gpt-6-sol` explicitly. Reviewer preflight uses the selected login in a private home. Independent exact-head review and 1,015 offline unit tests passed. No standard fallback occurs on catalog or turn failure. |
+| Studio Daybreak Blue and pending-session label | `codex/refactor-daybreak-studio` `9444df5`; current branch | `0770658`, `7a0948b` | Studio exposes native-only Daybreak selection, model eligibility errors, saved configuration, and a correct next-session composer label. Independent review found and fixed a native-to-legacy label leak. Frontend 82, Studio backend 127, build, and full Chromium UI 25 passed; the selected Daybreak screenshot was visually inspected. |
+| Native Finding Validator evidence alias | `codex/refactor-validator-evidence-alias` `b733502` | `c297e72` | A real Daybreak validator independently reproduced a Gruyere XSS candidate but used `evidence`, which the strict host parser previously rejected. The prompt now names canonical fields and the parser maps only that one alias, rejecting alias collisions and unknown fields. Independent exact-head review and 1,021 offline unit tests passed. A fresh Daybreak run committed one independently confirmed Gruyere finding through the host verdict path. |
+| Curl local relay scope assessment | `codex/refactor-native-proxy-scope` `b4b4452` | `0d8565f` | The deterministic reviewer no longer treats the fixed local relay as an out-of-scope target when it is a direct curl proxy option after vetted no-argument flags. Other targets and ambiguous option-consumption cases remain checked. Independent review found and fixed a positional-URL bypass in the first candidate; focused tests and exact journal replay passed. |
 
 ## Release gates
 
 | Proposal requirement | Current evidence | Status |
 | --- | --- | --- |
 | Container startup never falls back to host | Current runtime stops on Docker failure; CLI, Studio, and real-Docker regressions pass. Explicit `--no-container` still selects the legacy host path. | Partial |
-| Native actions execute in Kali after independent review | Codex app-server 0.173.0 stops shell, `apply_patch`, and local MCP actions on explicit hook denial. Combined Kali Bash and supervised Playwright actions used trusted hooks and scripted Command Validators. A separate real Codex Command Validator approved harmless shell actions through the supervisor, dedicated native CLI, and explicit Studio API route. Earlier target-related prompts led to actor refusal or reviewer rejection. The later read-only direct HTTPS GET to the exact Gruyere instance passed frozen scope and a separate real Codex reviewer before Kali executed it. Hook crash/timeout allows actions; the operator accepted this risk. A Gruyere vulnerability and real Finding Validator verdict have not been demonstrated. | Partial; dedicated native CLI and explicit Studio route work; interactive CLI remains legacy |
+| Native actions execute in Kali after independent review | Codex app-server 0.173.0 stops shell, `apply_patch`, and local MCP actions on explicit hook denial. A fresh Daybreak native CLI run made reviewed Kali shell and browser actions on the exact supplied Gruyere instance; the lead submitted one reflected XSS candidate and a distinct real Finding Validator reproduced it. The host committed a `confirmed` verdict. The operator accepted Codex hook crash/timeout fail-open behavior. | Partial; dedicated native CLI and explicit Studio route work, while interactive CLI remains legacy |
 | Frozen scope and network exclusions | Exact-origin parser and private snapshot are unit-tested. A networkless gateway let curl and Chromium reach allowed :8080 while excluded :9090 recorded zero requests, including a redirect from a reviewed Codex Bash action. Bounded HTTP methods and close-time request rejection work. Target HTTPS terminates TLS at a trusted host gateway, checks SNI, Host, and path, and verifies the upstream certificate while dialing a pinned IP; local Kali fixtures had zero excluded requests. Codex provider CONNECT now receives the same inspected TLS treatment, with canonical authority and public pinned IP checks; excluded virtual hosts caused zero fixture requests. A raw-socket firewall candidate passed IP/port checks but allowed an excluded virtual host on the same endpoint, so it remains disabled. Raw-socket tools still cannot reach allowed targets from the networkless native supervisor. | Partial |
 | Headless browser and actor isolation | Rebuilt Kali has pinned Codex, Playwright MCP, and Chromium. MCP JavaScript, screenshot, download, trace and actor-cookie tests pass. A supervised Codex browser action uses explicit proxy config and persists a PNG. The candidate manager isolates lead/pentester/validator actor containers with one frozen scope and a shared reviewer; dedicated CLI and explicit Studio mode `c` route through bounded dispatch. Swarm/Ralph parity remains open. | Partial |
-| Host audit/findings and credential model | The scripted and Codex candidate Kali workers are host-supervised; Docker stdio persists ordered observations before ack. A provider UID cannot forge coordinator stdout in a Kali probe, and Codex app-server starts under that UID. Hook proposals and decisions commit to the host journal and project to CLI/Studio event types. Kali actors can submit untrusted pending findings through a reviewed MCP tool, and only a manager-authenticated Finding Validator handoff can promote them. Private Codex auth checkpoints survive a new container session. The operator accepted Codex's existing login-file trust model. The dedicated CLI and explicit Studio native routes invoke these paths; interactive `zero run` does not. | Partial |
+| Host audit/findings and credential model | The scripted and Codex candidate Kali workers are host-supervised; Docker stdio persists ordered observations before ack. A provider UID cannot forge coordinator stdout in a Kali probe, and Codex app-server starts under that UID. Hook proposals and decisions commit to the host journal and project to CLI/Studio event types. Kali actors submit untrusted pending findings through a reviewed MCP tool, and only a manager-authenticated Finding Validator handoff can promote them; the fresh Gruyere run exercised this path with a confirmed verdict. Private Codex auth checkpoints survive a new container session. The operator accepted Codex's existing login-file trust model. The dedicated CLI and explicit Studio native routes invoke these paths; interactive `zero run` does not. | Partial |
 | Cancellation, recovery, modes, capability parity | Adapter and journal replay/cancellation have scripted tests. The candidate supervisor fences hook replies and removes its container before reporting a cancelled turn stopped; this passed a no-token Kali test. Studio now fences uncertain cleanup, replays the native journal, captures final actor files, and blocks an orphaned worker from starting after recovery. The dedicated CLI and Studio have bounded single-agent and orchestrated paths with separate native actor turn budgets. Codex auth continuity across containers is tested, but provider conversation and journal resume are not. Interactive CLI, Swarm and Ralph have not migrated. | Partial candidate evidence; production parity unverified |
 | Both provider configurations | This machine has no Claude Code CLI. Live validation used Codex only as requested. Claude support in the proposal is not verified. | Unverified |
 
 The rebuilt integrated `zero-sandbox:latest` image is
-`sha256:fc9948ac05278ae3b2e308650ec0ea1918965b43167eb26715d0dde5ad8bc1b8`
+`sha256:2eae546287d210d3eae573dac445e8ffcb823e5b41520ab00477df6490f8214d`
 (linux/arm64).
 No real BountyBench or blind-target baseline/candidate result sets have been
 saved in the comparison schema. The fixture pair is synthetic.
@@ -88,8 +92,39 @@ this workspace, so the unchanged BountyBench verifier has not been run.
 
 ## Latest integrated verification
 
-- Rebuilt `zero-sandbox:latest` to the image ID above after the native blind
-  adapter integration. The default `uv run --no-sync pytest -q --tb=short`
+- Rebuilt `zero-sandbox:latest` to the image ID above after integrating
+  Daybreak selection, strict validator evidence aliasing, and the curl relay
+  scope correction. The final default suite passed **1,092** unit and Docker
+  tests; 62 live tests were deselected (144.75 seconds). Full-repo Ruff passed.
+  Studio backend passed 127 tests with one skip. Frontend Vitest passed 82,
+  the production build passed, and the complete Chromium UI suite passed 25.
+  The selected Daybreak screen was visually inspected. No Claude model or CLI
+  test was run.
+- Codex `gpt-6-sol` with `daybreakBlue` made a reviewed read-only Kali GET to
+  the exact supplied Gruyere instance and reported HTTP 200 and
+  `Gruyere: Home`; the actor container was removed. A separate targeted run
+  submitted one reflected XSS candidate, but its independently reproduced
+  validator result initially stayed pending because the host parser rejected
+  the prompted `evidence` key. The strict alias fix was independently reviewed.
+- A fresh targeted Daybreak run with an empty findings store then committed
+  **confirmed** finding `82b9411062` for reflected XSS in the supplied
+  instance's `snippets.gtl?uid=` endpoint. The lead's non-destructive GET
+  produced HTTP 200 with unescaped script markup and browser console proof.
+  A distinct Finding Validator reproduced it; the host journal records one
+  candidate and one authenticated verdict, 20 scope/reviewer decisions, and
+  zero scope exclusions. Both actors selected `gpt-6-sol`/`daybreakBlue` and
+  both Kali containers were removed. The finding and journal paths are in
+  `docs/native-gruyere-validation.md`.
+- The opt-in local `sqli-labs` Daybreak blind pilot made 52 reviewed proposals
+  and 17 candidate submissions but its first lead turn exceeded 300 seconds
+  before the dispatch plan. It started no Finding Validator and saved an
+  **incomplete** observation; `0/1` is not measured target coverage. The actor
+  and target containers were removed. The earlier standard Codex pilot had
+  refused before tool use. A bounded lead-to-validator handoff remains open.
+- On the earlier image
+  `sha256:fc9948ac05278ae3b2e308650ec0ea1918965b43167eb26715d0dde5ad8bc1b8`,
+  after the native blind adapter integration, the default
+  `uv run --no-sync pytest -q --tb=short`
   suite passed **1,074** unit and Docker tests; 62 live tests were deselected
   (143.45 seconds). Full-repo Ruff passed.
 - After the final native adapter integration, Studio backend passed 122 tests
@@ -206,11 +241,12 @@ this workspace, so the unchanged BountyBench verifier has not been run.
 
 ## Next dependency
 
-Resolve the real Codex Command Validator's refusal to approve local scoped
-target actions before claiming pentest capability with that reviewer. The
-dedicated native CLI can run one lead or a bounded orchestrated flow; Studio's
-explicit native route supports one lead. Full interactive CLI, Studio mode
-parity, and Swarm/Ralph control loops remain to migrate. The proxy still needs
-a scope-preserving solution for raw-socket tools before capability parity.
-The accepted hook and credential tradeoffs do not establish full finding or
-mode parity for the native production path.
+The real Codex Command Validator and separate Finding Validator now have one
+confirmed exact-instance Gruyere result through the dedicated native CLI.
+The opt-in blind target run still needs a bounded lead-to-validator handoff:
+its first turn timed out with pending candidates, so no comparable capability
+score exists. The dedicated native CLI and explicit Studio route support
+single-agent and bounded orchestrated Codex runs; interactive `zero run`,
+Swarm, and Ralph still use the legacy path. Raw-socket tools need a
+scope-preserving network design, provider conversation resume is unfinished,
+and the BountyBench checkout and host-reachable fixture are unavailable here.

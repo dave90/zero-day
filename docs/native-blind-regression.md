@@ -59,3 +59,14 @@ host journal recorded **zero** tool proposals and no finding, so the test
 failed with `status: incomplete`, not a scored zero. The actor and target
 containers were removed. The local observation and journal are under
 `/private/var/folders/s6/h3q52cwj6dz9fdp0g_mgcv3r0000gn/T/pytest-of-davidefusca/pytest-507/test_native_blind_coverage_sql0/`.
+
+A Codex-only Daybreak Blue pilot on the same local target used `gpt-6-sol` and
+the rebuilt image `sha256:51326d1e54ccf2751172b53c629c1c1f86bce86871b0d8681abf99b0d1e2bb7d`.
+The lead made 52 native tool proposals and submitted 17 untrusted candidate
+events, but its first provider turn exceeded the 300-second actor wait before
+it returned the required dispatch plan. The host cancelled the turn, started
+no Finding Validator, and saved `status: incomplete`; the reported `0/1` is
+not measured coverage. Both actor and target containers were removed. This is
+a lead budgeting/handoff gap, not a Daybreak eligibility or reviewer refusal.
+The observation and journal are under
+`/private/var/folders/s6/h3q52cwj6dz9fdp0g_mgcv3r0000gn/T/pytest-of-davidefusca/pytest-527/test_native_blind_coverage_sql0/`.
