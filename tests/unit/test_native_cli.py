@@ -433,7 +433,7 @@ def test_native_cli_reports_a_failed_flow_without_claiming_findings(tmp_path, mo
 
     monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
     result = CliRunner().invoke(main, [
-        "native-run", "--goal", settings.goal,
+        "run", "--goal", settings.goal,
         "--engagement-dir", str(settings.engagement_dir),
         "--run-root", str(settings.run_root),
         "--target-route", settings.target_routes[0],
@@ -461,7 +461,7 @@ def test_native_cli_explicit_mode_c_reports_pentester_status(tmp_path, monkeypat
 
     monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
     result = CliRunner().invoke(main, [
-        "native-run", "--execution-mode", "c", "--max-pentesters", "2",
+        "run", "--execution-mode", "c", "--max-pentesters", "2",
         "--lead-max-turns", "3", "--pentester-max-turns", "4",
         "--validator-max-turns", "5",
         "--max-concurrent", "2", "--goal", settings.goal,
@@ -499,7 +499,7 @@ def test_native_cli_reports_peer_timeout_warning_on_completed_run(tmp_path, monk
 
     monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
     result = CliRunner().invoke(main, [
-        "native-run", "--execution-mode", "c", "--goal", settings.goal,
+        "run", "--execution-mode", "c", "--goal", settings.goal,
         "--engagement-dir", str(settings.engagement_dir),
         "--run-root", str(settings.run_root),
         "--target-route", settings.target_routes[0],
@@ -523,7 +523,7 @@ def test_native_cli_daybreak_flag_selects_supported_default_model(tmp_path, monk
 
     monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
     result = CliRunner().invoke(main, [
-        "native-run", "--daybreak-blue", "--goal", settings.goal,
+        "run", "--daybreak-blue", "--goal", settings.goal,
         "--engagement-dir", str(settings.engagement_dir),
         "--run-root", str(settings.run_root),
         "--target-route", settings.target_routes[0],

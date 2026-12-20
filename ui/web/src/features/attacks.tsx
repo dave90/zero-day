@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { uploadFile, api, key } from "../api/client";
 import type { Attack, AttackTemplate, Config, Schema } from "../api/types";
+import { currentConfig } from "../api/config";
 import {
   Dialog,
   ErrorBox,
@@ -25,7 +26,6 @@ import {
   modeName,
 } from "../components/common";
 import { ModeCards } from "./configuration";
-import { SwarmSizeField } from "../components/SwarmSizeField";
 import { defaultFirstGoal } from "../templates/first-goal";
 import {
   PentestContextBuilder,
@@ -33,13 +33,11 @@ import {
 } from "../components/PentestContextBuilder";
 import {
   InitialRunSettings,
-  approvalError,
 } from "../components/InitialRunSettings";
 import {
   NativeRunSelector,
   nativeRunError,
   pinnedRoutes,
-  type RunRuntime,
 } from "../components/NativeRunSelector";
 function goalForTemplate(template?: AttackTemplate): string {
   const goal = String(template?.config.goal || "");
@@ -86,11 +84,7 @@ export function NewAttack({
     [automaticGoal, setAutomaticGoal] = useState(
       automaticGoalForTemplate(initialTemplate),
     ),
-    [config, setConfig] = useState<Config>({
-      ...schema.defaults,
-      ...initialTemplate?.config,
-    }),
-    [runtime, setRuntime] = useState<RunRuntime>("legacy"),
+    [config, setConfig] = useState<Config>(currentConfig(schema, initialTemplate?.config)),
     [targetRoutes, setTargetRoutes] = useState(""),
     [files, setFiles] = useState<File[]>([]),
     [creatingAction, setCreatingAction] = useState<"save" | "run" | null>(null),
@@ -112,32 +106,13 @@ export function NewAttack({
     });
     setGoal(goalForTemplate(template));
     setAutomaticGoal(automaticGoalForTemplate(template));
-    setConfig({ ...schema.defaults, ...template?.config });
-    setRuntime("legacy");
+    setConfig(currentConfig(schema, template?.config));
     setTargetRoutes("");
     setFiles([]);
   }
-  function chooseRuntime(next: RunRuntime) {
-    setRuntime(next);
-    if (next === "legacy") {
-      setConfig((current) => ({ ...current, native_daybreak_blue: false }));
-    }
-    if (next === "native_codex") {
-      setConfig((current) => ({
-        ...current,
-        backend: "codex",
-        model: current.backend === "codex" ? current.model : "",
-        execution_mode: "a",
-        swarm_size: 1,
-        ralph: false,
-        ralph_resume: false,
-        container: true,
-      }));
-    }
-  }
   async function create(e: FormEvent) {
     e.preventDefault();
-    if (submitting.current || buildingContext || approvalError(config)) return;
+    if (submitting.current || buildingContext) return;
     const submitter = (e.nativeEvent as SubmitEvent).submitter;
     const run =
       submitter instanceof HTMLButtonElement && submitter.value === "run";
@@ -145,7 +120,7 @@ export function NewAttack({
       setError("Enter the first assessment goal before running.");
       return;
     }
-    if (run && runtime === "native_codex" && nativeRunError(config, targetRoutes)) {
+    if (run && nativeRunError(config, targetRoutes)) {
       setError(nativeRunError(config, targetRoutes));
       return;
     }
@@ -175,8 +150,7 @@ export function NewAttack({
           "POST",
           {
             config: attack.config,
-            runtime,
-            ...(runtime === "native_codex" && { target_routes: pinnedRoutes(targetRoutes) }),
+            target_routes: pinnedRoutes(targetRoutes),
             idempotency_key: key(),
           },
         );
@@ -350,9 +324,7 @@ export function NewAttack({
           />
           <p className="field-help">
             Saved locally as pentest.md and passed verbatim to this attack’s
-            agents. You can edit it before creating the attack. {runtime === "native_codex"
-              ? "Native runs use the zero-scope block to enforce allowed and excluded targets."
-              : "Scope is advisory."}
+            agents. The zero-scope block enforces allowed and excluded targets.
           </p>
           <label className="block-label" htmlFor="new-goal">
             First goal
@@ -369,13 +341,6 @@ export function NewAttack({
           />
           <span className="block-label">Working style</span>
           <ModeCards config={config} onChange={setConfig} />
-          {Number(config.swarm_size) > 1 && (
-            <SwarmSizeField
-              key={"swarm-" + (selected || "blank")}
-              value={Number(config.swarm_size)}
-              onChange={(swarm_size) => setConfig({ ...config, swarm_size })}
-            />
-          )}
           <InitialRunSettings
             key={selected || "blank"}
             config={config}
@@ -385,8 +350,6 @@ export function NewAttack({
           <NativeRunSelector
             id="new-run-runtime"
             label="Run with"
-            runtime={runtime}
-            onRuntimeChange={chooseRuntime}
             routes={targetRoutes}
             onRoutesChange={setTargetRoutes}
             config={config}
@@ -421,9 +384,7 @@ export function NewAttack({
           <span className="field-help">
             {buildingContext
               ? "Generate or cancel template fill to continue."
-              : runtime === "native_codex"
-                ? "Native runtime and routes apply when you run now. Drafts do not save this choice."
-                : "Run now with these settings, or save a draft to start later."}
+              : "Pinned routes apply when you run now. Drafts do not save routes."}
           </span>
           <div className="spacer" />
           <button
@@ -438,7 +399,7 @@ export function NewAttack({
             type="submit"
             value="save"
             className="button"
-            disabled={busy || buildingContext || !!approvalError(config)}
+            disabled={busy || buildingContext}
           >
             {creatingAction === "save" ? "Creating…" : "Only create attack"}
           </button>
@@ -447,8 +408,8 @@ export function NewAttack({
             value="run"
             className="button primary"
             disabled={
-              busy || buildingContext || !!approvalError(config) || !goal.trim() ||
-              (runtime === "native_codex" && !!nativeRunError(config, targetRoutes))
+              busy || buildingContext || !goal.trim() ||
+              !!nativeRunError(config, targetRoutes)
             }
           >
             {creatingAction === "run"

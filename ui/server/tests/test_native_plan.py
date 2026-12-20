@@ -6,9 +6,9 @@ from zero_web.native_plan import native_studio_plan
 
 @pytest.mark.parametrize(
     ("mode", "total", "pentesters", "validators"),
-    [("a", 0, 0, 3), ("a", 1, 0, 1),
-     ("c", 0, 3, 3), ("c", 1, 0, 1), ("c", 2, 1, 1),
-     ("c", 3, 1, 2), ("c", 4, 2, 2), ("c", 6, 3, 3), ("c", 100, 3, 3)],
+    [("a", 0, 0, 6), ("a", 1, 0, 1),
+     ("c", 0, 3, 6), ("c", 1, 0, 1), ("c", 2, 1, 1),
+     ("c", 3, 1, 2), ("c", 4, 2, 2), ("c", 6, 3, 3), ("c", 100, 3, 6)],
 )
 def test_native_studio_budget_is_bounded_and_names_planned_actors(
     mode, total, pentesters, validators,

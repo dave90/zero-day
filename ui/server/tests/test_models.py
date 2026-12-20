@@ -1,15 +1,11 @@
 """Model catalog and per-Zero model selection: offline, no LLM calls or real CLI."""
-
 import asyncio
 import json
 import sys
 
 import pytest
 
-from zero.llm.codex_cli import build_codex_argv
-from zero.orchestrator.orchestrator import Orchestrator
 from zero_web import models
-from zero_web.config import core_config
 
 
 @pytest.fixture
@@ -198,31 +194,3 @@ async def test_models_endpoint_and_saved_selection_are_engagement_local(
     second = (await client.get(f"/api/v1/engagements/{attacks[1]['id']}")).json()
     assert second["config"] == {}
     assert (home / "config.toml").read_text() == 'model = "coding-default"\n'
-
-
-def test_selected_model_is_only_an_invocation_override_for_every_zero_actor(tmp_path, monkeypatch):
-    home = codex_home(tmp_path, monkeypatch)
-    original = (home / "config.toml").read_bytes()
-    orch = Orchestrator(
-        core_config(tmp_path, {"model": "selected-catalog-model", "container": False})
-    )
-    try:
-        assert all(
-            backend.cfg.model == "selected-catalog-model"
-            for backend in (orch.backend, orch.subagent_backend, orch.validator_backend)
-        )
-        for resumed in (False, True):
-            argv = build_codex_argv(
-                binary="codex",
-                last_message_path="/tmp/result",
-                model=orch.backend.cfg.model,
-                session_id="zero-only-thread",
-                resume=resumed,
-            )
-            assert argv[argv.index("--model") + 1] == "selected-catalog-model"
-            assert "config" not in argv
-        assert orch._make_session("first").id != orch._make_session("second").id
-        assert (home / "config.toml").read_bytes() == original
-    finally:
-        orch.audit.close()
-        orch.thinking.close()

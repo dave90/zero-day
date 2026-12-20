@@ -1,7 +1,5 @@
 import type { Config } from "../api/types";
 
-export type RunRuntime = "legacy" | "native_codex";
-
 export function pinnedRoutes(text: string): string[] {
   return text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 }
@@ -17,10 +15,8 @@ export function daybreakConfig(config: Config, enabled: boolean): Config {
 }
 
 export function nativeRunError(config: Config, routes: string): string {
-  if (config.backend !== "codex" ||
-      (config.execution_mode !== "a" && config.execution_mode !== "c") ||
-      Number(config.swarm_size) !== 1 || config.ralph || !config.container) {
-    return "Native runs require Codex, Single agent or Orchestrated, and Docker without Swarm or Ralph.";
+  if (config.execution_mode !== "a" && config.execution_mode !== "c") {
+    return "Select Single agent or Orchestrated.";
   }
   if (config.native_daybreak_blue &&
       (!String(config.model ?? "").trim() ||
@@ -38,8 +34,6 @@ export function nativeRunError(config: Config, routes: string): string {
 export function NativeRunSelector({
   id,
   label,
-  runtime,
-  onRuntimeChange,
   routes,
   onRoutesChange,
   config,
@@ -47,30 +41,16 @@ export function NativeRunSelector({
 }: {
   id: string;
   label: string;
-  runtime: RunRuntime;
-  onRuntimeChange: (runtime: RunRuntime) => void;
   routes: string;
   onRoutesChange: (routes: string) => void;
   config: Config;
   onConfigChange: (config: Config) => void;
 }) {
-  const error = runtime === "native_codex" ? nativeRunError(config, routes) : "";
+  const error = nativeRunError(config, routes);
   return (
     <fieldset className="native-run-selector">
-      <legend>Execution runtime</legend>
-      <label htmlFor={id}>{label}</label>
-      <select
-        id={id}
-        value={runtime}
-        onChange={(event) => onRuntimeChange(event.target.value as RunRuntime)}
-      >
-        <option value="legacy">Current Zero runtime</option>
-        <option value="native_codex">
-          Native Codex in Kali · {config.execution_mode === "c" ? "orchestrated" : "single agent"}
-        </option>
-      </select>
-      {runtime === "native_codex" && (
-        <div className="native-run-details">
+      <legend>Native Codex in Kali</legend>
+      <div className="native-run-details">
           <p className="field-help">
             Codex and its reviewed tools run in Kali. The engagement context
             needs a <code>zero-scope</code> block with allowed origins. This
@@ -83,7 +63,7 @@ export function NativeRunSelector({
             pentester {String(config.native_pentester_max_turns ?? 1)}, Finding
             Validator {String(config.native_validator_max_turns ?? 1)}. Actors
             request another turn explicitly. Set these limits in Configure or
-            the new attack form; the current runtime has separate limits.
+            the new attack form.
           </p>
           <label className="toggle-row" htmlFor={`${id}-daybreak-blue`}>
             <input
@@ -100,7 +80,7 @@ export function NativeRunSelector({
             pinned. The run checks model eligibility before any actor starts.
           </p>
           <label htmlFor={`${id}-routes`}>
-            Pinned target routes · one ORIGIN=IP:PORT per line
+            {label} · Pinned target routes · one ORIGIN=IP:PORT per line
           </label>
           <textarea
             id={`${id}-routes`}
@@ -116,8 +96,7 @@ export function NativeRunSelector({
             HTTPS target Host and path before forwarding to the pinned endpoint.
           </p>
           {error && <p className="native-run-error" role="status">{error}</p>}
-        </div>
-      )}
+      </div>
     </fieldset>
   );
 }

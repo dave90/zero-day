@@ -87,7 +87,7 @@ async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch, 
                            '"exclude":[]}\n```\n',
             })).json()
             cfg = (await client.get("/api/v1/config-schema")).json()["defaults"]
-            cfg.update({"backend": "codex", "execution_mode": mode, "goal": "Read fixture",
+            cfg.update({"execution_mode": mode, "goal": "Read fixture",
                         "model": "gpt-6-sol", "native_daybreak_blue": True})
             url = f"/api/v1/engagements/{attack['id']}/sessions"
             invalid = await client.post(url, json={
@@ -100,7 +100,7 @@ async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch, 
                 "config": cfg, "runtime": "legacy", "idempotency_key": "legacy-daybreak",
             })
             assert legacy.status_code == 422
-            assert "native Codex runtime" in legacy.text
+            assert "Only native Codex execution" in legacy.text
             missing_model = await client.post(url, json={
                 "config": {**cfg, "model": ""}, "runtime": "native_codex",
                 "target_routes": ["http://fixture.test:8080=127.0.0.1:8080"],
@@ -128,7 +128,7 @@ async def test_service_selects_explicit_native_codex_run(tmp_path, monkeypatch, 
                 "config": cfg, "idempotency_key": "implicit-followup",
             })
             assert downgrade.status_code == 422
-            assert "Choose a runtime explicitly" in downgrade.text
+            assert "A pinned route is required" in downgrade.text
             assert app.state.store.engagement(attack["id"])["session_id"] == session["id"]
             native_parent = app.state.store.root / "native-runs"
             native_paths = [native_parent / response.json()["session_id"],
@@ -495,11 +495,12 @@ async def test_unverified_native_cleanup_blocks_new_run_and_deletion(tmp_path, m
             health = (await client.get("/api/v1/health")).json()
             client.headers["X-Zero-CSRF"] = health["csrf_token"]
             cfg = (await client.get("/api/v1/config-schema")).json()["defaults"]
-            cfg.update({"goal": "Read fixture", "backend": "codex"})
+            cfg.update({"goal": "Read fixture"})
             url = f"/api/v1/engagements/{attack['id']}"
             start_url = url + "/sessions"
             blocked_run = await client.post(start_url, json={
-                "config": cfg, "runtime": "legacy", "idempotency_key": "first",
+                "config": cfg, "idempotency_key": "first",
+                "target_routes": ["http://fixture.test:8080=127.0.0.1:8080"],
             })
             assert blocked_run.status_code == 409
             blocked_delete = await client.request("DELETE", url, json={
@@ -509,7 +510,8 @@ async def test_unverified_native_cleanup_blocks_new_run_and_deletion(tmp_path, m
             assert store.session(sid)["snapshot"]["lifecycle"] == "stopping"
             clean = True
             started = await client.post(start_url, json={
-                "config": cfg, "runtime": "legacy", "idempotency_key": "second",
+                "config": cfg, "idempotency_key": "second",
+                "target_routes": ["http://fixture.test:8080=127.0.0.1:8080"],
             })
             assert started.status_code == 201, started.text
             assert store.session(sid)["snapshot"]["effective"]["cleanup_verified"] is True

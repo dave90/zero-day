@@ -1,66 +1,33 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Copy,
   Check,
   SlidersHorizontal,
   Layers,
-  Users,
-  Repeat,
   User,
 } from "lucide-react";
 import { api } from "../api/client";
 import type { Config, Schema, ConfigField } from "../api/types";
+import { currentConfig } from "../api/config";
 import { ModelSelect } from "../components/ModelSelect";
 import { daybreakConfig } from "../components/NativeRunSelector";
 import { Dialog, ErrorBox, Loading } from "../components/common";
 const GROUPS: Record<string, string[]> = {
-  Execution: ["goal", "execution_mode", "swarm_size", "ralph", "backend"],
-  "Scope & context": ["scope_host", "files_root", "burp_dir"],
-  "Agents & budgets": [
-    "max_turns",
-    "pentester_max_turns",
-    "validator_max_turns",
-    "max_subagents",
-    "max_total_subagents",
-    "subagent_deadline",
-    "llm_timeout",
-    "validator_claude_max_turns",
+  Execution: ["goal", "execution_mode"],
+  "Scope & context": ["files_root"],
+  "Agents & budgets": ["max_subagents", "max_total_subagents", "llm_timeout"],
+  "Codex turn budgets": [
+    "native_daybreak_blue", "native_lead_max_turns",
+    "native_pentester_max_turns", "native_validator_max_turns",
   ],
-  "Native Codex turn budgets": [
-    "native_daybreak_blue",
-    "native_lead_max_turns",
-    "native_pentester_max_turns",
-    "native_validator_max_turns",
-  ],
-  "Model & sessions": ["model", "session_resume", "context_window"],
-  "Sandbox & network": [
-    "container",
-    "container_image",
-    "container_cpus",
-    "container_memory",
-    "host_network",
-    "remote_all_tools",
-    "rate_limit",
-  ],
-  Approvals: ["auto_approve", "yolo", "i_understand", "allow_host_exec"],
-  "Ralph workflow": [
-    "ralph_iterations",
-    "ralph_resume",
-    "ralph_approve_prd",
-    "ralph_discussion_rounds",
-    "ralph_epics",
-    "analyzer_validator_max_turns",
-  ],
-  "Display & logs": ["thought_display", "llm_log"],
+  Model: ["model"],
+  Sandbox: ["container_image"],
 };
 export function preset(c: Config, mode: string): Config {
   return {
     ...c,
     execution_mode: mode === "single" ? "a" : "c",
-    swarm_size: mode === "swarm" ? Math.max(2, Number(c.swarm_size) || 2) : 1,
-    ralph: mode === "ralph",
-    ralph_resume: mode === "ralph" ? c.ralph_resume : false,
   };
 }
 export function ModeCards({
@@ -70,15 +37,7 @@ export function ModeCards({
   config: Config;
   onChange: (c: Config) => void;
 }) {
-  const selected = config.ralph
-    ? "ralph"
-    : Number(config.swarm_size) > 1
-      ? "swarm"
-      : config.execution_mode === "a"
-        ? "single"
-        : config.execution_mode === "c"
-          ? "orchestrated"
-          : "";
+  const selected = config.execution_mode === "a" ? "single" : "orchestrated";
   return (
     <div className="mode-grid">
       {[
@@ -87,18 +46,6 @@ export function ModeCards({
           title: "Orchestrated",
           text: "One lead. Focused specialists.",
           Icon: Layers,
-        },
-        {
-          id: "swarm",
-          title: "Swarm",
-          text: "Peers with shared evidence.",
-          Icon: Users,
-        },
-        {
-          id: "ralph",
-          title: "Ralph",
-          text: "Plan, assess, review, repeat.",
-          Icon: Repeat,
         },
         {
           id: "single",
@@ -145,7 +92,7 @@ export function ConfigSheet({
     [saving, setSaving] = useState(false),
     [copied, setCopied] = useState(false);
   useEffect(() => {
-    if (schema) setConfig((c) => ({ ...schema.defaults, ...c }));
+    if (schema) setConfig((c) => currentConfig(schema, c));
   }, [schema]);
   useEffect(() => {
     let live = true;
@@ -168,22 +115,7 @@ export function ConfigSheet({
       clearTimeout(t);
     };
   }, [config]);
-  const backendModels = useRef<Record<string, Config[string]>>({});
-  function applyConfig(next: Config) {
-    setConfig((previous) => {
-      if (next.backend !== previous.backend) {
-        backendModels.current[String(previous.backend)] = previous.model;
-        return {
-          ...next,
-          native_daybreak_blue: next.backend === "codex" && next.native_daybreak_blue,
-          model:
-            backendModels.current[String(next.backend)] ??
-            (next.backend === "claude" ? (schema?.defaults.model ?? "") : ""),
-        };
-      }
-      return next;
-    });
-  }
+  const applyConfig = setConfig;
   const update = (f: ConfigField, value: Config[string]) =>
     applyConfig(f.key === "native_daybreak_blue"
       ? daybreakConfig(config, !!value)
@@ -233,30 +165,17 @@ export function ConfigSheet({
             )}
             {group === "Scope & context" && (
               <p className="notice">
-                Scope is advisory. Scope hosts affect only web_fetch
-                blocklisting; they are not a global allowlist. Paths refer to
-                this engagement's local directories.
-              </p>
-            )}
-            {group === "Approvals" && (
-              <p className="notice amber">
-                Safe + active may be automatic. Exploit needs acknowledgement.
-                Destructive actions require a decision; host execution has its
-                own policy.
+                The zero-scope block in pentest.md sets the frozen target boundary.
               </p>
             )}
             {group === "Agents & budgets" && (
               <p className="notice">
-                Child caps apply per Swarm peer. Zero total children means
-                unlimited. Subagent deadlines are checked between turns; model
-                timeout bounds each model call.
+                Actor caps bound concurrent work. The model timeout bounds each turn.
               </p>
             )}
-            {group === "Model & sessions" && (
+            {group === "Model" && (
               <p className="notice">
-                Choose a model for this Zero session and its agents. Active
-                sessions keep their model; saved changes apply to the next
-                session. Claude session-resume controls are backend specific.
+                The selected Codex model applies to every actor in the next session.
               </p>
             )}
             {GROUPS[group].map((k) => {
@@ -268,7 +187,7 @@ export function ConfigSheet({
                     <label htmlFor={"config-" + k}>{f.label}</label>
                     <code>{f.flag}</code>
                   </div>
-                  {k === "model" && config.backend === "codex" ? (
+                  {k === "model" ? (
                     <ModelSelect
                       value={String(value ?? "")}
                       onChange={(value) => update(f, value)}
@@ -295,37 +214,15 @@ export function ConfigSheet({
                         </option>
                       ))}
                     </select>
-                  ) : f.type === "multi-select" ? (
-                    <div className="risk-options">
-                      {f.choices.map((v) => (
-                        <label key={v}>
-                          <input
-                            type="checkbox"
-                            checked={Array.isArray(value) && value.includes(v)}
-                            onChange={(e) =>
-                              update(
-                                f,
-                                e.target.checked
-                                  ? [...(value as string[]), v]
-                                  : (value as string[]).filter((x) => x !== v),
-                              )
-                            }
-                          />
-                          {v}
-                        </label>
-                      ))}
-                    </div>
                   ) : (
                     <input
                       id={"config-" + k}
                       type={f.type === "number" ? "number" : "text"}
                       min={k.startsWith("native_") ? 1 : undefined}
                       max={k.startsWith("native_") ? 100 : undefined}
-                      step={k === "container_cpus" ? "any" : 1}
+                      step={1}
                       value={
-                        Array.isArray(value)
-                          ? value.join(", ")
-                          : String(value ?? "")
+                        String(value ?? "")
                       }
                       placeholder={
                         k === "model"
@@ -341,30 +238,22 @@ export function ConfigSheet({
                             ? e.target.value === ""
                               ? null
                               : Number(e.target.value)
-                            : f.type === "list"
-                              ? e.target.value
-                                  .split(",")
-                                  .map((x) => x.trim())
-                                  .filter(Boolean)
-                              : e.target.value,
+                            : e.target.value,
                         )
                       }
                     />
                   )}
                   <p className="field-help">
-                    {k === "model" && config.backend === "codex"
+                    {k === "model"
                       ? "Model discovery lists catalog options without starting a model turn. Codex checks model access when the run starts."
-                      : k === "scope_host"
-                        ? "Repeatable hosts, separated by commas. This preserves core web_fetch blocklist semantics."
-                        : f.help}
+                      : f.help}
                   </p>
                 </div>
               );
             })}
             <div className="command-section">
               <div className="row spread">
-                <h3>{config.native_daybreak_blue
-                  ? "Current Zero CLI command" : "Equivalent CLI command"}</h3>
+                <h3>CLI command</h3>
                 <button
                   className="text-button"
                   onClick={async () => {
@@ -376,9 +265,6 @@ export function ConfigSheet({
                   {copied ? "Copied" : "Copy"}
                 </button>
               </div>
-              {config.native_daybreak_blue && <p className="field-help">
-                Daybreak Blue applies only to Studio native runs and is omitted here.
-              </p>}
               <pre>
                 {command ||
                   "Resolve configuration errors to generate a command."}
@@ -391,11 +277,8 @@ export function ConfigSheet({
         <ErrorBox error={error} />
         <button
           className="button subtle"
-          onClick={() => {
-            if (schema) {
-              backendModels.current = {};
-              setConfig(schema.defaults);
-            }
+                  onClick={() => {
+            if (schema) setConfig(schema.defaults);
           }}
         >
           Reset defaults

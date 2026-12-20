@@ -1,36 +1,24 @@
-"""Versioned UI configuration. CLI metadata is checked for parity in tests."""
-
+"""Studio configuration for the native Codex runtime."""
 from __future__ import annotations
 
 import json
-import re
 import shlex
 from pathlib import Path, PurePosixPath
 
-from pydantic import ConfigDict, StrictBool, StrictFloat, StrictInt, StrictStr, create_model
+from pydantic import ConfigDict, StrictBool, StrictInt, StrictStr, create_model
 
-from zero.orchestrator.orchestrator import OrchestratorConfig
-from zero.orchestrator.rate_limit import parse_rate
+from zero_web.native_plan import native_studio_plan
 
 SCHEMA = json.loads(Path(__file__).with_name("config-schema.json").read_text())
-NATIVE_KEYS = {
-    "native_lead_max_turns", "native_pentester_max_turns", "native_validator_max_turns",
-    "native_daybreak_blue",
-}
-NATIVE_TURN_KEYS = {
-    "native_lead_max_turns", "native_pentester_max_turns", "native_validator_max_turns",
-}
 TYPES = {
     "text": StrictStr,
     "select": StrictStr,
     "boolean": StrictBool,
     "number": StrictInt,
-    "list": list[StrictStr],
-    "multi-select": list[StrictStr],
 }
 FIELDS = {}
 for field in SCHEMA:
-    typ = StrictFloat | StrictInt if field["key"] == "container_cpus" else TYPES[field["type"]]
+    typ = TYPES[field["type"]]
     if field["default"] is None:
         typ = typ | None
     FIELDS[field["key"]] = (typ, field["default"])
@@ -53,72 +41,46 @@ def validate_config(raw: dict) -> dict:
     cfg = RunConfig.model_validate(raw).model_dump()
     for field in SCHEMA:
         value = cfg[field["key"]]
-        if field["choices"]:
-            values = value if isinstance(value, list) else [value]
-            if any(v not in field["choices"] for v in values):
-                raise ValueError(f"Invalid {field['label']}")
-        if field["type"] == "number" and value is not None:
-            minimum = 0 if field["key"] == "max_total_subagents" else 1
-            maximum = 100 if field["key"] in NATIVE_TURN_KEYS else 10_000_000
-            if value < minimum or value > maximum:
-                raise ValueError(f"{field['label']} must be between {minimum} and {maximum}")
-    if cfg["swarm_size"] > 1 and (cfg["execution_mode"] != "c" or cfg["ralph"]):
-        raise ValueError("Swarm requires orchestrated mode and cannot be combined with Ralph")
-    if cfg["ralph"] and cfg["execution_mode"] != "c":
-        raise ValueError("Ralph requires orchestrated mode")
-    if cfg["ralph_resume"] and not cfg["ralph"]:
-        raise ValueError("Enable Ralph to resume its durable state")
-    if "exploit" in cfg["auto_approve"] and not cfg["i_understand"]:
-        raise ValueError("Exploit auto-approval requires explicit acknowledgement")
-    if cfg["native_daybreak_blue"]:
-        if cfg["backend"] != "codex":
-            raise ValueError("Daybreak Blue requires the Codex backend")
-        if not cfg["model"].strip() or cfg["model"].lower().startswith("claude"):
-            raise ValueError("Daybreak Blue requires an explicit Codex model")
-    parse_rate(cfg["rate_limit"])
-    if not re.fullmatch(r"[1-9]\d*(?:\.\d+)?[bkmgBKMG]?", cfg["container_memory"]):
-        raise ValueError("Invalid container memory; use a value such as 4g")
+        if field["choices"] and value not in field["choices"]:
+            raise ValueError(f"Invalid {field['label']}")
+    for key in ("native_lead_max_turns", "native_pentester_max_turns",
+                "native_validator_max_turns"):
+        if not 1 <= cfg[key] <= 100:
+            raise ValueError(f"{key} must be between 1 and 100")
+    if not 1 <= cfg["max_subagents"] <= 3:
+        raise ValueError("Max concurrent actors must be between 1 and 3")
+    if not 1 <= cfg["max_total_subagents"] <= 9:
+        raise ValueError("Total specialist budget must be between 1 and 9")
+    if not 1 <= cfg["llm_timeout"] <= 1_000_000:
+        raise ValueError("Turn timeout must be positive")
+    if not cfg["container_image"].strip():
+        raise ValueError("Kali image is required")
+    if cfg["native_daybreak_blue"] and (
+            not cfg["model"].strip() or cfg["model"].lower().startswith("claude")):
+        raise ValueError("Daybreak Blue requires an explicit Codex model")
     cfg["files_root"] = relative_name(cfg["files_root"])
-    if cfg["burp_dir"]:
-        cfg["burp_dir"] = relative_name(cfg["burp_dir"])
     return cfg
 
 
-RENAMES = {
-    "scope_host": "scope_hosts",
-    "llm_timeout": "llm_timeout_seconds",
-    "subagent_deadline": "subagent_deadline_seconds",
-    "max_subagents": "max_concurrent_subagents",
-    "container": "use_container",
-}
-
-
-def core_config(cwd: Path, raw: dict) -> OrchestratorConfig:
-    cfg = validate_config(raw)
-    values = {RENAMES.get(k, k): v for k, v in cfg.items() if k not in NATIVE_KEYS}
-    values["auto_approve"] = set(values["auto_approve"])
-    values["scope_hosts"] = set(values["scope_hosts"])
-    values["files_root"] = Path(values["files_root"])
-    if values["burp_dir"]:
-        values["burp_dir"] = cwd / values["burp_dir"]
-    return OrchestratorConfig(cwd=cwd, **values)
-
-
 def command_for(cfg: dict) -> str:
+    plan = native_studio_plan(cfg)
     args = ["uv", "run", "zero", "run"]
-    for field in SCHEMA:
-        if field["key"] in NATIVE_KEYS:
-            continue
-        value = cfg[field["key"]]
-        flag = field["flag"].split("/")[0]
-        if field["type"] == "boolean":
-            if "/" in field["flag"]:
-                args.append(field["flag"].split("/")[0 if value else 1])
-            elif value:
-                args.append(flag)
-        elif isinstance(value, list):
-            for item in value:
-                args.extend([flag, item])
-        elif value is not None:
-            args.extend([flag, str(value)])
+    if cfg["goal"]:
+        args += ["--goal", cfg["goal"]]
+    args += [
+        "--execution-mode", plan.execution_mode,
+        "--target-route", "ORIGIN=IP:PORT",
+        "--image", cfg["container_image"],
+        "--max-pentesters", str(plan.max_pentesters),
+        "--max-validations", str(plan.max_validations),
+        "--max-concurrent", str(plan.max_concurrent),
+        "--lead-max-turns", str(plan.lead_max_turns),
+        "--pentester-max-turns", str(plan.pentester_max_turns),
+        "--validator-max-turns", str(plan.validator_max_turns),
+        "--turn-timeout", str(cfg["llm_timeout"]),
+    ]
+    if cfg["model"]:
+        args += ["--model", cfg["model"]]
+    if cfg["native_daybreak_blue"]:
+        args.append("--daybreak-blue")
     return shlex.join(args)

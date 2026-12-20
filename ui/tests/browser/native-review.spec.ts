@@ -222,7 +222,8 @@ test("a closed native session keeps native as the next-run choice", async ({ pag
   });
   await page.goto(`/attacks/${attack.id}/conversation`);
   await expect(page.getByText("Native answer")).toBeVisible();
-  await expect(page.getByRole("combobox", { name: "Runtime for next session" })).toHaveValue("native_codex");
+  await expect(page.getByText("Native Codex in Kali", { exact: true })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Runtime for next session" })).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: "Assessment goal or message" })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Start assessment" })).toBeEnabled();
   await expect(page.getByText(/The next session will run native Codex in Kali/)).toBeVisible();

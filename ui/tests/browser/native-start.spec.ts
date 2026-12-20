@@ -10,11 +10,12 @@ async function closedNativeFixture(
     target: "http://fixture.example:8080", archived: false, created_at: 1,
     context_revision: 1, session_id: "prior-native-session",
     config: {
-      backend: "codex", execution_mode: executionMode, swarm_size: 1,
-      ralph: false, container: true, goal: "Initial goal",
+      execution_mode: executionMode, goal: "Initial goal",
       native_lead_max_turns: 2, native_pentester_max_turns: 3,
       native_validator_max_turns: 4,
       native_daybreak_blue: daybreak, model: daybreak ? "gpt-6-sol" : "",
+      max_subagents: 3, max_total_subagents: 9, llm_timeout: 900,
+      container_image: "zero-sandbox:latest", files_root: "zero_files",
     },
     draft: "", view: "conversation",
   };
@@ -96,8 +97,7 @@ test("a closed native run displays its partial validation warning", async ({ pag
 
 test("a closed native session starts another native run with its pinned routes", async ({ page }) => {
   const startBody = await closedNativeFixture(page);
-  const runtime = page.getByRole("combobox", { name: "Runtime for next session" });
-  await expect(runtime).toHaveValue("native_codex");
+  await expect(page.getByText("Native Codex in Kali", { exact: true })).toBeVisible();
   await expect(page.getByRole("textbox", { name: /Pinned target routes/ })).toHaveValue(
     "http://fixture.example:8080=127.0.0.1:8080",
   );
@@ -105,24 +105,15 @@ test("a closed native session starts another native run with its pinned routes",
   await page.screenshot({ path: "test-results/studio-native-start.png" });
   await page.getByRole("button", { name: "Start assessment" }).click();
   await expect.poll(startBody).toMatchObject({
-    runtime: "native_codex",
     target_routes: ["http://fixture.example:8080=127.0.0.1:8080"],
-    config: { backend: "codex", execution_mode: "a", goal: "Next scoped goal" },
+    config: { execution_mode: "a", goal: "Next scoped goal" },
   });
 });
 
-test("switching a closed native session to the current runtime is explicit", async ({ page }) => {
-  const startBody = await closedNativeFixture(page, "a", true);
-  await page.getByRole("combobox", { name: "Runtime for next session" }).selectOption("legacy");
-  await expect(page.getByRole("textbox", { name: /Pinned target routes/ })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: /codex.*Daybreak Blue/i }))
-    .toHaveCount(0);
-  await page.getByRole("textbox", { name: "Assessment goal or message" }).fill("New current-runtime goal");
-  await page.getByRole("button", { name: "Start assessment" }).click();
-  await expect.poll(startBody).toMatchObject({
-    runtime: "legacy", config: { goal: "New current-runtime goal", native_daybreak_blue: false },
-  });
-  expect(startBody()).not.toHaveProperty("target_routes");
+test("a closed session has no legacy execution choice", async ({ page }) => {
+  await closedNativeFixture(page, "a", true);
+  await expect(page.getByRole("combobox", { name: "Runtime for next session" })).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: /Pinned target routes/ })).toBeVisible();
 });
 
 test("next native run can select Daybreak Blue and an explicit model", async ({ page }) => {
@@ -136,7 +127,6 @@ test("next native run can select Daybreak Blue and an explicit model", async ({ 
   await page.screenshot({ path: "test-results/studio-native-daybreak.png" });
   await page.getByRole("button", { name: "Start assessment" }).click();
   await expect.poll(startBody).toMatchObject({
-    runtime: "native_codex",
     config: { native_daybreak_blue: true, model: "gpt-6-sol" },
   });
 });
@@ -151,10 +141,10 @@ test("Configure saves Daybreak Blue and its explicit Codex model", async ({ page
   let saved: Record<string, unknown> | undefined;
   await closedNativeFixture(page, "a", false, (config) => { saved = config; });
   await page.getByRole("button", { name: "Configure run" }).click();
-  await page.getByRole("button", { name: /Native Codex turn budgets/ }).click();
+  await page.getByRole("button", { name: /Codex turn budgets/ }).click();
   await page.locator("#config-native_daybreak_blue").check();
-  await page.getByRole("button", { name: /Model & sessions/ }).click();
-  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("gpt-6-sol");
+  await page.getByRole("button", { name: /Model/ }).click();
+  await expect(page.getByLabel("Codex model", { exact: true })).toHaveValue("gpt-6-sol");
   await page.getByRole("button", { name: "Save configuration" }).click();
   await expect.poll(() => saved).toMatchObject({
     native_daybreak_blue: true, model: "gpt-6-sol",
@@ -171,16 +161,12 @@ test("an orchestrated native session retains bounded mode for its next run", asy
   await expect(page.getByText("pentester-1").first()).toBeVisible();
   await expect(page.getByText("finding-validator-1").first()).toBeVisible();
   await page.getByRole("button", { name: "Conversation", exact: true }).click();
-  await expect(page.getByRole("combobox", { name: "Runtime for next session" }))
-    .toHaveValue("native_codex");
-  await expect(page.getByRole("combobox", { name: "Runtime for next session" }))
-    .toContainText("orchestrated");
+  await expect(page.getByText("Native Codex in Kali", { exact: true })).toBeVisible();
   await page.getByRole("textbox", { name: "Assessment goal or message" })
     .fill("Next orchestrated goal");
   await page.screenshot({ path: "test-results/studio-native-orchestrated.png" });
   await page.getByRole("button", { name: "Start assessment" }).click();
   await expect.poll(startBody).toMatchObject({
-    runtime: "native_codex",
     target_routes: ["http://fixture.example:8080=127.0.0.1:8080"],
     config: {
       execution_mode: "c", goal: "Next orchestrated goal",

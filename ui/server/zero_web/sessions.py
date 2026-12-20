@@ -80,7 +80,6 @@ async def terminate_tree(process):
 class Worker:
     def __init__(self, store: Store, sid: str, scripted: bool):
         self.store, self.sid, self.scripted = store, sid, scripted
-        self.native = store.session(sid).get("runtime") == "native_codex"
         self.process = None
         self.pending = {}
         self.tasks = []
@@ -95,7 +94,7 @@ class Worker:
         self.native_stop = asyncio.Event()
         self.native_shutdown_task: asyncio.Task | None = None
         self.native_terminal_payload: dict | None = None
-        self.close_timeout = 120 if self.native else 18
+        self.close_timeout = 120
         self.native_evidence: NativeEvidenceMirror | None = None
         self.native_evidence_error_reported = False
 
@@ -110,33 +109,21 @@ class Worker:
             if k
             not in {"ZERO_FILES_ROOT", "ZERO_MEMORY_ROOT", "ZERO_TODO_ROOT", "ZERO_LLM_LOG_DIR"}
         }
-        override = os.environ.get("ZERO_LLM_LOG_DIR")
-        if override:
-            log_root = (
-                Path(override).expanduser().resolve()
-                / "zero-studio"
-                / session["engagement_id"]
-                / self.sid
-            )
-            env["ZERO_LLM_LOG_DIR"] = str(log_root)
-            self.store.annotate_session(self.sid, {"model_log_root": str(log_root)})
         package_root = str(Path(__file__).resolve().parents[1])
         env["PYTHONPATH"] = (
             package_root + os.pathsep + str(Path(__file__).resolve().parents[3] / "src")
         )
-        if self.native:
-            env["ZERO_STUDIO_PARENT_PID"] = str(os.getpid())
-            native_parent = self.native_run_root().parent
-            native_parent.mkdir(mode=0o700, exist_ok=True)
-            if (native_parent.is_symlink() or
-                    stat.S_IMODE(native_parent.stat().st_mode) != 0o700
-                    or self.native_run_root().is_symlink()):
-                raise ValueError("Native run directory must be private")
+        env["ZERO_STUDIO_PARENT_PID"] = str(os.getpid())
+        native_parent = self.native_run_root().parent
+        native_parent.mkdir(mode=0o700, exist_ok=True)
+        if (native_parent.is_symlink() or
+                stat.S_IMODE(native_parent.stat().st_mode) != 0o700
+                or self.native_run_root().is_symlink()):
+            raise ValueError("Native run directory must be private")
         self.process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
-            "zero_web.native_worker" if self.native
-            else "zero_web.worker",
+            "zero_web.native_worker",
             cwd=self.store.work(session["engagement_id"]),
             env=env,
             stdin=asyncio.subprocess.PIPE,
@@ -155,8 +142,6 @@ class Worker:
             await self.command(
                 "init",
                 config=session["config"],
-                scripted=self.scripted,
-                replay_path=session.get("replay_path"),
                 run_id=session["run_id"],
                 native_run_root=str(self.native_run_root()),
                 target_routes=session.get("target_routes", []),
@@ -201,7 +186,7 @@ class Worker:
                 if data.get("version") != 1:
                     raise ValueError("Unsupported worker protocol")
                 if data["type"] == "event":
-                    if (self.native and data["payload"].get("kind") == "runtime_state"
+                    if (data["payload"].get("kind") == "runtime_state"
                             and data["payload"].get("lifecycle") in TERMINAL):
                         # The worker has finished its flow, but Studio cannot
                         # report a stopped run until Docker cleanup is verified.
@@ -244,10 +229,7 @@ class Worker:
         except Exception as exc:
             self.store.append(self.sid, {"kind": "runtime_error", "error": str(exc)})
             if self.process.returncode is None:
-                if self.native:
-                    await terminate_tree(self.process)
-                else:
-                    self.process.terminate()
+                await terminate_tree(self.process)
 
     def bind_native(self, data: dict) -> None:
         """Bind only this Studio session's host-owned native journal streams."""
@@ -318,8 +300,6 @@ class Worker:
 
     async def cleanup_native_containers(self) -> bool:
         """Remove this run's labeled actors, including pre-journal starts."""
-        if not self.native:
-            return True
         run_id = self.store.session(self.sid)["run_id"]
         label = f"label=zero.native.run_id={run_id}"
         try:
@@ -419,7 +399,7 @@ class Worker:
                 self.native_journal.close()
         native_clean = await self.cleanup_native_containers()
         native_ready = native_clean
-        if native_clean and self.native:
+        if native_clean:
             try:
                 await self.recover_native_files()
             except Exception as exc:
@@ -460,22 +440,13 @@ class Worker:
                 {
                     "kind": "runtime_state",
                     "activity": "idle",
-                    **({"cleanup_verified": True} if self.native else {}),
+                    "cleanup_verified": True,
                     "lifecycle": (
                         "failed" if failed_at_startup else
                         "closed" if self.closing or code == 0 else "interrupted"
                     ),
                 },
             )
-        if not self.native:
-            session = self.store.session(self.sid)
-            relative = await asyncio.to_thread(
-                self.seal_files,
-                session["engagement_id"],
-                session["context"],
-                session["config"]["files_root"],
-            )
-            self.store.seal_path(self.sid, relative)
 
     def seal_files(self, eid, context, files_root="zero_files", goal_id=None):
         # Only file copying leaves the event loop; SQLite stays on its owner thread.
@@ -484,8 +455,7 @@ class Worker:
         if goal_id:
             destination = destination / "goals" / goal_id
         destination.mkdir(parents=True, exist_ok=True)
-        for name in (".pentest", ".ralph", ".ralph_logs", ".recordings", "pentest.md",
-                     files_root):
+        for name in (".pentest", "pentest.md", files_root):
             source = work / name
             if source.is_symlink() or not source.exists():
                 continue
@@ -493,18 +463,10 @@ class Worker:
                 shutil.copytree(source, destination / name, symlinks=True, dirs_exist_ok=True)
             else:
                 shutil.copy2(source, destination / name)
-        if self.store.session(self.sid).get("runtime") == "native_codex":
-            source = work / ".native_artifacts" / self.sid
-            if source.is_dir() and not source.is_symlink():
-                shutil.copytree(source, destination / ".native_artifacts" / self.sid,
-                                symlinks=True, dirs_exist_ok=True)
-        override = os.environ.get("ZERO_LLM_LOG_DIR")
-        if override:
-            log_root = Path(override).expanduser().resolve() / "zero-studio" / eid / self.sid
-            if log_root.is_dir() and not log_root.is_symlink():
-                shutil.copytree(
-                    log_root, destination / ".pentest/llm", symlinks=True, dirs_exist_ok=True
-                )
+        source = work / ".native_artifacts" / self.sid
+        if source.is_dir() and not source.is_symlink():
+            shutil.copytree(source, destination / ".native_artifacts" / self.sid,
+                            symlinks=True, dirs_exist_ok=True)
         (destination / "pentest.md").write_text(context, encoding="utf-8", newline="")
         return destination.relative_to(self.store.root).as_posix()
 
@@ -629,7 +591,7 @@ class Manager:
     def worker(self, sid: str):
         worker = self.workers.get(sid)
         if worker is None or worker.process.returncode is not None:
-            raise ValueError("Session expired; start a new session or resume Ralph")
+            raise ValueError("Session expired; start a new session")
         return worker
 
     async def close(self):

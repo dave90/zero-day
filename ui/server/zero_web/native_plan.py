@@ -37,10 +37,10 @@ def native_studio_plan(config: dict) -> NativeStudioPlan:
         raise ValueError("Native Studio actor budgets are invalid")
     if mode == "a":
         pentesters = 0
-        validators = min(3, configured_total or 3)
+        validators = min(6, configured_total or 6)
     else:
-        total = min(6, configured_total or 6)
+        total = min(9, configured_total or 9)
         pentesters = min(3, total // 2)
-        validators = min(3, total - pentesters)
+        validators = min(6, total - pentesters)
     return NativeStudioPlan(mode, pentesters, validators,
                             min(3, configured_concurrent), *turns)

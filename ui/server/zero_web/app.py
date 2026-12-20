@@ -88,10 +88,10 @@ async def health(request):
             "schema_version": 1,
             "csrf_token": request.app.state.csrf,
             "scripted": request.app.state.manager.scripted,
-            "backends": {name: bool(shutil.which(name)) for name in ("codex", "claude")},
+            "backends": {"codex": bool(shutil.which("codex"))},
             "docker": bool(shutil.which("docker")),
             "template": DEFAULT_PENTEST_MD,
-            "operations": ["sessions", "approvals", "questions", "ralph", "swarm", "artifacts"],
+            "operations": ["sessions", "approvals", "questions", "artifacts"],
         }
     )
     response.set_cookie("zero_local", request.app.state.csrf, httponly=True, samesite="strict")
@@ -182,9 +182,6 @@ async def templates(request):
     async with manager.lock(eid):
         row = store.engagement(eid)
         cfg = validate_config(row["config"])
-        # A new workspace has no durable Ralph state to resume. All other settings,
-        # including the model and the original goal, are independent saved values.
-        cfg["ralph_resume"] = False
         if not row["session_id"] and not cfg["goal"]:
             cfg["goal"] = row["draft"] or None
         content = None
@@ -326,49 +323,41 @@ async def context_files(request):
 async def preflight(cfg: dict, scripted: bool):
     if scripted:
         return
-    binary = cfg["backend"]
-    if shutil.which(binary) is None:
-        raise ValueError(f"{binary} CLI is not on PATH. Install and authenticate it first.")
-    args = [binary, "login", "status"] if binary == "codex" else [binary, "auth", "status"]
+    if shutil.which("codex") is None:
+        raise ValueError("Codex CLI is not on PATH. Install and authenticate it first.")
     process = await asyncio.create_subprocess_exec(
-        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        "codex", "login", "status",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
         await asyncio.wait_for(process.communicate(), 12)
     except TimeoutError:
         process.kill()
         await process.wait()
-        raise ValueError(f"{binary} authentication check timed out") from None
+        raise ValueError("Codex authentication check timed out") from None
     if process.returncode:
-        raise ValueError(f"{binary} authentication check failed. Authenticate the CLI and retry.")
-    if cfg["container"]:
-        if not shutil.which("docker"):
-            raise ValueError(
-                "Docker is unavailable. Install/start Docker before running the assessment."
-            )
-        process = await asyncio.create_subprocess_exec(
-            "docker",
-            "image",
-            "inspect",
-            cfg["container_image"],
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            await asyncio.wait_for(process.communicate(), 12)
-        except TimeoutError:
-            process.kill()
-            await process.wait()
-            raise ValueError("Docker readiness check timed out") from None
-        if process.returncode:
-            raise ValueError("Sandbox image unavailable. Build docker/Dockerfile and start Docker.")
+        raise ValueError("Codex authentication check failed. Authenticate the CLI and retry.")
+    if not shutil.which("docker"):
+        raise ValueError("Docker is unavailable. Install/start Docker before running the assessment.")
+    process = await asyncio.create_subprocess_exec(
+        "docker", "image", "inspect", cfg["container_image"],
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        await asyncio.wait_for(process.communicate(), 12)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        raise ValueError("Docker readiness check timed out") from None
+    if process.returncode:
+        raise ValueError("Sandbox image unavailable. Build docker/Dockerfile and start Docker.")
 
 
 async def start_session(request):
     return await begin_session(request, await body(request))
 
 
-async def begin_session(request, data, *, replay_path=None):
+async def begin_session(request, data):
     store, manager = request.app.state.store, request.app.state.manager
     eid = request.path_params["eid"]
     key = text_value(data, "idempotency_key", 200)
@@ -387,39 +376,20 @@ async def begin_session(request, data, *, replay_path=None):
                 return JSONResponse(
                     {"error": "End the current session before starting a new configuration"}, 409
                 )
-            if old.get("runtime") == "native_codex" and "runtime" not in data:
-                raise ValueError("Choose a runtime explicitly after a native session")
         cfg = validate_config(data["config"])
         if not cfg["goal"] or not cfg["goal"].strip():
             raise ValueError("Enter the first assessment goal")
-        runtime = data.get("runtime", "legacy")
-        if not isinstance(runtime, str) or runtime not in {"legacy", "native_codex"}:
-            raise ValueError("Unknown assessment runtime")
+        if data.get("runtime", "native_codex") != "native_codex":
+            raise ValueError("Only native Codex execution is available")
         target_routes = data.get("target_routes", [])
-        if runtime == "native_codex":
-            if (replay_path is not None or manager.scripted or cfg["backend"] != "codex"
-                    or cfg["execution_mode"] not in {"a", "c"} or cfg["swarm_size"] != 1
-                    or cfg["ralph"] or not cfg["container"]):
-                raise ValueError("Native runtime requires live Codex Docker mode without Swarm or Ralph")
-            if (not isinstance(target_routes, list) or not target_routes
-                    or len(target_routes) > 32 or any(
-                        not isinstance(route, str) or not route or len(route) > 500
-                        for route in target_routes
-                    )):
-                raise ValueError("Native runtime needs pinned target route strings")
-        elif target_routes:
-            raise ValueError("Target routes require the native runtime")
-        elif cfg["native_daybreak_blue"]:
-            raise ValueError("Daybreak Blue requires the native Codex runtime")
-        for key_name in ("files_root", "burp_dir"):
-            if cfg[key_name]:
-                path = contained(store.work(eid), store.work(eid) / cfg[key_name])
-                if key_name == "burp_dir" and not path.is_dir():
-                    raise ValueError("Import the Burp directory into this engagement first")
-        if cfg["ralph_resume"] and not (store.work(eid) / ".ralph/prd.json").is_file():
-            raise ValueError("No durable Ralph plan exists to resume")
-        if replay_path is None:
-            await preflight(cfg, manager.scripted)
+        if (not isinstance(target_routes, list) or not target_routes
+                or len(target_routes) > 32 or any(
+                    not isinstance(route, str) or not route or len(route) > 500
+                    for route in target_routes
+                )):
+            raise ValueError("A pinned route is required for every allowed target origin")
+        contained(store.work(eid), store.work(eid) / cfg["files_root"])
+        await preflight(cfg, manager.scripted)
         # Seal interrupted service sessions before allowing a new generation to
         # overwrite their artifact paths. A CLI ownership lock is never bypassed.
         if row["session_id"]:
@@ -434,14 +404,10 @@ async def begin_session(request, data, *, replay_path=None):
         row["config"] = cfg
         store.save_engagement(row)
         session = store.create_session(eid, cfg)
-        if runtime == "native_codex":
-            store.annotate_session(session["id"], {
-                "runtime": runtime, "target_routes": target_routes,
-            })
-            session = store.session(session["id"])
-        if replay_path is not None:
-            store.annotate_session(session["id"], {"kind": "replay", "replay_path": replay_path})
-            session = store.session(session["id"])
+        store.annotate_session(session["id"], {
+            "runtime": "native_codex", "target_routes": target_routes,
+        })
+        session = store.session(session["id"])
         store.append(
             session["id"], {"kind": "user_text", "text": cfg["goal"]}, message_id=identity()
         )
@@ -457,65 +423,6 @@ async def begin_session(request, data, *, replay_path=None):
         result = {"session_id": session["id"], "run_id": session["run_id"]}
         store.remember(key, result)
         return JSONResponse(result, 201)
-
-
-async def import_recording(request):
-    async with request.app.state.manager.lock(request.path_params["eid"]):
-        return await recording_document(request)
-
-
-async def recording_document(request):
-    store, eid = request.app.state.store, request.path_params["eid"]
-    store.engagement(eid)
-    data = await body(request)
-    content = text_value(data, "content", 5_000_000)
-    rows = []
-    for number, line in enumerate(content.splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            raise ValueError(f"Malformed audit JSON on line {number}") from None
-        if not isinstance(row, dict):
-            raise ValueError(f"Audit line {number} is not an object")
-        rows.append(row)
-    if not any(row.get("kind") == "agent_step" and isinstance(row.get("raw"), str) for row in rows):
-        raise ValueError("The audit has no recorded agent_step envelopes to replay")
-    directory = contained(store.work(eid), store.work(eid) / ".recordings")
-    directory.mkdir(exist_ok=True)
-    path = directory / (identity() + ".jsonl")
-    path.write_text(content, encoding="utf-8")
-    item = next(
-        a
-        for a in inventory(store, eid)
-        if a["path"] == path.relative_to(store.work(eid)).as_posix()
-    )
-    return JSONResponse(item, 201)
-
-
-async def replay_session(request):
-    store, eid = request.app.state.store, request.path_params["eid"]
-    data = await body(request)
-    item, path = artifact(store, eid, text_value(data, "artifact_id", 100))
-    if not item["path"].startswith(".recordings/"):
-        raise ValueError("Import a recorded audit before replaying it")
-    cfg = validate_config(data.get("config", {}))
-    cfg.update(
-        execution_mode="c",
-        swarm_size=1,
-        ralph=False,
-        ralph_resume=False,
-        yolo=False,
-        auto_approve=[],
-        allow_host_exec=False,
-        goal=data.get("goal") or "Replay the imported audit under the configured approval policy",
-    )
-    return await begin_session(
-        request,
-        {"config": cfg, "idempotency_key": data["idempotency_key"]},
-        replay_path=path.relative_to(store.work(eid)).as_posix(),
-    )
 
 
 async def reset_engagement(request):
@@ -763,8 +670,6 @@ def create_app(data_root: Path | None = None, *, scripted=False, dev_origin=None
         Route(API + "/engagements/{eid}/context", context, methods=["GET", "PUT"]),
         Route(API + "/engagements/{eid}/files", files, methods=["GET", "POST"]),
         Route(API + "/engagements/{eid}/sessions", start_session, methods=["POST"]),
-        Route(API + "/engagements/{eid}/recordings", import_recording, methods=["POST"]),
-        Route(API + "/engagements/{eid}/replay", replay_session, methods=["POST"]),
         Route(API + "/engagements/{eid}/reset", reset_engagement, methods=["POST"]),
         Route(API + "/engagements/{eid}/artifacts/{aid}", read_artifact),
         Route(API + "/engagements/{eid}/{resource}", resources),

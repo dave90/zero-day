@@ -36,7 +36,6 @@ import {
   NativeRunSelector,
   nativeRunError,
   pinnedRoutes,
-  type RunRuntime,
 } from "../components/NativeRunSelector";
 import { runtimeStatus } from "../api/runtime-status";
 import {
@@ -359,14 +358,12 @@ export function Conversation({
     [note, setNote] = useState(""),
     [nextRun, setNextRun] = useState<{
       sessionId: string;
-      runtime: RunRuntime;
       routes: string;
       daybreak?: boolean;
       model?: string;
       modelBase?: string;
     }>({
       sessionId: session?.id || "",
-      runtime: session?.runtime === "native_codex" ? "native_codex" : "legacy",
       routes: session?.target_routes?.join("\n") || "",
     });
   const scroll = useRef<HTMLDivElement>(null),
@@ -376,8 +373,6 @@ export function Conversation({
   const state = session?.snapshot,
     nativeSession = session?.runtime === "native_codex",
     choiceIsCurrent = nextRun.sessionId === (session?.id || ""),
-    nextRuntime: RunRuntime = choiceIsCurrent
-      ? nextRun.runtime : nativeSession ? "native_codex" : "legacy",
     nextRoutes = choiceIsCurrent
       ? nextRun.routes : session?.target_routes?.join("\n") || "",
     nextConfig: Config = choiceIsCurrent ? {
@@ -480,7 +475,7 @@ export function Conversation({
       }
       return;
     }
-    if (!live && nextRuntime === "native_codex" && nativeRunError(nextConfig, nextRoutes)) {
+    if (!live && nativeRunError(nextConfig, nextRoutes)) {
       onError(nativeRunError(nextConfig, nextRoutes));
       return;
     }
@@ -503,13 +498,8 @@ export function Conversation({
           `/engagements/${attack.id}/sessions`,
           "POST",
           {
-            config: { ...nextConfig, goal: draft,
-              native_daybreak_blue: nextRuntime === "native_codex" &&
-                !!nextConfig.native_daybreak_blue },
-            runtime: nextRuntime,
-            ...(nextRuntime === "native_codex" && {
-              target_routes: pinnedRoutes(nextRoutes),
-            }),
+            config: { ...nextConfig, goal: draft },
+            target_routes: pinnedRoutes(nextRoutes),
             idempotency_key: key(),
           },
         );
@@ -684,23 +674,16 @@ export function Conversation({
           <NativeRunSelector
             id="next-session-runtime"
             label="Runtime for next session"
-            runtime={nextRuntime}
-            onRuntimeChange={(runtime) => setNextRun({
-              sessionId: session?.id || "", runtime, routes: nextRoutes,
-              daybreak: runtime === "legacy" ? false : nextRun.daybreak,
-              model: nextRun.model,
-              modelBase: nextRun.modelBase,
-            })}
             routes={nextRoutes}
             onRoutesChange={(routes) => setNextRun({
-              sessionId: session?.id || "", runtime: nextRuntime, routes,
+              sessionId: session?.id || "", routes,
               daybreak: nextRun.daybreak,
               model: nextRun.model,
               modelBase: nextRun.modelBase,
             })}
             config={nextConfig}
             onConfigChange={(next) => setNextRun({
-              sessionId: session?.id || "", runtime: nextRuntime,
+              sessionId: session?.id || "",
               routes: nextRoutes, daybreak: !!next.native_daybreak_blue,
               model: next.model === config.model
                 ? nextRun.model : String(next.model ?? ""),
@@ -759,7 +742,7 @@ export function Conversation({
                   {" "}
                   ·{" "}
                   {composerModel}
-                  {(live ? nativeSession : nextRuntime === "native_codex") &&
+                  {(!live || nativeSession) &&
                     composerConfig.native_daybreak_blue &&
                     <span className="model-default"> · Daybreak Blue</span>}
                 </span>
@@ -801,8 +784,7 @@ export function Conversation({
                 aria-label={live ? "Send message" : "Start assessment"}
                 disabled={
                   (nativeSession && live) ||
-                  (!live && nextRuntime === "native_codex" &&
-                    !!nativeRunError(nextConfig, nextRoutes)) ||
+                  (!live && !!nativeRunError(nextConfig, nextRoutes)) ||
                   !draft.trim() ||
                   sending ||
                   pending.some((p) => p.kind === "plan_checkpoint")
@@ -823,9 +805,7 @@ export function Conversation({
             {note ||
               (nativeSession && live
                 ? "Frozen scope and network routing apply to native actions. This session accepts one goal."
-                : nextRuntime === "native_codex"
-                  ? "The next session will run native Codex in Kali with frozen scope and pinned routes."
-                  : "Scope is advisory. Review decisions and independently validated evidence.")}
+                : "The next session will run native Codex in Kali with frozen scope and pinned routes.")}
           </span>
           <span>
             <CornerDownLeft size={11} /> to send · Shift + Enter for newline

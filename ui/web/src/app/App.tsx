@@ -55,6 +55,7 @@ import {
   TemplateManager,
 } from "../features/attacks";
 import { ConfigSheet } from "../features/configuration";
+import { currentConfig } from "../api/config";
 import { Conversation } from "../features/conversation";
 import {
   Findings,
@@ -216,10 +217,7 @@ export default function App() {
     if (id && !deleted.current.has(id)) navigation.set(id, params.toString());
   }, [id, params]);
   const draft = id ? (drafts.current[id] ?? attack?.draft ?? "") : "";
-  const draftConfig = {
-    ...(schema?.defaults || {}),
-    ...(attack?.config || {}),
-  };
+  const draftConfig = schema ? currentConfig(schema, attack?.config) : attack?.config || {};
   const live = active(state?.lifecycle),
     progress = runtimeStatus(state),
     pending = Object.values(state?.interactions || {}),

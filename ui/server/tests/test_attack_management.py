@@ -1,4 +1,4 @@
-"""Fresh templates and scoped deletion, using only the offline worker adapter."""
+"""Fresh native templates and scoped deletion."""
 
 import asyncio
 import shutil
@@ -7,7 +7,7 @@ import threading
 from zero.orchestrator.ownership import WorkspaceOwnership
 from zero_web.config import RunConfig
 
-from test_service import API, create, eventually, start
+from test_service import API, create
 
 
 def store_for(client):
@@ -19,10 +19,11 @@ async def test_new_attack_persists_schema_budget_defaults(client):
     assert response.status_code == 200
     schema = response.json()
     expected = {
-        "max_turns": 50,
-        "pentester_max_turns": 50,
-        "validator_max_turns": 50,
-        "max_subagents": 100,
+        "native_lead_max_turns": 1,
+        "native_pentester_max_turns": 1,
+        "native_validator_max_turns": 1,
+        "max_subagents": 3,
+        "max_total_subagents": 9,
     }
     field_defaults = {field["key"]: field["default"] for field in schema["fields"]}
     attack = await create(client, config=schema["defaults"])
@@ -38,7 +39,7 @@ async def test_template_is_independent_setup_and_creates_fresh_attacks(client):
     eid = source["id"]
     path = API + f"/engagements/{eid}"
     cfg = RunConfig().model_dump()
-    cfg.update(goal="Original goal", model="future-model", ralph=True, ralph_resume=True)
+    cfg.update(goal="Original goal", model="future-model")
     assert (await client.patch(path, json={"config": cfg, "draft": "unsent follow-up"})).status_code == 200
     work = store_for(client).work(eid)
     for name in (".pentest", ".ralph", ".ralph_logs", ".recordings"):
@@ -49,7 +50,7 @@ async def test_template_is_independent_setup_and_creates_fresh_attacks(client):
     assert template.status_code == 201, template.text
     template = template.json()
     assert template["context"] is None
-    assert template["config"] == {**cfg, "ralph_resume": False}
+    assert template["config"] == cfg
     scoped = (await client.post(API + "/templates", json={
         "source_id": eid, "name": "With scope", "include_context": True,
     })).json()
@@ -82,33 +83,6 @@ async def test_template_is_independent_setup_and_creates_fresh_attacks(client):
     assert len((await client.get(API + "/templates")).json()) == 1
 
 
-async def test_delete_closes_only_selected_worker_and_removes_all_owned_records(client, tmp_path):
-    a, b = await create(client, "Delete me"), await create(client, "Keep me")
-    sa, sb = await start(client, a["id"]), await start(client, b["id"])
-    await eventually(client, sa, lambda s: bool(s["interactions"]))
-    await eventually(client, sb, lambda s: bool(s["interactions"]))
-    store, manager = store_for(client), client._transport.app.state.manager
-    worker, other = manager.workers[sa], manager.workers[sb]
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "keep.txt").write_text("other application")
-    root = store.work(a["id"]).parent
-    (store.work(a["id"]) / "zero_files" / "symlink").symlink_to(outside, target_is_directory=True)
-    path = API + f"/engagements/{a['id']}"
-    assert (await client.request("DELETE", path, json={"confirm_name": "wrong", "close_session": True})).status_code == 409
-    assert (await client.request("DELETE", path, json={"confirm_name": a["name"]})).status_code == 409
-    assert worker.process.returncode is None and root.exists()
-    r = await client.request("DELETE", path, json={"confirm_name": a["name"], "close_session": True})
-    assert r.status_code == 200, r.text
-    assert worker.process.returncode is not None and not root.exists()
-    assert other.process.returncode is None
-    assert (outside / "keep.txt").read_text() == "other application"
-    assert (await client.get(path)).status_code == 404
-    assert (await client.get(API + f"/sessions/{sa}/snapshot")).status_code == 404
-    assert not store.db.execute("SELECT 1 FROM events WHERE session_id=?", (sa,)).fetchone()
-    assert store.command(f"{a['id']}:start:{a['id']}") is None
-    assert store.command(f"{b['id']}:start:{b['id']}") is not None
-    assert len(store.sessions(b["id"])) == 1
 
 
 async def test_delete_respects_external_ownership_and_root_symlinks(client, tmp_path):

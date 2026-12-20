@@ -330,27 +330,12 @@ async def test_transient_top_level_worker_error_is_retried(tmp_path, monkeypatch
     assert '"kind":"swarm_worker_error"' not in audit
 
 
-def test_cli_rejects_swarm_for_non_orchestrated_modes_and_ralph():
+def test_cli_does_not_expose_unmigrated_swarm_or_ralph():
     runner = CliRunner()
-    result = runner.invoke(main, ["run", "--execution-mode", "a", "--swarm-size", "2"])
-    assert result.exit_code == 2
-    assert "supported only" in result.output
-    result = runner.invoke(main, ["run", "--swarm-size", "2", "--ralph"])
-    assert result.exit_code == 2
-    assert "cannot be combined" in result.output
-
-
-def test_cli_swarm_size_has_no_arbitrary_upper_bound():
-    runner = CliRunner()
-    # Mode validation happens after Click has accepted the numeric size.
-    result = runner.invoke(main, ["run", "--swarm-size", "33", "--execution-mode", "a"])
-    assert result.exit_code == 2
-    assert "supported only" in result.output
-    assert "not in the range" not in result.output
-
-    result = runner.invoke(main, ["run", "--swarm-size", "0"])
-    assert result.exit_code == 2
-    assert "not in the range" in result.output
+    for option in ("--swarm-size", "--ralph"):
+        result = runner.invoke(main, ["run", option])
+        assert result.exit_code == 2
+        assert f"No such option '{option}'" in result.output
 
 
 def test_size_one_remains_the_default_legacy_path(tmp_path):

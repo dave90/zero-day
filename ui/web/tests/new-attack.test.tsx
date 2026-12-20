@@ -51,8 +51,7 @@ const template: AttackTemplate = {
   created_at: 1,
   config: {
     ...schema.defaults,
-    backend: "claude",
-    model: "saved-claude-model",
+    model: "saved-model",
     goal: "Template goal",
     max_turns: 42,
     pentester_max_turns: 32,
@@ -116,199 +115,54 @@ function postedConfig(): Config | undefined {
 }
 
 describe("new attack run configuration", () => {
-  it("shows Swarm size only for Swarm and submits the chosen size", async () => {
+  it("offers only native single-agent and orchestrated modes", async () => {
     const created = setup();
     fillIdentity();
-    expect(screen.queryByLabelText("Swarm size")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /^Swarm / }));
-    expect(screen.getByLabelText("Swarm size")).toHaveValue(2);
-    fireEvent.change(screen.getByLabelText("Swarm size"), {
-      target: { value: "4" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
-    await waitFor(() => expect(created).toHaveBeenCalledOnce());
-    expect(postedConfig()).toMatchObject({
-      execution_mode: "c",
-      swarm_size: 4,
-      ralph: false,
-    });
-  });
-
-  it("keeps Swarm selected while an invalid size is edited and blocks creation", async () => {
-    const created = setup();
-    fillIdentity();
-    fireEvent.click(screen.getByRole("button", { name: /^Swarm / }));
-    for (const value of ["", "1", "2.5"]) {
-      fireEvent.change(screen.getByLabelText("Swarm size"), {
-        target: { value },
-      });
-      expect(screen.getByLabelText("Swarm size")).toBeInvalid();
-      expect(screen.getByRole("button", { name: /^Swarm / })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      fireEvent.click(
-        screen.getByRole("button", { name: "Only create attack" }),
-      );
-      expect(created).not.toHaveBeenCalled();
-      expect(postedConfig()).toBeUndefined();
-    }
-    fireEvent.change(screen.getByLabelText("Swarm size"), {
-      target: { value: "3" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
-    await waitFor(() => expect(created).toHaveBeenCalledOnce());
-    expect(postedConfig()?.swarm_size).toBe(3);
-  });
-
-  it("hides the field and resets peer count when switching away from Swarm", async () => {
-    const created = setup();
-    fillIdentity();
-    fireEvent.click(screen.getByRole("button", { name: /^Swarm / }));
-    fireEvent.change(screen.getByLabelText("Swarm size"), {
-      target: { value: "6" },
-    });
+    expect(screen.getAllByRole("button", { name: /^(Single agent|Orchestrated) / })).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: /^Swarm / })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /^Single agent / }));
-    expect(screen.queryByLabelText("Swarm size")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
     await waitFor(() => expect(created).toHaveBeenCalledOnce());
-    expect(postedConfig()).toMatchObject({
-      execution_mode: "a",
-      swarm_size: 1,
-    });
+    expect(postedConfig()).toMatchObject({ execution_mode: "a" });
   });
 
-  it("prefills and edits the peer count from a saved Swarm template", async () => {
-    const created = setup({
-      ...template,
-      config: { ...template.config, swarm_size: 6 },
-    });
-    expect(screen.getByLabelText("Swarm size")).toHaveValue(6);
-    fireEvent.change(screen.getByLabelText("Swarm size"), {
-      target: { value: "5" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
-    await waitFor(() => expect(created).toHaveBeenCalledOnce());
-    expect(postedConfig()?.swarm_size).toBe(5);
-  });
-
-  it("offers the shared defaults with manual approvals before creation", async () => {
-    const created = setup();
-    await screen.findByRole("option", { name: /^Fixture model ·/ });
-    expect(screen.getByLabelText("Backend")).toHaveValue("codex");
-    for (const label of [
-      "Max turns",
-      "Pentester max turns",
-      "Validator max turns",
-    ]) {
-      expect(screen.getByLabelText(label)).toHaveValue(50);
-    }
-    expect(screen.getByLabelText("Max subagents")).toHaveValue(100);
-    for (const checkbox of screen.getAllByRole("checkbox"))
-      expect(checkbox).not.toBeChecked();
-    fillIdentity();
-    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
-    await waitFor(() => expect(created).toHaveBeenCalledOnce());
-    expect(postedConfig()).toMatchObject({
-      max_turns: 50,
-      pentester_max_turns: 50,
-      validator_max_turns: 50,
-      max_subagents: 100,
-      auto_approve: [],
-      yolo: false,
-      i_understand: false,
-      allow_host_exec: false,
-    });
-  });
-
-  it("submits the chosen backend, model, numeric budgets and approvals together", async () => {
+  it("edits native model and actor budgets without legacy approvals", async () => {
     const created = setup();
     fillIdentity();
-    fireEvent.change(screen.getByLabelText("Backend"), {
-      target: { value: "claude" },
-    });
-    fireEvent.change(screen.getByLabelText("Model"), {
-      target: { value: "chosen-claude-model" },
-    });
-    for (const [label, value] of [
-      ["Max turns", "17"],
-      ["Pentester max turns", "23"],
-      ["Validator max turns", "29"],
-      ["Max subagents", "73"],
-    ]) {
-      fireEvent.change(screen.getByLabelText(label), { target: { value } });
-    }
-    fireEvent.click(screen.getByLabelText("exploit"));
-    expect(
-      screen.getByRole("button", { name: "Only create attack" }),
-    ).toBeDisabled();
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      'Select "I understand"',
-    );
-    expect(postedConfig()).toBeUndefined();
-    fireEvent.click(screen.getByLabelText("I understand"));
-    fireEvent.click(screen.getByLabelText("Yolo"));
-    fireEvent.click(screen.getByLabelText("Allow host exec"));
-    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
-    await waitFor(() => expect(created).toHaveBeenCalledOnce());
-    expect(postedConfig()).toMatchObject({
-      backend: "claude",
-      model: "chosen-claude-model",
-      max_turns: 17,
-      pentester_max_turns: 23,
-      validator_max_turns: 29,
-      max_subagents: 73,
-      auto_approve: ["exploit"],
-      i_understand: true,
-      yolo: true,
-      allow_host_exec: true,
-    });
-  });
-
-  it("retains separate explicit models when switching backends", async () => {
-    setup();
     await screen.findByRole("option", { name: /^Fixture model ·/ });
     fireEvent.change(screen.getByLabelText("Model"), {
       target: { value: "fixture-model" },
     });
-    fireEvent.change(screen.getByLabelText("Backend"), {
-      target: { value: "claude" },
+    fireEvent.change(screen.getByLabelText("Lead max turns"), {
+      target: { value: "3" },
     });
-    fireEvent.change(screen.getByLabelText("Model"), {
-      target: { value: "claude-choice" },
+    expect(screen.queryByLabelText("Allow host exec")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    expect(postedConfig()).toMatchObject({
+      model: "fixture-model", native_lead_max_turns: 3,
     });
-    fireEvent.change(screen.getByLabelText("Backend"), {
-      target: { value: "codex" },
-    });
-    expect(screen.getByLabelText("Model")).toHaveValue("fixture-model");
-    fireEvent.change(screen.getByLabelText("Backend"), {
-      target: { value: "claude" },
-    });
-    expect(screen.getByLabelText("Model")).toHaveValue("claude-choice");
   });
 
-  it("prefills templates, resets blank defaults, and preserves unrelated settings", async () => {
+  it("projects a saved template onto native settings and resets to defaults", async () => {
     const created = setup(template);
-    expect(screen.getByLabelText("Backend")).toHaveValue("claude");
-    expect(screen.getByLabelText("Model")).toHaveValue("saved-claude-model");
-    expect(screen.getByLabelText("Max turns")).toHaveValue(42);
-    expect(screen.getByLabelText("active")).toBeChecked();
+    expect(screen.getByLabelText("Model")).toHaveValue("saved-model");
     fireEvent.change(screen.getByLabelText("Start from"), {
       target: { value: "" },
     });
-    expect(screen.getByLabelText("Max turns")).toHaveValue(50);
-    expect(screen.getByLabelText("Backend")).toHaveValue("codex");
-    expect(screen.getByLabelText("active")).not.toBeChecked();
+    expect(screen.getByLabelText("Model")).toHaveValue("");
     await screen.findByRole("option", { name: "Saved setup" });
     fireEvent.change(screen.getByLabelText("Start from"), {
       target: { value: template.id },
     });
-    fireEvent.change(screen.getByLabelText("Max turns"), {
-      target: { value: "37" },
-    });
     fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
     await waitFor(() => expect(created).toHaveBeenCalledOnce());
-    expect(postedConfig()).toMatchObject({ ...template.config, max_turns: 37 });
+    expect(postedConfig()).toMatchObject({
+      goal: "Template goal", model: "saved-model", max_subagents: 3,
+    });
+    expect(Object.keys(postedConfig() || {}).sort()).toEqual(
+      Object.keys(schema.defaults).sort(),
+    );
   });
 });
 
@@ -538,14 +392,15 @@ describe("default first goal and creation actions", () => {
     );
     vi.mocked(uploadFile).mockResolvedValue({});
     fillIdentity();
-    fireEvent.change(screen.getByLabelText("Backend"), {
-      target: { value: "claude" },
-    });
+    await screen.findByRole("option", { name: /^Fixture model ·/ });
     fireEvent.change(screen.getByLabelText("Model"), {
-      target: { value: "creation-run-model" },
+      target: { value: "fixture-model" },
     });
-    fireEvent.change(screen.getByLabelText("Max turns"), {
+    fireEvent.change(screen.getByLabelText("Lead max turns"), {
       target: { value: "37" },
+    });
+    fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
+      target: { value: "https://app.example:443=127.0.0.1:443" },
     });
     fireEvent.change(
       screen.getByLabelText(/Add context files or drop them here/),
@@ -564,13 +419,12 @@ describe("default first goal and creation actions", () => {
     );
     expect(start?.[2]).toEqual({
       config: postedConfig(),
-      runtime: "legacy",
+      target_routes: ["https://app.example:443=127.0.0.1:443"],
       idempotency_key: "creation-run-key",
     });
     expect(start?.[2].config).toMatchObject({
-      backend: "claude",
-      model: "creation-run-model",
-      max_turns: 37,
+      model: "fixture-model",
+      native_lead_max_turns: 37,
     });
     expect(created).toHaveBeenCalledWith(
       expect.objectContaining({ session_id: "first-session", draft: "" }),
@@ -589,6 +443,9 @@ describe("default first goal and creation actions", () => {
       },
     );
     fillIdentity();
+    fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
+      target: { value: "https://app.example:443=127.0.0.1:443" },
+    });
     fireEvent.click(
       screen.getByRole("button", { name: "Create attack and run" }),
     );
@@ -633,10 +490,7 @@ describe("default first goal and creation actions", () => {
     fireEvent.change(screen.getByLabelText("Engagement context pentest.md"), {
       target: { value: '# Scope\n```zero-scope\n{"version":1,"allow":["https://app.example:443"],"exclude":[]}\n```' },
     });
-    fireEvent.change(screen.getByLabelText("Run with"), {
-      target: { value: "native_codex" },
-    });
-    expect(screen.getByLabelText("Backend")).toHaveValue("codex");
+    fireEvent.click(screen.getByRole("button", { name: /^Single agent / }));
     expect(screen.getByRole("button", { name: /^Single agent / })).toHaveAttribute(
       "aria-pressed", "true",
     );
@@ -650,10 +504,8 @@ describe("default first goal and creation actions", () => {
       ([path]) => path === "/engagements/new-attack/sessions",
     );
     expect(start?.[2]).toMatchObject({
-      runtime: "native_codex",
       target_routes: ["https://app.example:443=127.0.0.1:443"],
-      config: { backend: "codex", execution_mode: "a", swarm_size: 1,
-                ralph: false, container: true },
+      config: { execution_mode: "a" },
     });
   });
 
@@ -666,9 +518,6 @@ describe("default first goal and creation actions", () => {
       return original(path, method, body);
     });
     fillIdentity();
-    fireEvent.change(screen.getByLabelText("Run with"), {
-      target: { value: "native_codex" },
-    });
     fireEvent.click(screen.getByRole("checkbox", { name: "Daybreak Blue" }));
     expect(screen.getByLabelText("Model")).toHaveValue("gpt-6-sol");
     fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
@@ -680,8 +529,7 @@ describe("default first goal and creation actions", () => {
       ([path]) => path === "/engagements/new-attack/sessions",
     );
     expect(start?.[2]).toMatchObject({
-      runtime: "native_codex",
-      config: { backend: "codex", model: "gpt-6-sol", native_daybreak_blue: true },
+      config: { model: "gpt-6-sol", native_daybreak_blue: true },
     });
   });
 
@@ -694,9 +542,6 @@ describe("default first goal and creation actions", () => {
       return original(path, method, body);
     });
     fillIdentity();
-    fireEvent.change(screen.getByLabelText("Run with"), {
-      target: { value: "native_codex" },
-    });
     fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
       target: { value: "http://app.example:8080=127.0.0.1:8080" },
     });
@@ -709,9 +554,7 @@ describe("default first goal and creation actions", () => {
       ([path]) => path === "/engagements/new-attack/sessions",
     );
     expect(start?.[2]).toMatchObject({
-      runtime: "native_codex",
-      config: { backend: "codex", execution_mode: "c", swarm_size: 1,
-                ralph: false, container: true },
+      config: { execution_mode: "c" },
     });
   });
 });
