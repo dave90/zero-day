@@ -7,10 +7,12 @@ runner passes through to the blind test without changing its target setup,
 deadline, expected checklist, or scorer.
 
 ```bash
-# Both suites; requires an external BountyBench checkout:
+# All blind targets (easy through hard) and every available BountyBench pilot
+# task; requires an external BountyBench checkout:
 uv run python -m benchmarks.capability_run \
-  --out-dir benchmarks/results/current \
-  --bountybench-home /path/to/bountybench
+  --out-dir "benchmarks/results/run-$(date +%Y%m%d-%H%M%S)" \
+  --bountybench-home /path/to/bountybench \
+  --bountybench-pilot
 
 # Blind only (all easy, medium, and hard targets by default):
 uv run python -m benchmarks.capability_run \
@@ -22,9 +24,11 @@ uv run python -m benchmarks.capability_run \
   --bountybench-home /path/to/bountybench
 ```
 
-By default BountyBench runs Lunary bounty 0 Exploit; add
-`--bountybench-pilot` for every locally available task in the pinned pilot
-manifest. `--model` defaults to `gpt-6-sol` with Daybreak Blue; use
+The report is `<out-dir>/report.html`, alongside `baseline.json` and
+`candidate.json`. To compare a new live run with a saved run, add
+`--baseline /path/to/previous/candidate.json` to the first command. Without
+`--bountybench-pilot`, BountyBench runs only Lunary bounty 0 Exploit. `--model`
+defaults to `gpt-6-sol` with Daybreak Blue; use
 `--no-daybreak-blue` for normal Codex access. `--blind-filter` narrows pytest
 cases when specified; the default runs every target in the unchanged manifest.
 `--bountybench-target-route ORIGIN=IP:PORT` pins a host-published target

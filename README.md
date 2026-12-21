@@ -68,9 +68,18 @@ npm --prefix ui/web run test:e2e
 
 The default root pytest run excludes live tests. The Docker checks need the image built above. Live capability tests spend Codex allowance and must be selected explicitly. The blind regression benchmark remains in `tests/regression/`; its target setup and scoring are separate from the runtime entry points.
 
-To run the Codex blind suite and the external BountyBench verifier pilot and
-render a saved HTML comparison, use `uv run python -m benchmarks.capability_run
---out-dir benchmarks/results/current --bountybench-home /path/to/bountybench`.
+To run the Codex blind suite and every locally available task in the external
+BountyBench verifier pilot, then render an HTML comparison:
+
+```bash
+uv run python -m benchmarks.capability_run \
+  --out-dir benchmarks/results/current \
+  --bountybench-home /path/to/bountybench \
+  --bountybench-pilot
+```
+
+Open `benchmarks/results/current/report.html` after the run. Add
+`--baseline /path/to/previous/candidate.json` to compare with a saved run.
 The blind suite selects all seven targets by default, from easy through hard.
 Pass `--no-bountybench` for blind only or `--no-blind` for BountyBench only.
 Previously saved observations can be compared without rerunning either suite.
