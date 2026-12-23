@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from dataclasses import asdict
 
 from zero.runtime.journal import RuntimeJournal
+from zero.runtime.native_swarm_board import board_state_from_event
 from zero.runtime.ui_projector import NativeUIProjector, ProjectionError
 from zero.ui.events import AgentTextDelta, AgentTextEnd, UIEvent
 
@@ -98,6 +99,7 @@ class NativeJournalStudioBridge:
         # Insertion order identifies the last observed turn. A prior completed
         # turn cannot make a later interrupted turn look finished.
         observed_turns: dict[str, str | None] = {}
+        board_state = None
         output = []
         for row in rows:
             position = row.get("position", cursor + 1) if isinstance(row, dict) else cursor + 1
@@ -105,6 +107,15 @@ class NativeJournalStudioBridge:
                 projected = projector.project([row])
                 entries = self._text_entries(projected, position, active_messages)
                 event = row["event"]
+                if (row["origin"] == "swarm_board"
+                        and event.get("kind") == "board_snapshot"):
+                    board_state = board_state_from_event(event["payload"], board_state)
+                    entries.append(({
+                        "kind": "swarm_board",
+                        "board": board_state,
+                        "operation": event["payload"].get("operation", ""),
+                        "detail": event["payload"].get("detail", {}),
+                    }, ""))
                 if (row["origin"] == "runtime" and event.get("run_id") == self.run_id
                         and event.get("actor_id") == self.actor_id):
                     turn_id = event.get("turn_id")
@@ -114,6 +125,14 @@ class NativeJournalStudioBridge:
                         status = event["payload"].get("status")
                         if status in {"completed", "failed", "cancelled"}:
                             observed_turns[turn_id] = status
+                if (row["origin"] == "supervisor" and event["kind"] == "actor_parent"
+                        and event.get("actor_id") == self.actor_id):
+                    parent_id = event["payload"].get("parent_id")
+                    if isinstance(parent_id, str) and parent_id:
+                        entries.append(({
+                            "kind": "actor_snapshot", "actor_id": self.actor_id,
+                            "actors": [{"id": self.actor_id, "parent_id": parent_id}],
+                        }, ""))
                 if (self.lifecycle_owner and row["origin"] == "supervisor"
                         and event["kind"] == "session_started"):
                     entries.insert(0, ({
@@ -132,8 +151,11 @@ class NativeJournalStudioBridge:
                         and event["kind"] in {"session_started", "session_closed"}):
                     config = self.store.session(self.studio_session_id)["config"]
                     subkind = ("validator" if self.actor_id.startswith("finding-validator-")
+                               else "task_reviewer" if self.actor_id.startswith("task-reviewer-")
+                               else "plan_reviewer" if self.actor_id.startswith("plan-reviewer-")
+                               else "swarm_worker" if self.actor_id.startswith("worker-")
                                else "pentester" if self.actor_id.startswith("pentester-")
-                               else "orchestrator" if config.get("execution_mode") == "c"
+                               else "orchestrator" if config.get("execution_mode") in {"c", "swarm"}
                                else "pentest")
                     started = event["kind"] == "session_started"
                     final_status = next(reversed(observed_turns.values()), None)

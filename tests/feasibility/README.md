@@ -1,6 +1,6 @@
 # Codex app-server native-action boundary probe
 
-These opt-in tests exercise the Codex app-server path proposed in `refactor.md`,
+These opt-in tests exercise an early Codex app-server native-action path,
 using the authenticated host Codex CLI and disposable local files. They spend
 subscription tokens. The tested CLI was `codex-cli 0.173.0` on macOS. The tests
 copy the host login into a private temporary `CODEX_HOME`, remove the copy on

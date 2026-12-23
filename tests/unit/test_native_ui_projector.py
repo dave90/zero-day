@@ -1,14 +1,12 @@
 """Semantic journal projection without a frontend or model process."""
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 import pytest
 
 from zero.runtime import HostCommand, HostEvent, RuntimeEvent, RuntimeJournal
 from zero.runtime.ui_projector import NativeUIProjector, ProjectionError
-from zero.ui.app import ZeroUI
 from zero.ui.events import (
     ActivityLine,
     AgentTextDelta,
@@ -19,7 +17,6 @@ from zero.ui.events import (
     SessionEnd,
     TurnCancelled,
 )
-from zero.ui.render import render_event
 
 
 def runtime(sequence: int, kind: str, *, turn: str | None = "turn-1",
@@ -102,7 +99,6 @@ def test_ordered_journal_projects_text_review_denial_cancel_and_close(tmp_path: 
     assert {event.call_id for event in reviews} == {"call-1"}
     assert {event.proposal_event_id for event in reviews} == {"hook-1"}
     assert reviews[-1].decision == "reject" and reviews[-1].reason == "test reason"
-    assert "DENIED" in "".join(render_event(reviews[-1]))
     assert events[-2].reason == "provider_cancelled"
     assert events[-1].session_id == "session-1"
 
@@ -125,7 +121,6 @@ def test_excluded_scope_is_visible_as_final_denial(tmp_path: Path):
     assert len(events) == 2
     assert isinstance(events[1], NativeReviewEvent)
     assert events[1].stage == "scope" and events[1].final
-    assert "DENIED" in "".join(render_event(events[1]))
 
 
 def test_operator_decision_is_final_only_after_ambiguous_review(tmp_path: Path):
@@ -143,7 +138,6 @@ def test_operator_decision_is_final_only_after_ambiguous_review(tmp_path: Path):
         ("reviewer", "ask_user", False), ("operator", "approve", True),
     ]
     assert all(event.tool == "Bash" and event.call_id == "call-1" for event in reviews)
-    assert "APPROVED" in "".join(render_event(reviews[-1]))
 
 
 def test_provider_tool_metadata_never_becomes_a_review_or_running_tool():
@@ -163,7 +157,6 @@ def test_provider_tool_metadata_never_becomes_a_review_or_running_tool():
     assert event.call_id is None and event.event == "tool_completed"
     assert event.actor_id == "pentester-1" and event.turn_id == "turn-1"
     assert event.exit_code == 0
-    assert "untrusted telemetry" in "".join(render_event(event))
     forged = {**row, "position": 2, "event": {**row["event"], "kind": "review_decision",
                                                  "payload": {"decision": "approve"}}}
     assert projector().project([forged]) == []
@@ -185,27 +178,3 @@ def test_missing_text_deltas_use_completed_text_and_invalid_batch_preserves_curs
     events = projection.project(rows)
     assert [type(event) for event in events] == [AgentTextDelta, AgentTextEnd]
     assert events[0].text == "only final text"
-
-
-async def test_inline_ui_consumes_native_review_and_untrusted_provider_event(tmp_path: Path):
-    class StubOrchestrator:
-        def __init__(self) -> None:
-            self.ui_queue: asyncio.Queue = asyncio.Queue()
-            self.cfg = type("Cfg", (), {"cwd": tmp_path})()
-            self.subagents = None
-
-    stub = StubOrchestrator()
-    ui = ZeroUI(stub)
-    lines: list[str] = []
-    ui._print = lambda rendered: lines.extend(rendered)
-    events = projector().project(ordered_rows(tmp_path))
-    telemetry = NativeProviderToolObservation(
-        actor_id="pentester-1", turn_id="turn-1", event="tool_completed",
-        provider_turn_id="provider-1", item_id="item-1",
-    )
-    for event in [*events[:-1], telemetry, events[-1]]:
-        stub.ui_queue.put_nowait(event)
-    await asyncio.wait_for(ui.pump_events(), 1)
-    text = "\n".join(lines)
-    assert "DENIED" in text and "untrusted telemetry" in text
-    assert ui._pending_approval is None and ui._running_tools == {}

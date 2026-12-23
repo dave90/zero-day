@@ -4,19 +4,13 @@ export function pinnedRoutes(text: string): string[] {
   return text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 }
 
-export function daybreakConfig(config: Config, enabled: boolean): Config {
-  const model = String(config.model ?? "").trim();
-  return {
-    ...config,
-    native_daybreak_blue: enabled,
-    model: enabled && (!model || model.toLowerCase().startsWith("claude"))
-      ? "gpt-6-sol" : config.model,
-  };
-}
-
 export function nativeRunError(config: Config, routes: string): string {
-  if (config.execution_mode !== "a" && config.execution_mode !== "c") {
-    return "Select Single agent or Orchestrated.";
+  if (config.execution_mode !== "a" && config.execution_mode !== "c" &&
+      config.execution_mode !== "swarm") {
+    return "Select Single agent, Orchestrated, or Swarm.";
+  }
+  if (config.execution_mode === "swarm" && Number(config.max_subagents ?? 100) < 2) {
+    return "Swarm needs at least two concurrent actor slots.";
   }
   if (config.native_daybreak_blue &&
       (!String(config.model ?? "").trim() ||
@@ -24,7 +18,6 @@ export function nativeRunError(config: Config, routes: string): string {
     return "Daybreak Blue requires an explicit Codex model.";
   }
   const parsed = pinnedRoutes(routes);
-  if (!parsed.length) return "Add a pinned route for every allowed target origin.";
   if (parsed.length > 32 || parsed.some((route) => route.length > 500)) {
     return "Use at most 32 pinned routes, each under 500 characters.";
   }
@@ -33,54 +26,27 @@ export function nativeRunError(config: Config, routes: string): string {
 
 export function NativeRunSelector({
   id,
-  label,
   routes,
   onRoutesChange,
   config,
-  onConfigChange,
 }: {
   id: string;
-  label: string;
   routes: string;
   onRoutesChange: (routes: string) => void;
   config: Config;
-  onConfigChange: (config: Config) => void;
 }) {
   const error = nativeRunError(config, routes);
   return (
     <fieldset className="native-run-selector">
-      <legend>Native Codex in Kali</legend>
+      <legend>Target connection</legend>
       <div className="native-run-details">
           <p className="field-help">
-            Codex and its reviewed tools run in Kali. The engagement context
-            needs a <code>zero-scope</code> block with allowed origins. This
-            session accepts one goal{config.execution_mode === "c"
-              ? " and dispatches up to three pentesters with independent finding validators."
-              : "."}
-          </p>
-          <p className="field-help">
-            Native turn limits: lead {String(config.native_lead_max_turns ?? 1)},
-            pentester {String(config.native_pentester_max_turns ?? 1)}, Finding
-            Validator {String(config.native_validator_max_turns ?? 1)}. Actors
-            request another turn explicitly. Set these limits in Configure or
-            the new attack form.
-          </p>
-          <label className="toggle-row" htmlFor={`${id}-daybreak-blue`}>
-            <input
-              id={`${id}-daybreak-blue`}
-              type="checkbox"
-              checked={!!config.native_daybreak_blue}
-              onChange={(event) => onConfigChange(daybreakConfig(config, event.target.checked))}
-            />
-            Daybreak Blue
-          </label>
-          <p className="field-help">
-            Requests the Daybreak Blue cyber access program on every native
-            Codex turn. Enabling it selects gpt-6-sol when no Codex model is
-            pinned. The run checks model eligibility before any actor starts.
+            Zero runs agents in isolated Kali containers. To reach a target,
+            Zero pins each site allowed in <code>pentest.md</code> to an IP
+            address before agents start. Public sites are resolved automatically.
           </p>
           <label htmlFor={`${id}-routes`}>
-            {label} · Pinned target routes · one ORIGIN=IP:PORT per line
+            Pinned target routes (optional for public sites)
           </label>
           <textarea
             id={`${id}-routes`}
@@ -91,9 +57,9 @@ export function NativeRunSelector({
             spellCheck={false}
           />
           <p className="field-help">
-            Include exactly the allowed origins from <code>zero-scope</code>.
-            Use a literal IP for each reachable endpoint. The gateway inspects
-            HTTPS target Host and path before forwarding to the pinned endpoint.
+            For a local app or a specific endpoint, enter one route per allowed
+            origin, such as <code>http://app.test:8080=127.0.0.1:8080</code>.
+            The scope file still controls which requests Zero may send.
           </p>
           {error && <p className="native-run-error" role="status">{error}</p>}
       </div>

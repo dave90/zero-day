@@ -12,7 +12,7 @@ import pytest
 from tests.unit.test_native_https_gateway import _fixture_certificate
 from tests.unit.test_native_provider_tls import PROVIDER, _Server
 from zero.container.native_egress import DockerExecEgressRelay, GatewayEndpoint, ScopeGateway
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md
 
 
 IMAGE = os.environ.get("ZERO_NATIVE_IMAGE", "zero-sandbox:latest")

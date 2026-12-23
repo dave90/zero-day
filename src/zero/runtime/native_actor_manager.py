@@ -18,7 +18,9 @@ from zero.container.native_egress import GatewayEndpoint
 from zero.container.native_layout import NativeLayout, _validate_layout
 from zero.findings.schema import FindingRecord, Validation
 from zero.findings.store import FindingsStore
-from zero.orchestrator.frozen_scope import FrozenScope, Origin, ScopeError, freeze_pentest_md
+from zero.runtime.frozen_scope import (
+    FrozenScope, Origin, ScopeError, freeze_pentest_md, parse_scope,
+)
 from zero.runtime.command_review import CommandValidatorAgent, OperatorReview
 from zero.runtime.finding_projector import FindingProjection, NativeFindingProjector
 from zero.runtime.journal import RuntimeJournal
@@ -27,8 +29,11 @@ from zero.runtime.native_supervisor import NativeSessionError, NativeSessionTime
 from zero.runtime.protocol import HostCommand, HostEvent, ProtocolError, _identifier
 
 
-ActorRole = Literal["lead", "pentester", "finding_validator"]
-_ROLES = frozenset({"lead", "pentester", "finding_validator"})
+ActorRole = Literal["lead", "pentester", "finding_validator", "swarm_worker",
+                    "task_reviewer", "plan_reviewer"]
+_BASE_ROLES = frozenset({"lead", "pentester", "finding_validator"})
+_ROLES = _BASE_ROLES | {"swarm_worker", "task_reviewer", "plan_reviewer"}
+_INVESTIGATORS = frozenset({"lead", "pentester", "swarm_worker"})
 SupervisorFactory = Callable[..., NativeCodexSessionSupervisor]
 
 
@@ -80,6 +85,7 @@ class NativeActorManager:
         provider_routes: Mapping[Origin, GatewayEndpoint] | None = None,
         max_concurrent: int, turn_budgets: Mapping[ActorRole, int],
         max_total_actors: int = 0,
+        prior_actors: int = 0,
         supervisor_factory: SupervisorFactory = NativeCodexSessionSupervisor,
         codex_binary: str = "codex",
         operator: OperatorReview | None = None,
@@ -87,6 +93,8 @@ class NativeActorManager:
         cyber_access_program: Literal["daybreakBlue"] | None = None,
         input_dir: Path | None = None,
         codebase_dir: Path | None = None,
+        prior_findings_dir: Path | None = None,
+        frozen_scope: FrozenScope | None = None,
     ) -> None:
         try:
             _identifier(run_id, "run_id")
@@ -96,10 +104,12 @@ class NativeActorManager:
             raise ValueError("max_concurrent must be positive")
         if type(max_total_actors) is not int or max_total_actors < 0:
             raise ValueError("max_total_actors must be nonnegative")
-        if set(turn_budgets) != _ROLES or any(
+        if type(prior_actors) is not int or prior_actors < 0:
+            raise ValueError("prior_actors must be nonnegative")
+        if not _BASE_ROLES <= set(turn_budgets) <= _ROLES or any(
             type(value) is not int or value < 1 for value in turn_budgets.values()
         ):
-            raise ValueError("turn_budgets needs a positive limit for every actor role")
+            raise ValueError("turn_budgets needs positive limits for the base actor roles")
         engagement_dir = engagement_dir.resolve(strict=True)
         run_root = run_root.resolve()
         if (not engagement_dir.is_dir() or run_root.exists()
@@ -111,7 +121,29 @@ class NativeActorManager:
         run_root.mkdir(mode=0o700, parents=True)
         if stat.S_IMODE(run_root.stat().st_mode) != 0o700:
             raise ScopeError("native manager root must be private")
-        self.scope = freeze_pentest_md(engagement_dir, run_root / "scope")
+        if frozen_scope is None:
+            self.scope = freeze_pentest_md(engagement_dir, run_root / "scope")
+        else:
+            source = frozen_scope.snapshot_path
+            if (source.is_symlink() or not source.is_file()
+                    or source.resolve().is_relative_to(engagement_dir)
+                    or source.resolve().is_relative_to(run_root)):
+                raise ScopeError("frozen scope source must be a host-owned snapshot")
+            raw = source.read_bytes()
+            if (hashlib.sha256(raw).hexdigest() != frozen_scope.digest
+                    or raw.decode("utf-8") != frozen_scope.text
+                    or parse_scope(frozen_scope.text) != frozen_scope.policy):
+                raise ScopeError("frozen scope source changed")
+            snapshot_dir = run_root / "scope"
+            snapshot_dir.mkdir(mode=0o700)
+            snapshot = snapshot_dir / f"{frozen_scope.digest}.md"
+            fd = os.open(snapshot, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+            with os.fdopen(fd, "wb") as output:
+                output.write(raw)
+                output.flush()
+                os.fsync(output.fileno())
+            self.scope = FrozenScope(frozen_scope.text, frozen_scope.digest,
+                                     frozen_scope.policy, snapshot)
         if reviewer.scope.digest != self.scope.digest:
             raise ValueError("Command Validator must use the frozen manager scope")
         self.engagement_dir = engagement_dir
@@ -132,10 +164,11 @@ class NativeActorManager:
         self.cyber_access_program = cyber_access_program
         self.input_dir = input_dir
         self.codebase_dir = codebase_dir
+        self.prior_findings_dir = prior_findings_dir
         self.operator = operator
         self._findings_store: FindingsStore | None = None
         self._actors: dict[str, _ActorState] = {}
-        self._total_actors = 0
+        self._total_actors = prior_actors
         self._closing = False
         self._lock = asyncio.Lock()
         (run_root / "actors").mkdir(mode=0o700)
@@ -195,11 +228,15 @@ class NativeActorManager:
             raise
 
     async def start_actor(self, role: ActorRole, actor_id: str, *,
-                          timeout: float = 30) -> NativeActorHandle:
+                          timeout: float = 30, parent_id: str | None = None) -> NativeActorHandle:
         if role not in _ROLES:
             raise NativeActorManagerError("unsupported native actor role")
         try:
             _identifier(actor_id, "actor_id")
+            if parent_id is not None:
+                _identifier(parent_id, "parent_id")
+                if parent_id == actor_id:
+                    raise ProtocolError("actor cannot parent itself")
         except ProtocolError as exc:
             raise NativeActorManagerError("invalid native actor ID") from exc
         if actor_id.startswith("command-validator"):
@@ -232,6 +269,8 @@ class NativeActorManager:
                     options["input_dir"] = self.input_dir
                 if self.codebase_dir is not None:
                     options["codebase_dir"] = self.codebase_dir
+                if self.prior_findings_dir is not None:
+                    options["prior_findings_dir"] = self.prior_findings_dir
                 supervisor = self.supervisor_factory(self.journal, layout, **options)
             except BaseException:
                 shutil.rmtree(layout.run_root)
@@ -245,6 +284,13 @@ class NativeActorManager:
             self._total_actors += 1
         try:
             await supervisor.start(timeout=timeout)
+            if parent_id is not None:
+                self.journal.append_host(HostEvent(
+                    session_id=session_id, run_id=self.run_id,
+                    event_id=f"actor-parent-{actor_id}", origin="supervisor",
+                    actor_id=actor_id, kind="actor_parent",
+                    payload={"parent_id": parent_id},
+                ))
         except BaseException:
             try:
                 await supervisor.close()
@@ -342,7 +388,7 @@ class NativeActorManager:
         if type(max_candidates) is not int or not 1 <= max_candidates <= 100:
             raise NativeActorManagerError("invalid timeout handoff candidate limit")
         state = self._state(actor_id)
-        if (state.handle.role not in {"lead", "pentester"} or state.status != "closed"
+        if (state.handle.role not in _INVESTIGATORS or state.status != "closed"
                 or turn_id not in state.turn_commands
                 or turn_id not in state.timed_out_turns
                 or turn_id in state.completed_turns
@@ -412,7 +458,7 @@ class NativeActorManager:
             raise NativeActorManagerError("invalid finding handoff identity") from exc
         candidate_state = self._state(candidate_actor_id)
         validator_state = self._state(validator_actor_id)
-        if (candidate_state.handle.role not in {"lead", "pentester"}
+        if (candidate_state.handle.role not in _INVESTIGATORS
                 or validator_state.handle.role != "finding_validator"
                 or candidate_actor_id == validator_actor_id):
             raise NativeActorManagerError("finding verdict needs an independent validator actor")
@@ -490,7 +536,7 @@ class NativeActorManager:
     def project_candidate_findings(self, actor_id: str) -> FindingProjection:
         """Materialize untrusted pending candidates in the host findings store."""
         state = self._state(actor_id)
-        if state.handle.role not in {"lead", "pentester"}:
+        if state.handle.role not in _INVESTIGATORS:
             raise NativeActorManagerError("only investigating actors submit candidates")
         return self._finding_projector(state).project()
 

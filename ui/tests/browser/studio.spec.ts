@@ -48,6 +48,37 @@ test("new attacks save a generated native scope and Codex budgets", async ({ pag
   expect(Object.keys(attack.config).sort()).toEqual(Object.keys(schema.defaults).sort());
 });
 
+test("Swarm agent limits are visible and persist in Configure", async ({ page }) => {
+  const name = `Swarm limits ${Date.now()}`;
+  await openNewAttack(page, name);
+  await page.getByRole("button", { name: /^Swarm / }).click();
+  const agents = page.getByRole("group", { name: "Swarm agents" });
+  await expect(agents).toContainText("Up to 20 worker orchestrators at once");
+  await expect(agents).toContainText("up to 10 Pentesters");
+  await expect(agents.getByRole("spinbutton", { name: /Swarm task attempts/ }))
+    .toHaveValue("5");
+  await agents.getByRole("spinbutton", { name: /Swarm concurrent workers/ }).fill("4");
+  await agents.getByRole("spinbutton", { name: /Pentester children per task/ }).fill("3");
+  await page.getByRole("spinbutton", { name: /^Max concurrent actors/ }).fill("3");
+  await expect(agents).toContainText("reduces the configured worker count from 4 to 2");
+  await page.getByRole("button", { name: "Only create attack" }).click();
+  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "Configure run" }).click();
+  const savedAgents = page.getByRole("group", { name: "Swarm agents" });
+  await expect(savedAgents.getByRole("spinbutton", { name: /Swarm concurrent workers/ }))
+    .toHaveValue("4");
+  await expect(savedAgents.getByRole("spinbutton", { name: /Pentester children per task/ }))
+    .toHaveValue("3");
+  await expect(savedAgents).toContainText("Up to 2 worker orchestrators at once");
+  await savedAgents.getByRole("spinbutton", { name: /Swarm concurrent workers/ }).fill("5");
+  await page.getByRole("button", { name: "Save configuration" }).click();
+  await page.reload();
+  await page.getByRole("button", { name: "Configure run" }).click();
+  await expect(page.getByRole("group", { name: "Swarm agents" })
+    .getByRole("spinbutton", { name: /Swarm concurrent workers/ })).toHaveValue("5");
+});
+
 test("create and run sends pinned routes and keeps the attack on startup failure", async ({ page }) => {
   let startBody: Record<string, unknown> | undefined;
   await page.route("**/api/v1/engagements/*/sessions", (route) => {
@@ -61,7 +92,8 @@ test("create and run sends pinned routes and keeps the attack on startup failure
   await generateScope(page);
   await page.getByRole("textbox", { name: /Pinned target routes/ })
     .fill("https://fixture.example:443=127.0.0.1:443\nhttps://api.fixture.example:443=127.0.0.2:443");
-  await page.getByRole("checkbox", { name: "Daybreak Blue" }).check();
+  await page.getByRole("combobox", { name: "Model" })
+    .selectOption("__zero_daybreak_blue__");
   await expect(page.getByRole("button", { name: "Create attack and run" })).toBeEnabled();
   await page.getByRole("button", { name: "Create attack and run" }).click();
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();

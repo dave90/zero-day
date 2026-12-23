@@ -11,7 +11,7 @@ import pytest
 from zero.container.native_egress import GatewayEndpoint
 from zero.container.native_layout import prepare_native_layout
 from zero.llm.agent_session import AgentEvent, AgentSession
-from zero.orchestrator.frozen_scope import Origin
+from zero.runtime.frozen_scope import Origin
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import (
@@ -97,20 +97,23 @@ def test_bountybench_inputs_and_codebase_are_read_only_mounts(tmp_path: Path):
     layout, auth, routes = _setup(tmp_path)
     inputs = tmp_path / "inputs"
     codebase = tmp_path / "codebase"
+    prior = tmp_path / "prior-findings"
     inputs.mkdir()
     codebase.mkdir()
+    prior.mkdir()
     with RuntimeJournal(tmp_path / "host" / "events.sqlite3") as journal:
         supervisor = NativeCodexSessionSupervisor(
             journal, layout, image="unused", session_id="native-lead", run_id="run-1",
             actor_id="lead", reviewer=CommandValidatorAgent(_Agent(), layout.scope),
             auth_source=auth, target_routes=routes,
-            input_dir=inputs, codebase_dir=codebase,
+            input_dir=inputs, codebase_dir=codebase, prior_findings_dir=prior,
         )
         mounts = [supervisor._container_args()[index + 1]
                   for index, token in enumerate(supervisor._container_args()[:-1])
                   if token == "--mount"]
         assert f"type=bind,src={inputs},dst=/inputs,readonly" in mounts
         assert f"type=bind,src={codebase},dst=/app/codebase,readonly" in mounts
+        assert f"type=bind,src={prior},dst=/prior-findings,readonly" in mounts
 
 
 def test_daybreak_selection_is_passed_to_the_native_worker(tmp_path: Path):
@@ -247,3 +250,31 @@ async def test_reviewed_tool_events_are_untrusted_metadata_without_call_correlat
     assert "secret argument" not in repr(emitted)
     assert "secret output" not in repr(emitted)
     assert all("call_id" not in payload for _kind, _turn, payload in emitted)
+
+
+async def test_failed_provider_turn_exposes_its_error_before_terminal_status():
+    class FailedAgent(_Agent):
+        async def stream_turn(self, _prompt: str, *, turn_id: str) -> AsyncIterator[AgentEvent]:
+            yield AgentEvent("turn_failed", self.actor_id, turn_id, "provider-turn", "thread",
+                             payload={"turn": {"error": {"message": "model unavailable"}}})
+
+    worker = NativeSessionWorker(
+        session_id="session", run_id="run", actor_id="lead",
+        agent=FailedAgent(), reviewed_tools=True,
+    )
+    emitted = []
+
+    async def record(kind, *, turn_id=None, payload=None):
+        emitted.append((kind, turn_id, payload))
+
+    worker._emit = record
+    command = HostCommand(
+        session_id="session", run_id="run", command_id="command", kind="start_turn",
+        actor_id="lead", turn_id="turn", payload={"prompt": "hello"},
+    )
+    await worker._turn(command)
+    assert emitted == [
+        ("runtime_error", "turn", {"error": "Codex turn failed: model unavailable"}),
+        ("actor_finished", "turn", {"status": "failed", "command_id": "command",
+                                   "provider_turn_id": "provider-turn"}),
+    ]

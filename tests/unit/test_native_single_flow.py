@@ -13,7 +13,7 @@ from zero.container.native_egress import GatewayEndpoint
 from zero.findings.schema import Finding, Validation
 from zero.findings.store import FindingsStore
 from zero.llm.agent_session import AgentEvent, AgentSession
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_actor_manager import NativeActorManager
@@ -201,6 +201,25 @@ async def test_completed_lead_text_without_candidate_does_not_claim_clean_assess
         assert manager.scope.digest in _Supervisor.instances[0].prompts[0]
         assert FindingsStore(engagement / ".pentest" / "findings").all_records() == []
         assert manager.active_count == 0
+    finally:
+        journal.close()
+
+
+async def test_findings_readout_answers_in_one_native_turn_without_dispatch(tmp_path: Path):
+    manager, journal, _engagement = _manager(
+        tmp_path, {"lead": _Plan(texts=("| Finding | CVSS |\n| X | 8.2 |",))},
+        turn_budgets={"lead": 50, "pentester": 50, "finding_validator": 50},
+    )
+    try:
+        result = await NativeSingleAgentFlow(manager, findings_readout=True).run(
+            "Previous context: confirmed X, CVSS 8.2. Current operator goal: list findings"
+        )
+        assert result.outcome == "no_candidates"
+        assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
+        assert len(_Supervisor.instances[0].prompts) == 1
+        prompt = _Supervisor.instances[0].prompts[0]
+        assert "Do not browse" in prompt and "CVSS 8.2" in prompt
+        assert "submit_candidate_finding" not in prompt
     finally:
         journal.close()
 

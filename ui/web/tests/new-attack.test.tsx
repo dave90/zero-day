@@ -74,11 +74,12 @@ afterEach(() => {
   cleanup();
   vi.resetAllMocks();
 });
-function setup(initialTemplate?: AttackTemplate) {
+function setup(initialTemplate?: AttackTemplate,
+               modelCatalog: typeof catalog | Promise<typeof catalog> = catalog) {
   apiMock.mockImplementation(
     async (path: string, method?: string, body?: unknown) => {
       if (path === "/templates") return [template];
-      if (path.startsWith("/models?")) return catalog;
+      if (path.startsWith("/models?")) return modelCatalog;
       if (path === "/engagements" && method === "POST")
         return { id: "new-attack", ...(body as object) };
       throw new Error("Unexpected API request: " + path);
@@ -115,15 +116,115 @@ function postedConfig(): Config | undefined {
 }
 
 describe("new attack run configuration", () => {
-  it("offers only native single-agent and orchestrated modes", async () => {
+  it("defaults a blank assessment to Daybreak when the live Codex catalog offers it", async () => {
+    const created = setup(undefined, {
+      ...catalog,
+      source: "codex_app_server",
+      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "" }],
+    });
+    await waitFor(() =>
+      expect(screen.getByLabelText("Model")).toHaveValue("__zero_daybreak_blue__"),
+    );
+    fillIdentity();
+    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    expect(postedConfig()).toMatchObject({
+      model: "gpt-6-sol", native_daybreak_blue: true,
+    });
+  });
+
+  it("uses Daybreak when creation is submitted before discovery finishes", async () => {
+    let resolveCatalog!: (value: typeof catalog) => void;
+    const pendingCatalog = new Promise<typeof catalog>((resolve) => {
+      resolveCatalog = resolve;
+    });
+    const created = setup(undefined, pendingCatalog);
+    fillIdentity();
+    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
+    expect(created).not.toHaveBeenCalled();
+    resolveCatalog({
+      ...catalog,
+      source: "codex_app_server",
+      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "" }],
+    });
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    expect(postedConfig()).toMatchObject({
+      model: "gpt-6-sol", native_daybreak_blue: true,
+    });
+  });
+
+  it("keeps an explicit account-default choice when Daybreak is available", async () => {
+    const created = setup(undefined, {
+      ...catalog,
+      source: "codex_app_server",
+      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "" }],
+    });
+    await waitFor(() =>
+      expect(screen.getByLabelText("Model")).toHaveValue("__zero_daybreak_blue__"),
+    );
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "" } });
+    expect(screen.getByLabelText("Model")).toHaveValue("");
+    fillIdentity();
+    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    expect(postedConfig()).toMatchObject({
+      model: "", native_daybreak_blue: false,
+    });
+  });
+
+  it("uses the account default when the live catalog lacks Daybreak", async () => {
+    const created = setup(undefined, {
+      ...catalog,
+      source: "codex_app_server",
+    });
+    await screen.findByRole("option", { name: /^Fixture model ·/ });
+    expect(screen.getByLabelText("Model")).toHaveValue("");
+    fillIdentity();
+    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    expect(postedConfig()).toMatchObject({
+      model: "", native_daybreak_blue: false,
+    });
+  });
+
+  it("offers native single-agent, orchestrated, and opt-in Swarm modes", async () => {
     const created = setup();
     fillIdentity();
     expect(screen.getAllByRole("button", { name: /^(Single agent|Orchestrated) / })).toHaveLength(2);
-    expect(screen.queryByRole("button", { name: /^Swarm / })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Swarm / })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /^Single agent / }));
     fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
     await waitFor(() => expect(created).toHaveBeenCalledOnce());
     expect(postedConfig()).toMatchObject({ execution_mode: "a" });
+  });
+
+  it("shows and saves the Swarm actor limits when selected", async () => {
+    const created = setup();
+    fillIdentity();
+    fireEvent.click(screen.getByRole("button", { name: /^Swarm / }));
+    const agents = screen.getByRole("group", { name: "Swarm agents" });
+    expect(agents).toHaveTextContent("Up to 20 worker orchestrators at once");
+    expect(agents).toHaveTextContent("up to 10 Pentesters");
+    expect(screen.getByRole("spinbutton", { name: /Swarm task attempts/ })).toHaveValue(5);
+    expect(agents).toHaveTextContent("run one at a time");
+    fireEvent.change(screen.getByRole("spinbutton", { name: /Swarm concurrent workers/ }), {
+      target: { value: "4" },
+    });
+    fireEvent.change(screen.getByRole("spinbutton", { name: /Pentester children per task/ }), {
+      target: { value: "3" },
+    });
+    fireEvent.change(screen.getByRole("spinbutton", { name: /^Max concurrent actors/ }), {
+      target: { value: "3" },
+    });
+    expect(agents).toHaveTextContent("Up to 2 worker orchestrators at once");
+    expect(agents).toHaveTextContent("reduces the configured worker count from 4 to 2");
+    expect(screen.getByLabelText("Swarm lead max turns")).toBeInTheDocument();
+    expect(screen.getByLabelText("Swarm worker max turns")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    expect(postedConfig()).toMatchObject({ execution_mode: "swarm",
+      native_swarm_max_workers: 4, native_swarm_children_per_task: 3,
+      max_subagents: 3 });
   });
 
   it("edits native model and actor budgets without legacy approvals", async () => {
@@ -158,11 +259,21 @@ describe("new attack run configuration", () => {
     fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
     await waitFor(() => expect(created).toHaveBeenCalledOnce());
     expect(postedConfig()).toMatchObject({
-      goal: "Template goal", model: "saved-model", max_subagents: 3,
+      goal: "Template goal", model: "saved-model", max_subagents: 12,
     });
     expect(Object.keys(postedConfig() || {}).sort()).toEqual(
       Object.keys(schema.defaults).sort(),
     );
+  });
+
+  it("does not replace a saved template model with the Daybreak default", async () => {
+    setup(template, {
+      ...catalog,
+      source: "codex_app_server",
+      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "" }],
+    });
+    await screen.findByRole("option", { name: /GPT-6-Sol/ });
+    expect(screen.getByLabelText("Model")).toHaveValue("saved-model");
   });
 });
 
@@ -478,7 +589,7 @@ describe("default first goal and creation actions", () => {
     ).toBeDisabled();
   });
 
-  it("starts native Codex only with explicit pinned routes and single-agent Docker settings", async () => {
+  it("starts a single-agent run with an explicit local target route", async () => {
     const created = setup();
     const original = apiMock.getMockImplementation()!;
     apiMock.mockImplementation(async (path: string, method?: string, body?: unknown) => {
@@ -494,7 +605,7 @@ describe("default first goal and creation actions", () => {
     expect(screen.getByRole("button", { name: /^Single agent / })).toHaveAttribute(
       "aria-pressed", "true",
     );
-    expect(screen.getByRole("button", { name: "Create attack and run" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Create attack and run" })).toBeEnabled();
     fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
       target: { value: "https://app.example:443=127.0.0.1:443" },
     });
@@ -509,6 +620,25 @@ describe("default first goal and creation actions", () => {
     });
   });
 
+  it("starts a public target without asking for a manual route", async () => {
+    const created = setup();
+    const original = apiMock.getMockImplementation()!;
+    apiMock.mockImplementation(async (path: string, method?: string, body?: unknown) => {
+      if (path === "/engagements/new-attack/sessions")
+        return { session_id: "public-session" };
+      return original(path, method, body);
+    });
+    fillIdentity();
+    fireEvent.change(screen.getByLabelText("Engagement context pentest.md"), {
+      target: { value: '# Scope\n```zero-scope\n{"version":1,"allow":["https://app.example:443"],"exclude":[]}\n```' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create attack and run" }));
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    expect(apiMock.mock.calls.find(
+      ([path]) => path === "/engagements/new-attack/sessions",
+    )?.[2]).toMatchObject({ target_routes: [] });
+  });
+
   it("selects Daybreak Blue and pins gpt-6-sol for a native run", async () => {
     const created = setup();
     const original = apiMock.getMockImplementation()!;
@@ -518,8 +648,10 @@ describe("default first goal and creation actions", () => {
       return original(path, method, body);
     });
     fillIdentity();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Daybreak Blue" }));
-    expect(screen.getByLabelText("Model")).toHaveValue("gpt-6-sol");
+    fireEvent.change(screen.getByLabelText("Model"), {
+      target: { value: "__zero_daybreak_blue__" },
+    });
+    expect(screen.getByLabelText("Model")).toHaveValue("__zero_daybreak_blue__");
     fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
       target: { value: "http://app.example:8080=127.0.0.1:8080" },
     });
@@ -546,7 +678,7 @@ describe("default first goal and creation actions", () => {
       target: { value: "http://app.example:8080=127.0.0.1:8080" },
     });
     fireEvent.click(screen.getByRole("button", { name: /^Orchestrated / }));
-    expect(screen.getByText(/dispatches up to three pentesters/)).toBeVisible();
+    expect(screen.getByText(/specialist budget limits pentesters and Finding Validators/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Create attack and run" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Create attack and run" }));
     await waitFor(() => expect(created).toHaveBeenCalledOnce());

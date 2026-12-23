@@ -190,6 +190,18 @@ class NativeSessionWorker:
                     status = item.kind.removeprefix("turn_")
                     if tool_interruption_requested:
                         status = "failed"
+                    if item.kind == "turn_failed" and not tool_interruption_requested:
+                        reason = item.payload.get("error")
+                        turn = item.payload.get("turn")
+                        if not isinstance(reason, str) and isinstance(turn, dict):
+                            provider_error = turn.get("error")
+                            if isinstance(provider_error, dict):
+                                reason = provider_error.get("message") or provider_error.get("code")
+                            elif isinstance(provider_error, str):
+                                reason = provider_error
+                        detail = reason[:500] if isinstance(reason, str) and reason else "no diagnostic supplied"
+                        await self._emit("runtime_error", turn_id=turn_id,
+                                         payload={"error": f"Codex turn failed: {detail}"})
                     await self._emit("actor_finished", turn_id=turn_id,
                                      payload={"status": status, "command_id": command.command_id,
                                               "provider_turn_id": item.provider_turn_id})

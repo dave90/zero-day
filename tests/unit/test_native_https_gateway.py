@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 from zero.container.native_egress import GatewayEndpoint, ScopeGateway
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md
 
 
 ORIGIN = Origin("https", "allowed.test", 443)

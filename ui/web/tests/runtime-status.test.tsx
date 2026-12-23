@@ -73,12 +73,11 @@ describe("assessment progress", () => {
       <RuntimeProgress
         state={state}
         connected
-        lastEventAt={Date.now() / 1000}
       />,
     );
-    expect(screen.getByRole("status")).toHaveTextContent("Goal finished");
-    expect(screen.getByText(/runtime remains open/)).toBeVisible();
-    expect(document.querySelector(".working-dot")).toBeNull();
+    expect(runtimeStatus(state).label).toBe("Goal finished");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(document.querySelector(".runtime-progress-dot")).toBeNull();
   });
 
   it("keeps background validation visible after the main goal goes idle", () => {
@@ -99,26 +98,22 @@ describe("assessment progress", () => {
     expect(runtimeStatus(state).running).toBe(false);
   });
 
-  it("explains a quiet active run without falsely declaring it complete or stalled", () => {
+  it("shows three running dots while the assessment is active", () => {
     render(
       <RuntimeProgress
         state={running()}
         connected
-        lastEventAt={Date.now() / 1000 - 310}
       />,
     );
-    expect(screen.getByText("Last activity 5m ago")).toBeVisible();
-    expect(
-      screen.getByText(/runtime has not reported completion/),
-    ).toBeVisible();
     expect(screen.getByRole("status")).toHaveTextContent("Assessment running");
+    expect(document.querySelectorAll(".runtime-progress-dot")).toHaveLength(3);
   });
 
-  it("distinguishes lost live updates from completion and expires animation on terminal states", () => {
+  it("labels lost updates and removes the indicator on terminal states", () => {
     const { rerender } = render(
       <RuntimeProgress state={running()} connected={false} />,
     );
-    expect(screen.getByText(/Live updates disconnected/)).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(/Live updates disconnected/);
     for (const lifecycle of ["closed", "interrupted", "failed"]) {
       rerender(
         <RuntimeProgress
@@ -126,8 +121,8 @@ describe("assessment progress", () => {
           connected={false}
         />,
       );
-      expect(document.querySelector(".working-dot")).toBeNull();
-      expect(screen.getByRole("status")).not.toHaveTextContent("Goal finished");
+      expect(document.querySelector(".runtime-progress-dot")).toBeNull();
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
     }
   });
 });

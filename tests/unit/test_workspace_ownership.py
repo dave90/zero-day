@@ -11,13 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from zero.orchestrator import ownership
-from zero.orchestrator.ownership import WorkspaceOwnership
+from zero.runtime import ownership
+from zero.runtime.ownership import WorkspaceOwnership
 
 ATTEMPT = """
 import sys
 from pathlib import Path
-from zero.orchestrator.ownership import WorkspaceOwnership
+from zero.runtime.ownership import WorkspaceOwnership
 try:
     with WorkspaceOwnership(Path(sys.argv[1])):
         pass
@@ -48,7 +48,7 @@ def test_process_loss_releases_lock_without_removing_file(tmp_path):
     code = """
 import sys
 from pathlib import Path
-from zero.orchestrator.ownership import WorkspaceOwnership
+from zero.runtime.ownership import WorkspaceOwnership
 with WorkspaceOwnership(Path(sys.argv[1])):
     print("locked", flush=True)
     sys.stdin.readline()

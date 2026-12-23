@@ -5,24 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "zero"
 version = "0.1.0"
-description = "Autonomous agent system for web-app pentesting (Phase 1)."
+description = "Native Codex web application assessment runtime."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 dependencies = [
     "click>=8.1",
-    "rich>=13.7",
-    "prompt_toolkit>=3.0.43",
-    "httpx>=0.27",
     "pydantic>=2.6",
-    "jsonschema>=4.21",
-    "trafilatura>=1.8",
-    "ddgs>=6.0",
-    "lxml>=5.0",
     "pyyaml>=6.0",
-    "mcp>=1.2",
-    "uvicorn>=0.27",
-    "starlette>=0.36",
     "cryptography>=48.0",
 ]
 
@@ -31,6 +21,8 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "ruff>=0.4",
+    "httpx>=0.27",
+    "mcp>=1.2",
 ]
 
 [dependency-groups]
@@ -38,6 +30,8 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "ruff>=0.4",
+    "httpx>=0.27",
+    "mcp>=1.2",
 ]
 
 [project.scripts]
@@ -60,6 +54,7 @@ markers = [
     "ui_live: opt-in live web product matrix (Codex/Gruyere)",
     "live: real token-spending run against a live LLM. Opt-in: `pytest -m live`.",
     "docker: tests that require a running Docker daemon and the built `zero-sandbox` image",
+    "native_feasibility: opt-in Docker/provider boundary probes for the planned native runtime",
     "live_claude: tests that shell out to the real `claude` CLI (slow, costs tokens, needs auth)",
     "live_codex: tests that shell out to the real `codex` CLI (slow, costs tokens, needs auth)",
     "gruyere: live full-stack run against Google Gruyere (slow, costs tokens, needs docker + codex)",

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from zero.findings.schema import Finding, FindingRecord
-from zero.orchestrator.frozen_scope import FrozenScope, Origin, PathScope, ScopePolicy
+from zero.runtime.frozen_scope import FrozenScope, Origin, PathScope, ScopePolicy
 from zero.runtime.native_validation_flow import parse_native_validation, validator_prompt
 
 
@@ -39,6 +39,8 @@ def test_validator_prompt_places_optional_cwe_inside_validation():
     assert "GET /orders/1" in prompt
     assert "relative candidate endpoint" in prompt
     assert "Do not substitute localhost, 127.0.0.1, or about:blank" in prompt
+    assert "observing existing executable content alone does not establish exploitability" in prompt
+    assert "return pending and name the missing prerequisite" in prompt
 
 
 def test_validator_prompt_preserves_path_scope_and_excluded_origin_guidance():

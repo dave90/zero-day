@@ -81,9 +81,11 @@ def main() -> None:
     os.chdir(paths.artifacts)
     os.environ["HOME"] = "/home/zero-browser"
     os.environ["XDG_CACHE_HOME"] = "/home/zero-browser/.cache"
-    os.execv(str(MCP_EXECUTABLE), browser_mcp_command(
+    command = browser_mcp_command(
         paths, proxy_server=os.environ.get("PLAYWRIGHT_MCP_PROXY_SERVER"),
-    ))
+    )
+    os.execv("/usr/bin/python3", ["/usr/bin/python3", "-m",
+                                  "zero.container.browser_review_proxy", *command])
 
 
 if __name__ == "__main__":

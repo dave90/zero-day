@@ -13,7 +13,7 @@ TERMINAL = {"closed", "failed", "interrupted"}
 NATIVE_EVENT_KINDS = {
     "activity_line", "actor_snapshot", "agent_text_delta", "agent_text_end", "native_review",
     "native_provider_tool_observation", "runtime_error", "turn_cancelled",
-    "session_end", "runtime_state",
+    "session_end", "runtime_state", "swarm_board",
 }
 
 
@@ -30,6 +30,9 @@ def blank_state() -> dict:
         "actors": {},
         "tools": {},
         "native_activity": [],
+        "swarm_board": None,
+        "swarm_history": [],
+        "swarm_history_truncated": False,
         "interactions": {},
         "effective": {},
         "phase": "",
@@ -47,6 +50,9 @@ def project(state: dict, event: dict) -> dict:
     if kind == "user_text" or not state["run_id"]:
         state["run_id"] = event["run_id"]
     if kind == "runtime_state":
+        if p.get("lifecycle") == "starting":
+            state["error"] = ""
+            state["warning"] = ""
         for key in ("lifecycle", "activity"):
             if p.get(key):
                 state[key] = p[key]
@@ -110,6 +116,17 @@ def project(state: dict, event: dict) -> dict:
         state["phase"] = p.get("phase", "")
     elif kind == "finding" and p.get("finding_id"):
         state["findings"][p["finding_id"]] = p
+    elif kind == "swarm_board" and isinstance(p.get("board"), dict):
+        state["swarm_board"] = p["board"]
+        history = state.setdefault("swarm_history", [])
+        history.append({
+            "operation": p.get("operation", ""),
+            "detail": p.get("detail", {}),
+            "timestamp": event["timestamp"],
+        })
+        if len(history) > 200:
+            state["swarm_history_truncated"] = True
+            state["swarm_history"] = history[-200:]
     elif kind == "runtime_error":
         state["error"] = p["error"]
     elif kind == "runtime_warning":
@@ -466,5 +483,36 @@ class Store:
         with self._db_lock, self.db:
             session = self.session(sid)
             session.pop("snapshot")
+            snapshots = session.get("history_snapshots", [])
+            if not any(item["path"] == relative for item in snapshots):
+                snapshots.append({
+                    "path": relative,
+                    "resume_generation": session.get("resume_generation", 0),
+                })
+            session["history_snapshots"] = snapshots
             session["history_path"] = relative
             self.db.execute("UPDATE sessions SET data=? WHERE id=?", (json.dumps(session), sid))
+
+    def has_current_seal(self, session: dict) -> bool:
+        """Only an existing archive for this resume generation completes recovery."""
+        generation = session.get("resume_generation", 0)
+        if type(generation) is not int or not 0 <= generation <= 100:
+            return False
+        name = session["id"] if generation == 0 else f"{session['id']}-resume-{generation}"
+        relative = (Path("engagements") / session["engagement_id"]
+                    / "history" / name).as_posix()
+        if session.get("history_path") != relative:
+            return False
+        snapshots = session.get("history_snapshots", [])
+        if not isinstance(snapshots, list):
+            return False
+        recorded = any(
+            isinstance(item, dict) and item.get("path") == relative
+            and item.get("resume_generation") == generation
+            for item in snapshots
+        )
+        if not recorded and not (generation == 0 and not snapshots):
+            return False
+        history = self.root / "engagements" / session["engagement_id"] / "history"
+        archive = history / name
+        return not history.is_symlink() and not archive.is_symlink() and archive.is_dir()

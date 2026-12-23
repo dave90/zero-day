@@ -10,16 +10,21 @@ from zero_web.config import RunConfig, SCHEMA, command_for, validate_config
 
 def test_native_defaults_and_cli_command_match_runtime():
     cfg = RunConfig().model_dump()
-    assert len(SCHEMA) == 12
+    assert len(SCHEMA) == 17
     assert cfg["execution_mode"] == "c"
     assert cfg["model"] == ""
-    assert cfg["max_subagents"] == 3
-    assert cfg["max_total_subagents"] == 9
+    assert cfg["native_lead_max_turns"] == 50
+    assert cfg["native_pentester_max_turns"] == 50
+    assert cfg["native_validator_max_turns"] == 50
+    assert cfg["max_subagents"] == 100
+    assert cfg["max_total_subagents"] == 500
+    assert (cfg["native_swarm_max_workers"], cfg["native_swarm_children_per_task"],
+            cfg["native_swarm_task_attempts"]) == (20, 10, 5)
     args = shlex.split(command_for(cfg))
     assert args[:4] == ["uv", "run", "zero", "run"]
-    assert args[args.index("--max-pentesters") + 1] == "3"
-    assert args[args.index("--max-validations") + 1] == "6"
-    assert args[args.index("--max-concurrent") + 1] == "3"
+    assert args[args.index("--max-pentesters") + 1] == "166"
+    assert args[args.index("--max-validations") + 1] == "334"
+    assert args[args.index("--max-concurrent") + 1] == "100"
     assert args[args.index("--target-route") + 1] == "ORIGIN=IP:PORT"
     assert "--backend" not in args
     assert "--daybreak-blue" not in args
@@ -36,9 +41,9 @@ def test_native_defaults_and_cli_command_match_runtime():
     {"native_pentester_max_turns": 101},
     {"native_validator_max_turns": True},
     {"max_subagents": 0},
-    {"max_subagents": 4},
+    {"max_subagents": 101},
     {"max_total_subagents": 0},
-    {"max_total_subagents": 10},
+    {"max_total_subagents": 501},
     {"llm_timeout": 0},
     {"container_image": ""},
     {"native_daybreak_blue": True},

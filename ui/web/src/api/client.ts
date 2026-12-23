@@ -54,13 +54,19 @@ export const action = <T = Record<string, unknown>>(
     ...body,
     idempotency_key: key(),
   });
-export const resource = (eid: string, name: string, sid?: string) =>
-  `/engagements/${eid}/${name}${sid ? "?session_id=" + sid : ""}`;
-export function download(eid: string, aid: string, sid?: string) {
+export const resource = (eid: string, name: string, sid?: string, historySnapshot?: string) => {
+  const params = new URLSearchParams();
+  if (sid) params.set("session_id", sid);
+  if (historySnapshot) params.set("history_snapshot", historySnapshot);
+  const query = params.toString();
+  return `/engagements/${eid}/${name}${query ? "?" + query : ""}`;
+};
+export function download(eid: string, aid: string, sid?: string, historySnapshot?: string) {
+  const url = resource(eid, `artifacts/${aid}`, sid, historySnapshot);
   return (
     BASE +
-    resource(eid, `artifacts/${aid}`, sid) +
-    (sid ? "&" : "?") +
+    url +
+    (url.includes("?") ? "&" : "?") +
     "download=1"
   );
 }

@@ -4,7 +4,7 @@ import asyncio
 import shutil
 import threading
 
-from zero.orchestrator.ownership import WorkspaceOwnership
+from zero.runtime.ownership import WorkspaceOwnership
 from zero_web.config import RunConfig
 
 from test_service import API, create
@@ -19,11 +19,11 @@ async def test_new_attack_persists_schema_budget_defaults(client):
     assert response.status_code == 200
     schema = response.json()
     expected = {
-        "native_lead_max_turns": 1,
-        "native_pentester_max_turns": 1,
-        "native_validator_max_turns": 1,
-        "max_subagents": 3,
-        "max_total_subagents": 9,
+        "native_lead_max_turns": 50,
+        "native_pentester_max_turns": 50,
+        "native_validator_max_turns": 50,
+        "max_subagents": 100,
+        "max_total_subagents": 500,
     }
     field_defaults = {field["key"]: field["default"] for field in schema["fields"]}
     attack = await create(client, config=schema["defaults"])

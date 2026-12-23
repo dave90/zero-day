@@ -10,16 +10,18 @@ import {
 import { api } from "../api/client";
 import type { Config, Schema, ConfigField } from "../api/types";
 import { currentConfig } from "../api/config";
-import { ModelSelect } from "../components/ModelSelect";
-import { daybreakConfig } from "../components/NativeRunSelector";
+import { ModelSelect, modelConfig } from "../components/ModelSelect";
+import { NativeRunSelector, nativeRunError } from "../components/NativeRunSelector";
+import { SwarmAgentSettings, swarmAgentLimits } from "../components/SwarmAgentSettings";
 import { Dialog, ErrorBox, Loading } from "../components/common";
 const GROUPS: Record<string, string[]> = {
-  Execution: ["goal", "execution_mode"],
+  Execution: ["goal"],
   "Scope & context": ["files_root"],
   "Agents & budgets": ["max_subagents", "max_total_subagents", "llm_timeout"],
   "Codex turn budgets": [
-    "native_daybreak_blue", "native_lead_max_turns",
+    "native_lead_max_turns",
     "native_pentester_max_turns", "native_validator_max_turns",
+    "native_swarm_lead_max_turns", "native_swarm_worker_max_turns",
   ],
   Model: ["model"],
   Sandbox: ["container_image"],
@@ -27,7 +29,7 @@ const GROUPS: Record<string, string[]> = {
 export function preset(c: Config, mode: string): Config {
   return {
     ...c,
-    execution_mode: mode === "single" ? "a" : "c",
+    execution_mode: mode === "single" ? "a" : mode === "swarm" ? "swarm" : "c",
   };
 }
 export function ModeCards({
@@ -37,7 +39,9 @@ export function ModeCards({
   config: Config;
   onChange: (c: Config) => void;
 }) {
-  const selected = config.execution_mode === "a" ? "single" : "orchestrated";
+  const selected = config.execution_mode === "a" ? "single" :
+    config.execution_mode === "swarm" ? "swarm" : "orchestrated";
+  const swarm = swarmAgentLimits(config);
   return (
     <div className="mode-grid">
       {[
@@ -45,6 +49,14 @@ export function ModeCards({
           id: "orchestrated",
           title: "Orchestrated",
           text: "One lead. Focused specialists.",
+          Icon: Layers,
+        },
+        {
+          id: "swarm",
+          title: "Swarm",
+          text: selected === "swarm"
+            ? `Up to ${swarm.workers} workers at once · ${swarm.childrenPerTask} Pentesters per task`
+            : "One plan. Concurrent workers. Independent task review.",
           Icon: Layers,
         },
         {
@@ -72,13 +84,15 @@ export function ModeCards({
 }
 export function ConfigSheet({
   initial,
+  initialRoutes = [],
   onClose,
   onSave,
   running = false,
 }: {
   initial: Config;
+  initialRoutes?: string[];
   onClose: () => void;
-  onSave: (cfg: Config) => Promise<void>;
+  onSave: (cfg: Config, routes: string[]) => Promise<void>;
   running?: boolean;
 }) {
   const { data: schema } = useQuery({
@@ -86,6 +100,7 @@ export function ConfigSheet({
     queryFn: () => api<Schema>("/config-schema"),
   });
   const [config, setConfig] = useState<Config>(initial),
+    [routes, setRoutes] = useState(initialRoutes.join("\n")),
     [group, setGroup] = useState("Execution"),
     [error, setError] = useState(""),
     [command, setCommand] = useState(""),
@@ -117,14 +132,14 @@ export function ConfigSheet({
   }, [config]);
   const applyConfig = setConfig;
   const update = (f: ConfigField, value: Config[string]) =>
-    applyConfig(f.key === "native_daybreak_blue"
-      ? daybreakConfig(config, !!value)
-      : { ...config, [f.key]: value });
+    applyConfig({ ...config, [f.key]: value });
   async function save() {
     setSaving(true);
     try {
       await api("/config/validate", "POST", config);
-      await onSave(config);
+      const routeError = nativeRunError(config, routes);
+      if (routeError) throw new Error(routeError);
+      await onSave(config, routes.split(/\r?\n/).map((route) => route.trim()).filter(Boolean));
       onClose();
     } catch (e) {
       setError((e as Error).message);
@@ -160,17 +175,26 @@ export function ConfigSheet({
               <SlidersHorizontal size={17} />
               <h3>{group}</h3>
             </div>
-            {group === "Execution" && (
+            {group === "Execution" && <>
               <ModeCards config={config} onChange={applyConfig} />
-            )}
-            {group === "Scope & context" && (
+              {config.execution_mode === "swarm" && (
+                <SwarmAgentSettings config={config} schema={schema}
+                  onChange={applyConfig} idPrefix="config" />
+              )}
+            </>}
+            {group === "Scope & context" && <>
               <p className="notice">
                 The zero-scope block in pentest.md sets the frozen target boundary.
               </p>
-            )}
+              <NativeRunSelector id="config-target" routes={routes}
+                onRoutesChange={setRoutes} config={config} />
+            </>}
             {group === "Agents & budgets" && (
               <p className="notice">
-                Actor caps bound concurrent work. The model timeout bounds each turn.
+                Concurrent actors limits containers running at once. The total
+                specialist budget caps pentesters and Finding Validators in
+                Orchestrated mode. In Swarm, it caps Finding Validators.
+                The timeout bounds each actor turn.
               </p>
             )}
             {group === "Model" && (
@@ -178,19 +202,23 @@ export function ConfigSheet({
                 The selected Codex model applies to every actor in the next session.
               </p>
             )}
-            {GROUPS[group].map((k) => {
+            {GROUPS[group].filter((key) => group !== "Codex turn budgets" ||
+              (config.execution_mode === "swarm"
+                ? key !== "native_lead_max_turns"
+                : !key.startsWith("native_swarm_"))).map((k) => {
               const f = schema.fields.find((f) => f.key === k)!;
               const value = config[k];
               return (
                 <div className="config-field" key={k}>
                   <div className="field-label">
                     <label htmlFor={"config-" + k}>{f.label}</label>
-                    <code>{f.flag}</code>
+                    {f.flag && <code>{f.flag}</code>}
                   </div>
                   {k === "model" ? (
                     <ModelSelect
                       value={String(value ?? "")}
-                      onChange={(value) => update(f, value)}
+                      daybreakBlue={!!config.native_daybreak_blue}
+                      onChange={(choice) => applyConfig(modelConfig(config, choice))}
                     />
                   ) : f.type === "boolean" ? (
                     <label className="toggle-row">
@@ -218,8 +246,10 @@ export function ConfigSheet({
                     <input
                       id={"config-" + k}
                       type={f.type === "number" ? "number" : "text"}
-                      min={k.startsWith("native_") ? 1 : undefined}
-                      max={k.startsWith("native_") ? 100 : undefined}
+                      min={k === "native_swarm_children_per_task" ? 0 : 1}
+                      max={k === "max_subagents" ? 100
+                        : k === "max_total_subagents" ? 500
+                        : k.startsWith("native_") ? 100 : undefined}
                       step={1}
                       value={
                         String(value ?? "")

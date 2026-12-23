@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import stat
 from dataclasses import replace
 from pathlib import Path
@@ -11,13 +12,19 @@ from click.testing import CliRunner
 
 from zero.cli import main
 from zero.container.native_egress import GatewayEndpoint
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md, parse_scope
 from zero.runtime.native_cli import (
     NativeCLIError, NativeRunReport, NativeRunSettings, parse_target_routes,
-    resolve_codex_provider_routes, run_native_codex,
+    read_swarm_manifest, resolve_codex_provider_routes, resolve_public_target_routes,
+    run_native_codex,
 )
 from zero.runtime.native_orchestrated_flow import NativeOrchestratedResult, NativePentesterTurn
 from zero.runtime.native_single_flow import NativeSingleFlowResult
+from zero.runtime.journal import RuntimeJournal
+from zero.runtime.native_swarm_board import NativeSwarmBoard
+from zero.runtime.native_swarm_flow import NativeSwarmResult
+
+from tests.unit.test_native_swarm_board import plan
 
 
 @pytest.fixture(autouse=True)
@@ -46,6 +53,31 @@ def test_provider_dns_is_pinned_once_and_rejects_private_answers(monkeypatch):
     monkeypatch.setattr("zero.runtime.native_cli.socket.getaddrinfo", rebound)
     with pytest.raises(NativeCLIError, match="non-public"):
         resolve_codex_provider_routes()
+
+
+def test_public_target_routes_pin_scope_origin_and_reject_private_dns(monkeypatch):
+    scope = parse_scope(
+        '```zero-scope\n{"version":2,"allow":[{"origin":'
+        '"https://google-gruyere.appspot.com:443","path_prefix":"/instance/"}],'
+        '"exclude":[]}\n```'
+    )
+
+    def public(host, port, *, type):
+        assert host == "google-gruyere.appspot.com" and port == 443 and type != 0
+        return [(None, None, None, None, ("8.8.8.8", port))]
+
+    monkeypatch.setattr("zero.runtime.native_cli.socket.getaddrinfo", public)
+    assert resolve_public_target_routes(scope) == (
+        "https://google-gruyere.appspot.com:443=8.8.8.8:443",
+    )
+
+    def mixed(_host, port, *, type):
+        return [(None, None, None, None, ("8.8.8.8", port)),
+                (None, None, None, None, ("127.0.0.1", port))]
+
+    monkeypatch.setattr("zero.runtime.native_cli.socket.getaddrinfo", mixed)
+    with pytest.raises(NativeCLIError, match="non-public"):
+        resolve_public_target_routes(scope)
 
 
 def _engagement(tmp_path: Path, *, version: int = 1, scheme: str = "http") -> Path:
@@ -86,6 +118,40 @@ def test_target_routes_require_exact_pinned_coverage(tmp_path):
     ):
         with pytest.raises(NativeCLIError, match="ORIGIN=IP:PORT"):
             parse_target_routes(scope, (invalid,))
+
+
+def test_swarm_resume_rejects_journal_symlink(tmp_path):
+    path = tmp_path / "run-1.sqlite3"
+    path.write_bytes(b"fixture")
+    redirected = tmp_path / "redirect.sqlite3"
+    redirected.symlink_to(path)
+    with pytest.raises(NativeCLIError, match="regular file"):
+        read_swarm_manifest(redirected)
+
+
+def test_cli_reads_swarm_board_summary_and_task_details(tmp_path):
+    journal_path = tmp_path / "native-test.sqlite3"
+    (tmp_path / "swarm-run.json").write_text(json.dumps({
+        "version": 1, "execution_mode": "swarm", "run_id": "native-test",
+        "scope_digest": "a" * 64, "run_roots": [],
+    }))
+    with RuntimeJournal(journal_path) as journal:
+        board = NativeSwarmBoard(journal, "native-test", "a" * 64)
+        board.propose_plan(plan(), source="lead")
+        board.record_plan_review(1, "plan-reviewer-1", approved=True,
+                                 feedback="Coverage is mapped")
+        board.approve_plan(1, operator_id="operator")
+        board.assign("read", "worker-1", lease_seconds=60)
+    summary = CliRunner().invoke(main, ["board", "--journal", str(journal_path)])
+    assert summary.exit_code == 0
+    assert json.loads(summary.output)["areas"][0]["incomplete_tasks"] == 1
+    detail = CliRunner().invoke(main, [
+        "board", "--journal", str(journal_path), "--task", "read",
+    ])
+    assert detail.exit_code == 0
+    result = json.loads(detail.output)
+    assert result["task"]["assigned_worker"] == "worker-1"
+    assert [item["operation"] for item in result["history"]] == ["task_assigned"]
 
 
 @pytest.mark.parametrize("version", [1, 2])
@@ -205,10 +271,7 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
     assert report.journal_path.parent.stat().st_mode & 0o777 == 0o700
     assert captured["ready"] == (
         "studio-run-01", report.journal_path,
-        {"lead": "native-fixture-lead",
-         "finding-validator-1": "native-fixture-finding-validator-1",
-         "finding-validator-2": "native-fixture-finding-validator-2",
-         "finding-validator-3": "native-fixture-finding-validator-3"},
+        {"lead": "native-fixture-lead"},
     )
     assert captured["cancelled"] is True
     assert captured["reviewer_actor"].startswith("command-validator-")
@@ -295,16 +358,74 @@ async def test_orchestrated_command_wires_bounded_actors_and_studio_readiness(
     assert captured["manager"]["max_total_actors"] == 4
     assert captured["flow"]["max_pentesters"] == 2
     assert captured["flow"]["max_validations"] == 1
+    assert "operator_messages" not in captured["flow"]
     assert captured["ready"] == (
         "studio-orchestrated-01",
-        {"lead": "native-fixture-lead",
-         "pentester-1": "native-fixture-pentester-1",
-         "pentester-2": "native-fixture-pentester-2",
-         "finding-validator-1": "native-fixture-finding-validator-1"},
+        {"lead": "native-fixture-lead"},
     )
     assert captured["goal"] == settings.goal
     assert captured["cancelled"] is True
     assert closed == ["manager", "reviewer"]
+
+
+async def test_swarm_command_routes_operator_messages_to_swarm_flow(tmp_path, monkeypatch):
+    captured = {}
+    messages: asyncio.Queue[str] = asyncio.Queue()
+
+    async def reply(_text: str) -> None:
+        pass
+
+    async def checkpoint(_request: dict) -> dict[str, str]:
+        return {"decision": "approve"}
+
+    settings = replace(
+        _settings(tmp_path), execution_mode="swarm", max_concurrent=2,
+        operator_messages=messages, operator_reply=reply,
+    )
+
+    class Transport:
+        @classmethod
+        async def start(cls, _cwd, *, env):
+            return object()
+
+    class Session:
+        def __init__(self, _transport, **kwargs):
+            self.actor_id = kwargs["actor_id"]
+
+        async def aclose(self):
+            pass
+
+    class Manager:
+        def __init__(self, _journal, _engagement, _run_root, **kwargs):
+            captured["manager"] = kwargs
+
+        def planned_session_id(self, actor_id):
+            return "native-fixture-" + actor_id
+
+        async def close(self):
+            pass
+
+    class Flow:
+        def __init__(self, _manager, _board, **kwargs):
+            captured["flow"] = kwargs
+
+        def request_cancel(self):
+            pass
+
+        async def run(self, _goal):
+            return NativeSwarmResult("complete", "completed", {"areas": []})
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport", Transport)
+    monkeypatch.setattr("zero.runtime.native_cli.CodexAppServerSession", Session)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeActorManager", Manager)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeSwarmFlow", Flow)
+    monkeypatch.setattr("zero.runtime.native_cli.shutil.which", lambda _name: "/fixture/bin")
+    report = await run_native_codex(settings, plan_checkpoint=checkpoint)
+    assert report.result.outcome == "complete"
+    assert captured["flow"]["operator_messages"] is messages
+    assert captured["flow"]["operator_reply"] is reply
+    assert captured["flow"]["checkpoint"] is checkpoint
+    assert captured["manager"]["max_concurrent"] == 2
 
 
 async def test_native_command_closes_manager_and_reviewer_after_flow_error(tmp_path, monkeypatch):
@@ -380,7 +501,7 @@ async def test_orchestrated_preflight_rejects_invalid_mode_and_limits_before_mod
     for invalid, reason in (
         (replace(settings, execution_mode="unknown"), "execution mode"),
         (replace(settings, execution_mode="c", max_pentesters=-1), "counts"),
-        (replace(settings, execution_mode="c", max_pentesters=101), "counts"),
+        (replace(settings, execution_mode="c", max_pentesters=501), "counts"),
         (replace(settings, execution_mode="c", max_concurrent=0), "counts"),
         (replace(settings, execution_mode="c", max_concurrent=101), "counts"),
     ):
@@ -442,6 +563,40 @@ def test_native_cli_reports_a_failed_flow_without_claiming_findings(tmp_path, mo
     assert "Outcome: failed" in result.output
     assert "Docker startup failed" in result.output
     assert "Finding:" not in result.output
+
+
+def test_swarm_cli_requires_interactive_exact_plan_checkpoint(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    captured = {}
+
+    async def fake_run(value, *, operator, plan_checkpoint):
+        captured["settings"] = value
+        assert operator is not None
+        answer = await plan_checkpoint({
+            "revision": 2, "plan": {"goal": value.goal, "epics": [], "tasks": []},
+            "previous_plan": {"goal": value.goal, "epics": [], "tasks": []},
+            "review_feedback": "Coverage mapped",
+        })
+        captured["answer"] = answer
+        return NativeRunReport(
+            "native-test", tmp_path / "journal.sqlite3", "a" * 64,
+            NativeSwarmResult("complete", "completed", {"areas": []}),
+        )
+
+    monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
+    result = CliRunner().invoke(main, [
+        "run", "--execution-mode", "swarm", "--goal", settings.goal,
+        "--engagement-dir", str(settings.engagement_dir),
+        "--run-root", str(settings.run_root),
+        "--target-route", settings.target_routes[0],
+        "--swarm-worker-max-turns", "3",
+    ], input="approve\n")
+    assert result.exit_code == 0, result.output
+    assert "Swarm plan revision 2" in result.output
+    assert "Planning review: Coverage mapped" in result.output
+    assert "Outcome: complete" in result.output
+    assert captured["answer"] == {"decision": "approve", "feedback": ""}
+    assert captured["settings"].swarm_worker_max_turns == 3
 
 
 def test_native_cli_explicit_mode_c_reports_pentester_status(tmp_path, monkeypatch):

@@ -24,7 +24,7 @@ import pytest
 from zero.container.browser import browser_mcp_command, browser_paths
 from zero.container.native_egress import DockerExecEgressRelay, GatewayEndpoint, ScopeGateway
 from zero.llm.agent_session import AgentEvent, AgentSession
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md
 from zero.runtime.codex_review_setup import CodexReviewHookSettings
 from zero.runtime.command_review import (
     CommandReviewService,

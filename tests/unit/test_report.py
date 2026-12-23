@@ -34,3 +34,16 @@ def test_report_empty(tmp_path: Path):
     # The clean-report sections are always present.
     assert "## Tested & rejected" in text
     assert "## Tested but didn't work" in text
+
+
+def test_report_marks_missing_cvss_vector_unscored(tmp_path: Path):
+    store = FindingsStore(tmp_path)
+    finding = Finding(title="Example", summary="...", endpoint="/example",
+                      method="GET", cwe="CWE-79", evidence="...")
+    validation = Validation(verdict="confirmed", rationale="r", reproducer="repro")
+    record = FindingRecord(id=new_finding_id(), finding=finding,
+                           validation=validation, dedup_hash=dedup_hash(finding))
+    store.promote(record, "confirmed")
+    text = write_report(store, tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "- CVSS 4.0: Unscored" in text
+    assert "- CVSS 4.0: 0.0" not in text

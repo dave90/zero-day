@@ -4,13 +4,17 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
+import time
 import uuid
 from pathlib import Path
 
-from zero.llm.codex_cli import codex_model
-from zero.orchestrator.ownership import WorkspaceOwnership
-from zero.runtime.command_review import ActionProposal, ReviewVerdict
+from zero.runtime.codex_model import codex_model
+from zero.runtime.ownership import WorkspaceOwnership
+from zero.runtime.command_review import (
+    OPERATOR_REVIEW_TIMEOUT_SECONDS, ActionProposal, ReviewVerdict,
+)
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_cli import NativeRunSettings, run_native_codex
 from zero_web.native_plan import native_studio_plan
@@ -44,6 +48,15 @@ async def main() -> int:
     actor_sessions: dict[str, str] = {}
     acknowledged = False
     operator_questions: dict[str, tuple[str, asyncio.Future[bool]]] = {}
+    plan_questions: dict[str, tuple[int, asyncio.Future[dict[str, str]]]] = {}
+    operator_messages: asyncio.Queue[str] = asyncio.Queue(maxsize=20)
+
+    async def operator_reply(text: str) -> None:
+        message_id = uuid.uuid4().hex
+        send({"type": "event", "run_id": run_id, "message_id": message_id,
+              "payload": {"kind": "agent_text_delta", "actor_id": "lead", "text": text}})
+        send({"type": "event", "run_id": run_id, "message_id": message_id,
+              "payload": {"kind": "agent_text_end", "actor_id": "lead"}})
 
     async def on_ready(actual_run_id: str, path: Path, actors: dict[str, str]) -> None:
         nonlocal journal_path, actor_sessions
@@ -64,13 +77,14 @@ async def main() -> int:
         operator_questions[request_id] = (proposal.call_id, reply)
         send({"type": "event", "run_id": run_id, "payload": {
             "kind": "ask_user", "ask_id": request_id, "actor_id": proposal.actor_id,
-            "question": "The Command Validator could not classify this native action. "
+            "question": "This action needs operator review. "
                         "Approve only the exact action shown below?",
             "options": ["Deny action", "Approve this action"], "free_form": False,
             "blocking": True, "tool": proposal.tool, "args": proposal.arguments,
             "call_id": proposal.call_id, "cwd": proposal.cwd,
             "scope_digest": proposal.scope_digest, "reason": verdict.reason,
             "execution_location": "container",
+            "expires_at": time.time() + OPERATOR_REVIEW_TIMEOUT_SECONDS,
         }})
         try:
             return await reply
@@ -80,10 +94,34 @@ async def main() -> int:
                 "kind": "interaction_resolved", "request_id": request_id,
             }})
 
+    async def review_plan(request: dict) -> dict[str, str]:
+        if cancel.is_set():
+            return {"decision": "abort", "feedback": "Run cancelled"}
+        request_id = uuid.uuid4().hex
+        revision = request["revision"]
+        reply: asyncio.Future[dict[str, str]] = asyncio.get_running_loop().create_future()
+        plan_questions[request_id] = (revision, reply)
+        send({"type": "event", "run_id": run_id, "payload": {
+            "kind": "plan_checkpoint", "request_id": request_id,
+            "actor_id": "lead", "revision": revision,
+            "plan": request["plan"], "previous_plan": request["previous_plan"],
+            "review_feedback": request["review_feedback"],
+        }})
+        try:
+            return await reply
+        finally:
+            plan_questions.pop(request_id, None)
+            send({"type": "event", "run_id": run_id, "payload": {
+                "kind": "interaction_resolved", "request_id": request_id,
+            }})
+
     def deny_pending_questions() -> None:
         for _call_id, reply in operator_questions.values():
             if not reply.done():
                 reply.set_result(False)
+        for _revision, reply in plan_questions.values():
+            if not reply.done():
+                reply.set_result({"decision": "abort", "feedback": "Run cancelled"})
 
     async def watch_parent() -> None:
         while not cancel.is_set():
@@ -120,8 +158,40 @@ async def main() -> int:
                             raise ValueError("Native operator question expired or answer is invalid")
                         pending[1].set_result(body["answer"] == "Approve this action")
                         result = {"answered": True}
+                    elif action == "plan":
+                        body = req.get("body")
+                        if not isinstance(body, dict):
+                            raise ValueError("Native plan answer is malformed")
+                        pending_plan = plan_questions.get(body.get("request_id"))
+                        if (pending_plan is None or pending_plan[1].done()
+                                or body.get("revision") != pending_plan[0]
+                                or body.get("decision") not in {"approve", "revise", "abort"}
+                                or not isinstance(body.get("feedback", ""), str)
+                                or (body["decision"] == "revise"
+                                    and not body.get("feedback", "").strip())):
+                            raise ValueError("Native plan checkpoint expired or answer is invalid")
+                        pending_plan[1].set_result({
+                            "decision": body["decision"],
+                            "feedback": body.get("feedback", ""),
+                        })
+                        result = {"answered": True}
                     elif action == "message":
-                        raise ValueError("Native runs are one-shot; start a new session")
+                        body = req.get("body")
+                        if (plan.execution_mode != "swarm" or cancel.is_set()
+                                or not isinstance(body, dict) or body.get("run_id") != run_id
+                                or not isinstance(body.get("text"), str)
+                                or not body["text"].strip() or len(body["text"]) > 8000
+                                or not isinstance(body.get("message_id"), str)
+                                or re.fullmatch(r"[0-9a-f]{32}", body["message_id"]) is None
+                                or operator_messages.full()):
+                            raise ValueError("Native Swarm message is invalid or the run ended")
+                        operator_messages.put_nowait(body["text"].strip())
+                        send({"type": "event", "run_id": run_id,
+                              "message_id": body["message_id"], "payload": {
+                                  "kind": "user_text", "actor_id": "operator",
+                                  "text": body["text"].strip(),
+                              }})
+                        result = {"outcome": "queued"}
                     else:
                         raise ValueError("Unsupported native session command")
                     send({"type": "ack", "command_id": req["command_id"], "result": result})
@@ -134,10 +204,24 @@ async def main() -> int:
             deny_pending_questions()
 
     plan = native_studio_plan(cfg)
+    resume_message = first.get("resume_message", "")
+    if not isinstance(resume_message, str) or len(resume_message) > 8000:
+        raise ValueError("Native resume message is invalid")
+    if resume_message.strip():
+        if plan.execution_mode != "swarm" or not first.get("resume_journal_path"):
+            raise ValueError("Resume guidance requires a saved Swarm board")
+        send({"type": "event", "run_id": run_id,
+              "message_id": uuid.uuid4().hex, "payload": {
+                  "kind": "user_text", "actor_id": "operator",
+                  "text": resume_message.strip(),
+              }})
     settings = NativeRunSettings(
         engagement_dir=Path.cwd(), run_root=run_root,
         auth_source=Path.home() / ".codex" / "auth.json",
         image=cfg["container_image"], goal=cfg["goal"],
+        continuation_context=first.get("continuation_context", ""),
+        findings_readout=first.get("findings_readout", False),
+        prior_findings=tuple(first.get("prior_findings", ())),
         model=codex_model(cfg.get("model")) or None,
         cyber_access_program="daybreakBlue" if cfg.get("native_daybreak_blue") else None,
         target_routes=tuple(first["target_routes"]),
@@ -148,9 +232,17 @@ async def main() -> int:
         lead_max_turns=plan.lead_max_turns,
         pentester_max_turns=plan.pentester_max_turns,
         validator_max_turns=plan.validator_max_turns,
+        max_workers=plan.max_workers,
+        max_children_per_task=plan.max_children_per_task,
+        max_task_attempts=plan.max_task_attempts,
+        swarm_worker_max_turns=plan.swarm_worker_max_turns,
         actor_timeout=60, turn_timeout=cfg["llm_timeout"],
         review_timeout=min(90, cfg["llm_timeout"]),
         run_id=run_id, on_ready=on_ready, cancel_event=cancel,
+        resume_journal_path=(Path(first["resume_journal_path"])
+                             if first.get("resume_journal_path") else None),
+        operator_messages=operator_messages if plan.execution_mode == "swarm" else None,
+        operator_reply=operator_reply if plan.execution_mode == "swarm" else None,
     )
     owner = WorkspaceOwnership(run_root.parent / f"{run_root.name}-owner")
     owner.__enter__()
@@ -158,9 +250,36 @@ async def main() -> int:
     if fence.exists() or fence.is_symlink() or os.getppid() != parent_pid:
         owner.__exit__(None, None, None)
         raise RuntimeError("Native Studio run was fenced during startup")
-    run_task = asyncio.create_task(run_native_codex(settings, operator=ask_operator))
+    if plan.execution_mode == "swarm":
+        run_task = asyncio.create_task(run_native_codex(
+            settings, operator=ask_operator, plan_checkpoint=review_plan,
+        ))
+    else:
+        run_task = asyncio.create_task(run_native_codex(settings, operator=ask_operator))
     command_task = asyncio.create_task(commands())
     parent_task = asyncio.create_task(watch_parent())
+    actor_watch: asyncio.Task | None = None
+
+    async def watch_actors() -> None:
+        assert journal_path is not None
+        seen = set(actor_sessions.values())
+        position = 0
+        with RuntimeJournal(journal_path) as journal:
+            while True:
+                for row in journal.events_for_run_after(run_id, position):
+                    position = row["position"]
+                    event = row["event"]
+                    native_sid = event["session_id"]
+                    if (row["origin"] == "supervisor"
+                            and event["kind"] == "session_started"
+                            and native_sid not in seen):
+                        seen.add(native_sid)
+                        send({"type": "native_actor", "run_id": run_id,
+                              "actor_id": event["actor_id"], "session_id": native_sid})
+                if run_task.done():
+                    return
+                await asyncio.sleep(0.2)
+
     try:
         # A binding only means host setup succeeded. Wait for the lead's
         # journaled container start before acknowledging Studio startup.
@@ -170,11 +289,15 @@ async def main() -> int:
                 raise RuntimeError("Native run stopped before its journal was ready")
             await asyncio.sleep(0.05)
         assert journal_path is not None
+        actor_watch = asyncio.create_task(watch_actors())
         with RuntimeJournal(journal_path) as journal:
             while True:
                 rows = journal.events_after(actor_sessions["lead"])
-                if any(row["origin"] == "supervisor"
-                       and row["event"]["kind"] == "session_started" for row in rows):
+                board_ready = (plan.execution_mode == "swarm"
+                               and bool(journal.events_after(f"board-{run_id}")))
+                if board_ready or any(row["origin"] == "supervisor"
+                                      and row["event"]["kind"] == "session_started"
+                                      for row in rows):
                     send({"type": "event", "run_id": run_id, "payload": {
                         "kind": "runtime_state", "lifecycle": "active", "activity": "running",
                         "backend": "codex", "execution_location": "container",
@@ -189,6 +312,8 @@ async def main() -> int:
                     raise RuntimeError("Native run stopped before its container started")
                 await asyncio.sleep(0.05)
         report = await run_task
+        if actor_watch is not None:
+            await actor_watch
         for record in report.result.records:
             validation = record.validation
             verdict = validation.verdict if validation is not None else "pending"
@@ -199,7 +324,7 @@ async def main() -> int:
                 "method": record.finding.method, "cwe": (
                     validation.cwe if validation and validation.cwe else record.finding.cwe
                 ),
-                "cvss_score": validation.cvss40_score if validation else 0.0,
+                "cvss_score": validation.cvss40_score if validation else None,
                 "cvss_vector": validation.cvss40_vector if validation else "",
                 "rationale": validation.rationale if validation else "Awaiting independent validation",
                 "reproducer": validation.reproducer if validation else "",
@@ -210,6 +335,12 @@ async def main() -> int:
             send({"type": "event", "run_id": run_id, "payload": {
                 "kind": "runtime_error", "error": report.result.error or
                 f"Native lead ended with {report.result.lead_status}",
+            }})
+        elif report.result.outcome == "incomplete":
+            send({"type": "event", "run_id": run_id, "payload": {
+                "kind": "runtime_warning",
+                "warning": report.result.board.get("incomplete_reason") or
+                "Swarm finished with open tasks",
             }})
         elif report.result.outcome in {"candidates", "no_candidates"} and report.result.error:
             send({"type": "event", "run_id": run_id, "payload": {
@@ -239,6 +370,9 @@ async def main() -> int:
             await asyncio.gather(run_task, return_exceptions=True)
         parent_task.cancel()
         await asyncio.gather(parent_task, return_exceptions=True)
+        if actor_watch is not None and not actor_watch.done():
+            actor_watch.cancel()
+            await asyncio.gather(actor_watch, return_exceptions=True)
         owner.__exit__(None, None, None)
 
 

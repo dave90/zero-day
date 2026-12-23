@@ -104,6 +104,7 @@ test("Studio displays native review provenance and operator questions", async ({
           scope_digest: "a".repeat(64),
           reason: "Target URL is ambiguous",
           execution_location: "container",
+          expires_at: Date.now() / 1000 + 300,
         },
       },
       native_activity: nativeActivity,
@@ -129,6 +130,23 @@ test("Studio displays native review provenance and operator questions", async ({
       path === `/api/v1/engagements/${attack.id}/artifacts`
     )
       return route.fulfill({ json: [] });
+    if (path === `/api/v1/engagements/${attack.id}/approvals`) {
+      const decision = new URL(route.request().url()).searchParams.get("decision");
+      const items = [
+        { id: "scope", timestamp: 2, actor_id: "lead", outcome: "denied",
+          stage: "scope", decision: "exclude", reason: "explicitly excluded target",
+          tool: "Bash", call_id: "call-1", turn_id: "turn-1",
+          arguments: { command: "curl https://excluded.fixture.example" } },
+        { id: "approved", timestamp: 4, actor_id: "lead", outcome: "approved",
+          stage: "reviewer", decision: "approve", reason: "within scope",
+          tool: "Bash", call_id: "call-3", turn_id: "turn-1", arguments: {},
+          execution: "unobserved" },
+      ];
+      return route.fulfill({ json: {
+        items: items.filter((item) => !decision || decision === "all" ||
+          item.outcome === decision), counts: { approved: 1, denied: 1 }, next_offset: null,
+      } });
+    }
     if (path === `/api/v1/sessions/${session.id}/snapshot`)
       return route.fulfill({ json: session });
     if (path === `/api/v1/sessions/${session.id}/events`)
@@ -139,19 +157,35 @@ test("Studio displays native review provenance and operator questions", async ({
     return route.continue();
   });
   await page.goto(`/attacks/${attack.id}/conversation`);
-  const activity = page.getByRole("region", { name: "Native review activity" });
-  await expect(activity).toBeVisible();
-  await expect(activity).toContainText("Hook proposal observed");
-  await expect(activity).toContainText("Scope guard: denied action");
-  await expect(activity).toContainText("Host decision");
-  await expect(activity).toContainText("Untrusted telemetry");
-  await expect(activity).toContainText("call-1");
-  await expect(activity).toContainText("turn-1");
+  await expect(page.getByRole("region", { name: "Native review activity" })).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Tool approval" })).toHaveCount(
     0,
   );
+  await expect(page.getByRole("region", { name: "Operator question" })).toHaveCount(0);
+  await page.getByRole("navigation", { name: "Engagement views" })
+    .getByRole("button", { name: /Approvals/ }).click();
+  await page.getByRole("button", { name: "Denied 1" }).click();
+  await page.getByRole("navigation", { name: "Engagement views" })
+    .getByRole("button", { name: "Conversation" }).click();
+  const reviewAlert = page.getByRole("button", { name: "Review pending decisions" });
+  await expect(reviewAlert).toContainText("1 decision awaits your review");
+  await reviewAlert.click();
+  await expect(page.getByRole("button", { name: "Pending 1" }))
+    .toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "All", exact: true }).click();
+  const history = page.getByRole("list", { name: "Approval history" });
+  await expect(history).toContainText("explicitly excluded target");
+  await page.getByRole("button", { name: "Approved 1" }).click();
+  await expect(history).toContainText("within scope");
+  await expect(history).toContainText("No tool execution was observed before the actor turn ended.");
+  await expect(history).not.toContainText("explicitly excluded target");
+  await page.getByRole("button", { name: "Denied 1" }).click();
+  await expect(history).toContainText("explicitly excluded target");
+  await expect(history).not.toContainText("within scope");
+  await page.getByRole("button", { name: "Pending 1" }).click();
   const question = page.getByRole("region", { name: "Operator question" });
   await expect(question).toBeVisible();
+  await expect(question).toContainText(/Unanswered action denied in 4:/);
   await expect(question).toContainText(
     "curl https://ambiguous.fixture.example",
   );
@@ -170,13 +204,13 @@ test("Studio displays native review provenance and operator questions", async ({
       answer: "Approve this action",
       call_id: "call-2",
     });
+  await page.getByRole("navigation", { name: "Engagement views" })
+    .getByRole("button", { name: "Conversation" }).click();
   await expect(
     page.getByText(
       /Frozen scope and network routing apply to native actions\. This session accepts one goal\./,
     ),
   ).toBeVisible();
-  await activity.scrollIntoViewIfNeeded();
-  await page.screenshot({ path: "test-results/studio-native-review.png" });
 });
 
 test("a closed native session keeps native as the next-run choice", async ({ page }) => {
@@ -222,11 +256,11 @@ test("a closed native session keeps native as the next-run choice", async ({ pag
   });
   await page.goto(`/attacks/${attack.id}/conversation`);
   await expect(page.getByText("Native answer")).toBeVisible();
-  await expect(page.getByText("Native Codex in Kali", { exact: true })).toBeVisible();
+  await expect(page.getByText("Target connection", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("combobox", { name: "Runtime for next session" })).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: "Assessment goal or message" })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Start assessment" })).toBeEnabled();
-  await expect(page.getByText(/The next session will run native Codex in Kali/)).toBeVisible();
+  await expect(page.getByText(/The next goal starts a new run with the saved scope and target connection/)).toBeVisible();
   await expect(page.getByText(/Scope is advisory/)).toHaveCount(0);
   expect(starts).toBe(0);
 });

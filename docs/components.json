@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "components": [
+    {
+      "id": "native-runtime",
+      "page": "index.html",
+      "sources": ["src/zero/runtime", "src/zero/cli.py"]
+    },
+    {
+      "id": "studio-server",
+      "page": "index.html",
+      "sources": ["ui/server"]
+    },
+    {
+      "id": "studio-web",
+      "page": "index.html",
+      "sources": ["ui/web"]
+    },
+    {
+      "id": "developer-factory",
+      "page": "index.html",
+      "sources": ["tools/factory", "docs"]
+    }
+  ]
+}

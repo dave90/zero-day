@@ -1,18 +1,5 @@
-# Sandbox image for the `zero` agent.
-#
-# Baked tools (per plan §M4 / §M5):
-#   binary  : sqlmap, nmap, ffuf, nuclei, httpx (httpx-toolkit), jwt_tool, curl, jq
-#   runtime : python3 + pip; node + @anthropic-ai/claude-code (so Mode A's
-#             `claude -p` can run from inside)
-#   python  : httpx, requests, pyjwt, fastapi, uvicorn (the in-container RPC
-#             server runs as a uvicorn app on a unix socket)
-#
-# The host orchestrator (`ContainerManager`) starts this container detached
-# and mounts:
-#   <cwd>            -> /work               (rw)  user's project tree
-#   <sock-dir>       -> /run/zero           (rw)  shared volume for the UDS
-#   ~/.claude        -> /root/.claude       (ro)  claude CLI auth
-#   <burp-dir?>      -> /work/burp          (ro)  optional Burp export dir
+# Kali image for isolated native Codex actors. The host supervisor supplies
+# each actor's mounts, network namespace, and entrypoint.
 #
 FROM kalilinux/kali-rolling
 
@@ -33,18 +20,16 @@ RUN sed -i 's|http://http.kali.org/kali/|http://archive.kali.org/kali/|' \
         /etc/apt/sources.list.d/kali.sources \
     && rm -rf /var/lib/apt/lists/*
 
-# Mandatory layer: the runtime we actually need for the RPC server +
-# Mode A's claude CLI.
+# Native actor runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl wget jq git \
         python3 python3-pip python3-venv \
         nodejs npm \
     && rm -rf /var/lib/apt/lists/*
 
-# Optional layer: the binary security-tool surface used by M5 onwards.
+# Optional binary security tools.
 # Each package is installed independently so a single missing-from-repo
-# package doesn't break the build — the agent reports the missing binary at
-# tool-call time instead.
+# package doesn't break the build; the actor can still use other tools.
 RUN apt-get update && for pkg in sqlmap nmap ffuf nuclei httpx-toolkit; do \
         apt-get install -y --no-install-recommends "$pkg" || echo "WARN: $pkg not available"; \
     done && rm -rf /var/lib/apt/lists/*
@@ -66,8 +51,7 @@ RUN apt-get update && for pkg in wordlists dirb dirbuster seclists; do \
     && echo "wordlists present:" \
     && ls -la /usr/share/wordlists/ 2>/dev/null | head -40 || true
 
-# jwt_tool (ticarpi) is NOT an apt package — install it from source and expose a
-# `jwt_tool` launcher on PATH (the JwtTool wrapper invokes `jwt_tool <token> <mode>`).
+# jwt_tool (ticarpi) is not an apt package; expose its launcher on PATH.
 # jwt_tool 2.3.0's config writer relies on ConfigParser accepting `:` inside a
 # comment-like key. Python 3.14 rejects that unless `=` is the only delimiter.
 RUN git clone --depth 1 https://github.com/ticarpi/jwt_tool /opt/jwt_tool \
@@ -90,13 +74,9 @@ RUN git clone --depth 1 https://github.com/ticarpi/jwt_tool /opt/jwt_tool \
     && echo "OK: jwt_tool installed + config seeded" \
     || echo "WARN: jwt_tool not installed/seeded — jwt_tool calls may misbehave"
 
-# Node toolchain + Claude Code CLI for Mode A inside the sandbox.
-RUN npm install -g @anthropic-ai/claude-code
-
-# Candidate native path. The lockfile pins Codex 0.173.0, Playwright MCP 0.0.88,
+# The lockfile pins Codex 0.173.0, Playwright MCP 0.0.88,
 # and its matching Playwright 1.67.0-alpha-2026-12-17 browser revision. Install
 # the actual Chromium binary rather than relying on Kali's moving package.
-# This does not make the browser available to the legacy agent tool registry.
 COPY docker/browser/package.json docker/browser/package-lock.json /opt/zero-browser/
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN npm ci --omit=dev --no-audit --no-fund --prefix /opt/zero-browser \
@@ -111,29 +91,21 @@ RUN npm ci --omit=dev --no-audit --no-fund --prefix /opt/zero-browser \
 RUN apt-get update && apt-get install -y --no-install-recommends libnss3-tools \
     && rm -rf /var/lib/apt/lists/*
 
-# The old tool RPC server still starts as root; a future native actor launches
-# only its Playwright MCP process as this user. The trusted supervisor prepares
-# a writable /evidence mount before that process starts.
+# The trusted supervisor prepares a writable /evidence mount for the browser user.
 RUN groupadd --gid 10001 zero-browser \
     && useradd --uid 10001 --gid 10001 --create-home \
        --shell /usr/sbin/nologin zero-browser \
     && mkdir -p /evidence \
     && chown zero-browser:zero-browser /evidence
 
-# Python deps used by the in-container RPC server and the host-side tools we
-# port over (web_search/web_fetch can run in-container too).
+# Python libraries available to the native worker and actor shell.
 RUN python3 -m pip install --break-system-packages --no-cache-dir \
-        "fastapi>=0.110" "uvicorn[standard]>=0.27" \
-        "httpx>=0.27" "pydantic>=2.6" \
-        "requests" "pyjwt" "trafilatura" "ddgs" \
-        # Common libs agents reach for, pre-installed so they don't have to
-        # pip_install them at runtime (the pdfminer-install hang from real runs):
+        "httpx>=0.27" "pydantic>=2.6" "pyyaml" "requests" "pyjwt" \
         "pdfminer.six" "pypdf" "beautifulsoup4" "cryptography" "pycryptodome"
 
 # Resolve the `httpx` name collision. The pip `httpx` LIBRARY ships a console
 # script ALSO named `httpx` (lands in /usr/local/bin) that shadows the
-# ProjectDiscovery `httpx` probe from apt `httpx-toolkit` — so `httpx_tool` would
-# invoke the wrong program and fail with "pip install 'httpx[cli]'". We:
+# ProjectDiscovery `httpx` probe from apt `httpx-toolkit`. We:
 #   1. remove the pip console script (the httpx LIBRARY stays importable), and
 #   2. symlink /usr/local/bin/httpx -> the real PD binary (located via dpkg, so we
 #      don't hard-code its path), guaranteeing the probe wins on PATH.
@@ -146,29 +118,12 @@ RUN rm -f /usr/local/bin/httpx && \
         echo "OK: httpx -> ProjectDiscovery probe ($PD)"; \
     else \
         echo "WARN: ProjectDiscovery httpx not resolved (httpx-toolkit missing?) —" \
-             "httpx_tool will report a clear 'not found' error at call time" >&2; \
+             "the native actor will not have the ProjectDiscovery probe" >&2; \
     fi
 
-# Bake the `zero` package into the image so the in-container tool server
-# can `import zero.tools.*` without depending on what the host happens to
-# mount at /work. Build context must be the repo root:
+# Bake the native worker into the image. Build context must be the repo root:
 #   docker build -t zero-sandbox:latest -f docker/Dockerfile .
 COPY src/zero /opt/zero/zero
 ENV PYTHONPATH=/opt/zero
 
-COPY docker/entrypoint.sh /entrypoint.sh
-COPY docker/tool_server /opt/zero_tool_server
-# Strip any CR before chmod: when the repo is cloned on Windows (git
-# core.autocrlf=true), entrypoint.sh checks out with CRLF line endings, so the
-# shebang becomes `#!/usr/bin/env bash\r` and the container dies at startup with
-# `env: 'bash\r': No such file or directory`. Normalizing here makes the image
-# build correctly regardless of the host's git line-ending config (.gitattributes
-# fixes fresh checkouts; this defends already-CRLF working trees too).
-RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh
-
-# Sanity check: the entrypoint must be syntactically valid AND carry no CR
-# (a stray CR would mean the normalization above didn't run). `! grep -q` is
-# POSIX — Dockerfile RUN uses /bin/sh, so no bash-only `$'\r'`.
-RUN bash -n /entrypoint.sh && ! grep -q "$(printf '\r')" /entrypoint.sh
-
-ENTRYPOINT ["/entrypoint.sh"]
+CMD ["/bin/sh"]

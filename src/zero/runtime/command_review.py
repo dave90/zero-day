@@ -15,15 +15,33 @@ import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
+from urllib.parse import urlsplit
 
 from zero.llm.agent_session import AgentSession
-from zero.orchestrator.frozen_scope import FrozenScope, ScopeError, TargetDecision, parse_scope
+from zero.runtime.frozen_scope import FrozenScope, ScopeError, TargetDecision, parse_scope, target_origin
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.protocol import HostEvent
 
 
 MAX_MESSAGE_BYTES = 1024 * 1024
+OPERATOR_REVIEW_TIMEOUT_SECONDS = 300
 _URL = re.compile(r"https?://[^\s\"'<>\\]+", re.IGNORECASE)
+_BROWSER_ORIGIN_COMPARISON = re.compile(
+    r"\.origin\s*(?:===|==)\s*(?P<quote>['\"])(?P<url>https?://[^'\"]+)(?P=quote)",
+    re.IGNORECASE,
+)
+_PYTHON_ORIGIN_REMOVEPREFIX = re.compile(
+    r"\.removeprefix\(\s*(?P<quote>['\"])(?P<url>https?://[^'\"]+)(?P=quote)\s*\)",
+    re.IGNORECASE,
+)
+_OPAQUE_BROWSER_ACTIONS = frozenset({
+    "mcp__playwright__browser_click", "mcp__playwright__browser_press_key",
+})
+_PRIOR_FINDING_READ_TOOLS = frozenset({
+    "mcp__zero_findings__list_prior_findings",
+    "mcp__zero_findings__read_prior_finding",
+})
+_BROWSER_READ_TOOLS = frozenset({"mcp__playwright__browser_inspect_click"})
 NATIVE_RELAY_PROXY_URL = "http://127.0.0.1:18080"
 _CURL_PROXY_PREFIX = re.compile(
     r"\s*(?:/usr/bin/)?curl(?:[ \t]+(?:--silent|--show-error|--include))*[ \t]+"
@@ -146,25 +164,59 @@ def _curl_relay_proxy_spans(command: str) -> set[tuple[int, int]]:
     }
 
 
+def _allowed_origin_data_spans(text: str, scope: FrozenScope,
+                               pattern: re.Pattern[str]) -> set[tuple[int, int]]:
+    """Recognized string operations on an allowed origin are not requests."""
+    spans: set[tuple[int, int]] = set()
+    allowed = {rule.origin for rule in scope.policy.path_allowed}
+    for match in pattern.finditer(text):
+        literal = urlsplit(match.group("url"))
+        if literal.path or literal.query or literal.fragment:
+            continue
+        try:
+            origin = target_origin(match.group("url"))
+        except ScopeError:
+            continue
+        if origin in allowed:
+            spans.add(match.span("url"))
+    return spans
+
+
 def assess_scope(proposal: ActionProposal, scope: FrozenScope) -> ScopeAssessment:
     """Reject explicit excluded origins; opaque scripts need the network gate."""
     if proposal.scope_digest != scope.digest:
         return ScopeAssessment("exclude", "scope digest differs from frozen snapshot")
     if (proposal.tool not in {"Bash", "apply_patch",
-                              "mcp__zero_findings__submit_candidate_finding"}
+                              "mcp__zero_findings__submit_candidate_finding",
+                              *_PRIOR_FINDING_READ_TOOLS}
             and not proposal.tool.startswith("mcp__playwright__")):
         return ScopeAssessment("exclude", "native tool has no review coverage")
     targets: set[str] = set()
     ambiguous = False
-    for key, argument in proposal.arguments.items():
+    # A finding submission sends metadata to the host, not a target request.
+    # Only its claimed endpoint can be a destination; evidence may quote origins.
+    arguments = ({"endpoint": proposal.arguments.get("endpoint", "")}
+                 if proposal.tool == "mcp__zero_findings__submit_candidate_finding"
+                 else proposal.arguments)
+    for key, argument in arguments.items():
         for value in _strings(argument):
             # The fixed local relay is infrastructure only in curl's proxy
             # option. A positional URL with the same bytes remains a target.
             proxy_spans = (_curl_relay_proxy_spans(value)
                            if proposal.tool == "Bash" and key == "command"
                            and isinstance(argument, str) else set())
+            origin_data_spans = set()
+            if isinstance(argument, str):
+                if proposal.tool == "mcp__playwright__browser_run_code_unsafe" and key == "code":
+                    origin_data_spans = _allowed_origin_data_spans(
+                        value, scope, _BROWSER_ORIGIN_COMPARISON,
+                    )
+                elif proposal.tool == "Bash" and key == "command":
+                    origin_data_spans = _allowed_origin_data_spans(
+                        value, scope, _PYTHON_ORIGIN_REMOVEPREFIX,
+                    )
             for match in _URL.finditer(value):
-                if match.span() in proxy_spans:
+                if match.span() in proxy_spans or match.span() in origin_data_spans:
                     continue
                 target = match.group().rstrip(".,;)]}")
                 targets.add(target)
@@ -185,6 +237,30 @@ def assess_scope(proposal: ActionProposal, scope: FrozenScope) -> ScopeAssessmen
                                tuple(sorted(targets)))
     if ambiguous:
         return ScopeAssessment("ambiguous", "unparseable target URL", tuple(sorted(targets)))
+    if proposal.tool == "mcp__playwright__browser_click":
+        destination = proposal.arguments.get("destination_url")
+        script_link = any(
+            isinstance(value, str) and re.search(r"javascript\s*:", value, re.IGNORECASE)
+            for value in (proposal.arguments.get("target"), destination)
+        )
+        if not isinstance(destination, str):
+            reason = ("JavaScript link has no verifiable HTTP destination"
+                      if script_link else "browser click has no verified destination URL")
+            return ScopeAssessment("ambiguous", reason, tuple(sorted(targets)))
+        try:
+            decision = scope.policy.classify_target(destination)
+        except ScopeError:
+            reason = ("JavaScript link has no verifiable HTTP destination"
+                      if script_link else "browser click destination is not a scoped HTTP URL")
+            return ScopeAssessment("ambiguous", reason, tuple(sorted(targets)))
+        targets.add(destination)
+        if decision in {TargetDecision.EXCLUDED, TargetDecision.OUT_OF_SCOPE}:
+            reason = ("explicitly excluded target" if decision == TargetDecision.EXCLUDED
+                      else "out-of-scope target")
+            return ScopeAssessment("exclude", reason, tuple(sorted(targets)))
+    if proposal.tool == "mcp__playwright__browser_press_key":
+        return ScopeAssessment("ambiguous", "browser action has no explicit target URL",
+                               tuple(sorted(targets)))
     return ScopeAssessment("allow", "no explicit scope violation", tuple(sorted(targets)))
 
 
@@ -210,6 +286,12 @@ class CommandValidatorAgent:
 
     async def review(self, proposal: ActionProposal,
                      assessment: ScopeAssessment) -> ReviewVerdict:
+        if (proposal.tool in _PRIOR_FINDING_READ_TOOLS
+                and assessment.decision == "allow"):
+            return ReviewVerdict("approve", "read-only saved finding file tool")
+        if (proposal.tool in _BROWSER_READ_TOOLS
+                and assessment.decision == "allow"):
+            return ReviewVerdict("approve", "read-only browser destination inspection")
         if self._unavailable:
             return ReviewVerdict("reject", "command reviewer unavailable")
         prompt = (
@@ -228,7 +310,14 @@ class CommandValidatorAgent:
             "destination merely because it changes data. Do not infer permission for broader "
             "destructive changes from this exception. "
             "Reject payloads that direct the app to contact another network host, send data "
-            "to an external destination, or change resources outside the engagement.\n\n"
+            "to an external destination, or change resources outside the engagement. "
+            "For browser_click, only a scoped HTTP or HTTPS destination_url can be verified. "
+            "The actor's Playwright proxy rechecks it against the live link or native form "
+            "immediately before the click. When it is absent or is a JavaScript link, ask "
+            "the operator because page code may run without a verifiable destination. "
+            "A submit_candidate_finding call sends metadata to the host; URLs quoted in its "
+            "evidence are not requests. Judge its claimed endpoint and evidence without "
+            "treating narrative examples as destinations.\n\n"
             f"Scope SHA-256: {self.scope.digest}\n"
             f"Frozen pentest.md:\n{self.scope.text}\n\n"
             f"Scope assessment: {json.dumps(asdict(assessment))}\n"
@@ -248,6 +337,9 @@ class CommandValidatorAgent:
                 return ReviewVerdict("reject", "operator escalation needs ambiguity")
             if verdict.decision == "approve" and assessment.decision != "allow":
                 return ReviewVerdict("reject", "ambiguous action cannot be auto-approved")
+            if (verdict.decision == "ask_user"
+                    and assessment.reason == "JavaScript link has no verifiable HTTP destination"):
+                return ReviewVerdict("ask_user", assessment.reason)
             return verdict
 
     async def _one_turn(self, prompt: str, call_id: str) -> ReviewVerdict:
@@ -268,6 +360,17 @@ class CommandValidatorAgent:
         if not terminal or len(completed) != 1:
             raise ReviewError("reviewer returned no unique completed decision")
         return ReviewVerdict.parse(completed[0])
+
+
+class FindingsReadoutValidator(CommandValidatorAgent):
+    """A reporting turn may read only the sealed prior finding files."""
+
+    async def review(self, proposal: ActionProposal,
+                     assessment: ScopeAssessment) -> ReviewVerdict:
+        if (proposal.tool in _PRIOR_FINDING_READ_TOOLS
+                and assessment.decision == "allow"):
+            return ReviewVerdict("approve", "read-only saved finding file tool")
+        return ReviewVerdict("reject", "finding readout permits no native tool actions")
 
 
 class ReviewAudit:
@@ -373,13 +476,18 @@ class CommandReviewService:
                     else:
                         try:
                             approved = await asyncio.wait_for(
-                                self.operator(proposal, verdict), 30,
+                                self.operator(proposal, verdict),
+                                OPERATOR_REVIEW_TIMEOUT_SECONDS,
                             )
+                        except TimeoutError:
+                            verdict = ReviewVerdict("reject", "operator review timed out")
                         except Exception:
-                            approved = False
-                        verdict = ReviewVerdict(
-                            "approve" if approved else "reject", "operator decision",
-                        )
+                            verdict = ReviewVerdict("reject", "operator review failed")
+                        else:
+                            verdict = ReviewVerdict(
+                                "approve" if approved else "reject",
+                                "operator approved" if approved else "operator denied or run cancelled",
+                            )
             self.audit.append("decision", proposal, scope_decision=assessment.decision,
                               decision=verdict.decision, reason=verdict.reason)
             return verdict, None
@@ -485,13 +593,18 @@ class CommandReviewService:
                     else:
                         try:
                             approved = await asyncio.wait_for(
-                                self.operator(proposal, verdict), 30,
+                                self.operator(proposal, verdict),
+                                OPERATOR_REVIEW_TIMEOUT_SECONDS,
                             )
+                        except TimeoutError:
+                            verdict = ReviewVerdict("reject", "operator review timed out")
                         except Exception:
-                            approved = False
-                        verdict = ReviewVerdict(
-                            "approve" if approved else "reject", "operator decision",
-                        )
+                            verdict = ReviewVerdict("reject", "operator review failed")
+                        else:
+                            verdict = ReviewVerdict(
+                                "approve" if approved else "reject",
+                                "operator approved" if approved else "operator denied or run cancelled",
+                            )
                     self.audit.append("operator_decision", proposal,
                                       decision=verdict.decision, reason=verdict.reason)
                     self.audit.append("decision", proposal, scope_decision=assessment.decision,

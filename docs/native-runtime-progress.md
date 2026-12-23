@@ -8,7 +8,7 @@
 > [native-blind-regression.md](native-blind-regression.md) for current status.
 
 **Date:** 2026-12-20. **Branch:** `refactor`. **Starting revision:** `adf1aa7`.
-This records work against the local `refactor.md` proposal, not release approval.
+This records the initial native-runtime proposal and its historical checks, not release approval.
 The operator accepted Codex's hook crash/timeout behavior and the same login-file
 trust model as direct Codex use; those are explicit changes to the proposal's
 release criteria. The interactive `zero run` still uses the existing execution

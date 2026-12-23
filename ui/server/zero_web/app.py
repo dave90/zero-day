@@ -13,18 +13,20 @@ import shutil
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import uvicorn
 from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route, Mount
 from starlette.staticfiles import StaticFiles
 
 from zero.cli import DEFAULT_PENTEST_MD
-from zero_web.artifacts import MAX_PREVIEW, artifact, contained, findings, inventory, logs, swarm
+from zero.runtime.frozen_scope import parse_scope
+from zero.runtime.native_cli import resolve_public_target_routes
+from zero_web.artifacts import MAX_PREVIEW, actor_objectives, approval_history, artifact, contained, finding_artifact_bytes, findings, inventory, logs, swarm
 from zero_web.config import RunConfig, SCHEMA, command_for, relative_name, validate_config
 from zero_web.sessions import Manager, Worker
 from zero_web.models import CodexCatalog
@@ -78,6 +80,15 @@ def text_value(data, name, maximum=100_000, required=True):
     value = data.get(name, "")
     if not isinstance(value, str) or len(value) > maximum or (required and not value.strip()):
         raise ValueError(f"Invalid {name}")
+    return value
+
+
+def target_routes_value(value):
+    if (not isinstance(value, list) or len(value) > 32 or any(
+        not isinstance(route, str) or not route or len(route) > 500
+        for route in value
+    )):
+        raise ValueError("Target routes must be a list of up to 32 nonempty routes")
     return value
 
 
@@ -140,7 +151,10 @@ async def engagements(request):
     raw_config = data.get("config", template.get("config"))
     cfg = validate_config(raw_config) if raw_config is not None else {}
     draft = text_value(data, "draft", required=False) if "draft" in data else cfg.get("goal") or ""
+    target_routes = target_routes_value(data.get("target_routes", []))
     row = store.create(name, target, context, config=cfg, draft=draft)
+    row["target_routes"] = target_routes
+    store.save_engagement(row)
     return JSONResponse(row, 201)
 
 
@@ -165,6 +179,8 @@ async def engagement_record(request):
             row["archived"] = data["archived"]
         if "config" in data:
             row["config"] = validate_config(data["config"])
+        if "target_routes" in data:
+            row["target_routes"] = target_routes_value(data["target_routes"])
         store.save_engagement(row)
     return JSONResponse(row)
 
@@ -228,16 +244,23 @@ async def delete_engagement(request):
                     await asyncio.gather(*worker.tasks, return_exceptions=True)
             if not await manager.ensure_native_cleanup(session):
                 return JSONResponse({"error": "Native Docker cleanup could not be verified"}, 409)
-        from zero.orchestrator.ownership import WorkspaceOwnership
+        from zero.runtime.ownership import WorkspaceOwnership
 
         parent = store.root / "engagements"
         path = contained(store.root, parent / eid)
         native_parent = store.root / "native-runs"
-        native_paths = [
-            native_parent / name
-            for session in sessions if session.get("runtime") == "native_codex"
-            for name in (session["id"], f"{session['id']}-host", f"{session['id']}-owner")
-        ]
+        native_paths = []
+        for session in sessions:
+            if session.get("runtime") != "native_codex":
+                continue
+            sid = session["id"]
+            generation = session.get("resume_generation", 0)
+            if type(generation) is not int or not 0 <= generation <= 100:
+                return JSONResponse({"error": "Native resume generation is invalid"}, 409)
+            names = [sid, f"{sid}-host", f"{sid}-owner"]
+            for index in range(1, generation + 1):
+                names.extend((f"{sid}-resume-{index}", f"{sid}-resume-{index}-owner"))
+            native_paths.extend(native_parent / name for name in names)
         if native_parent.is_symlink() or any(item.is_symlink() for item in native_paths):
             return JSONResponse({"error": "Native run path is a symlink"}, 409)
         try:
@@ -376,36 +399,90 @@ async def begin_session(request, data):
                 return JSONResponse(
                     {"error": "End the current session before starting a new configuration"}, 409
                 )
+            board = old["snapshot"].get("swarm_board")
+            if (data.get("continue_previous") is True
+                    and old.get("runtime") == "native_codex"
+                    and old["config"].get("execution_mode") == "swarm"
+                    and isinstance(board, dict)
+                    and board.get("approved_revision") is not None
+                    and board.get("phase") != "complete"
+                    and data.get("start_new_goal") is not True):
+                return JSONResponse({"error": (
+                    "This Swarm board still has open work; resume its saved session "
+                    "instead of starting a new plan"
+                )}, 409)
         cfg = validate_config(data["config"])
         if not cfg["goal"] or not cfg["goal"].strip():
             raise ValueError("Enter the first assessment goal")
         if data.get("runtime", "native_codex") != "native_codex":
             raise ValueError("Only native Codex execution is available")
-        target_routes = data.get("target_routes", [])
-        if (not isinstance(target_routes, list) or not target_routes
-                or len(target_routes) > 32 or any(
-                    not isinstance(route, str) or not route or len(route) > 500
-                    for route in target_routes
-                )):
-            raise ValueError("A pinned route is required for every allowed target origin")
+        target_routes = target_routes_value(data.get("target_routes", row.get("target_routes", [])))
+        if not target_routes:
+            try:
+                scope_path = contained(store.work(eid), store.work(eid) / "pentest.md")
+                target_routes = list(await asyncio.wait_for(
+                    asyncio.to_thread(resolve_public_target_routes,
+                                      parse_scope(scope_path.read_text(encoding="utf-8"))),
+                    timeout=10,
+                ))
+            except TimeoutError as exc:
+                raise ValueError(
+                    "Public target resolution timed out; enter pinned target routes"
+                ) from exc
+            if len(target_routes) > 32:
+                raise ValueError("At most 32 target origins are supported")
         contained(store.work(eid), store.work(eid) / cfg["files_root"])
         await preflight(cfg, manager.scripted)
         # Seal interrupted service sessions before allowing a new generation to
         # overwrite their artifact paths. A CLI ownership lock is never bypassed.
         if row["session_id"]:
             old = store.session(row["session_id"])
-            if not old["history_path"]:
-                from zero.orchestrator.ownership import WorkspaceOwnership
+            if not store.has_current_seal(old):
+                from zero.runtime.ownership import WorkspaceOwnership
 
                 with WorkspaceOwnership(store.work(eid)):
                     archiver = Worker(store, old["id"], manager.scripted)
                     relative = await asyncio.to_thread(archiver.seal_files, eid, old["context"])
                     store.seal_path(old["id"], relative)
+        continuation_context = ""
+        findings_readout = False
+        findings_source_session_id = None
+        if data.get("continue_previous") is True and row["session_id"]:
+            from zero.runtime.native_continuation import (
+                continuation_context as summarize, findings_readout_request,
+            )
+
+            previous = store.session(row["session_id"])
+            if previous.get("runtime") != "native_codex":
+                raise ValueError("Only native sessions can provide continuation context")
+            sessions = store.sessions(eid)
+            previous_index = next(index for index, item in enumerate(sessions)
+                                  if item["id"] == previous["id"])
+            sources = [item for item in sessions[previous_index:]
+                       if item["snapshot"].get("findings")
+                       and findings(store, eid, item["id"])]
+            findings_source_session_id = sources[0]["id"] if sources else None
+            previous_journal = contained(
+                store.root, store.root / "native-runs" / f"{previous['id']}-host"
+                / f"{previous['run_id']}.sqlite3",
+            )
+            findings_readout = bool(sources) and (
+                findings_readout_request(cfg["goal"])
+            )
+            continuation_context = summarize(
+                previous_journal, previous["run_id"],
+                str(previous["config"].get("goal", "")),
+                fallback_messages=previous["snapshot"].get("messages", []),
+                include_conclusions=not sources,
+            )
         row["config"] = cfg
         store.save_engagement(row)
         session = store.create_session(eid, cfg)
         store.annotate_session(session["id"], {
             "runtime": "native_codex", "target_routes": target_routes,
+            "continuation_context": continuation_context,
+            "findings_readout": findings_readout,
+            "findings_source_session_id": findings_source_session_id,
         })
         session = store.session(session["id"])
         store.append(
@@ -443,7 +520,7 @@ async def reset_engagement(request):
             return JSONResponse(
                 {"error": "End the active session before resetting runtime artifacts"}, 409
             )
-        from zero.orchestrator.ownership import WorkspaceOwnership
+        from zero.runtime.ownership import WorkspaceOwnership
 
         with WorkspaceOwnership(store.work(eid)):
             path = contained(store.work(eid), store.work(eid) / ".pentest")
@@ -505,26 +582,91 @@ async def session_action(request):
         prior = store.command(key)
         if prior is not None:
             return JSONResponse(prior)
-        worker = manager.worker(sid)
-        if action == "close":
-            await worker.close()
-            result = {"outcome": "closed"}
-        elif action == "cancel-turn":
-            result = await worker.command("cancel")
-        elif action == "messages":
-            text = text_value(data, "text")
-            run_id = (
-                identity()
-                if session["snapshot"]["lifecycle"] == "idle"
-                else session["snapshot"]["run_id"]
-            )
-            result = await worker.command(
-                "message", {"text": text, "run_id": run_id, "message_id": identity()}
-            )
-        elif action == "respond-now":
-            result = await worker.command("respond-now")
+        if action == "resume":
+            from zero.runtime.native_cli import read_swarm_manifest
+            from zero.runtime.journal import RuntimeJournal
+            from zero.runtime.native_swarm_board import NativeSwarmBoard
+            from zero_web.native_plan import native_studio_plan
+
+            message = text_value(data, "text", 8000, required=False).strip()
+            engagement = store.engagement(session["engagement_id"])
+            current_sid = engagement["session_id"]
+            if current_sid != sid:
+                current = store.session(current_sid)
+                if current["snapshot"]["lifecycle"] not in TERMINAL:
+                    raise ValueError("End the current session before resuming a historical Swarm board")
+                if not await manager.ensure_native_cleanup(current):
+                    raise ValueError("Current native actors have not been cleaned up")
+            if (session.get("runtime") != "native_codex"
+                    or session["config"].get("execution_mode") != "swarm"):
+                raise ValueError("Only native Swarm sessions can resume")
+            if not await manager.ensure_native_cleanup(session):
+                raise ValueError("Previous native actors have not been cleaned up")
+            session = store.session(sid)
+            if session["snapshot"]["lifecycle"] not in TERMINAL:
+                raise ValueError("Swarm session is still active")
+            board = session["snapshot"].get("swarm_board")
+            if isinstance(board, dict) and board.get("phase") == "complete":
+                raise ValueError("Completed Swarm board has no work to resume")
+            journal_path = (store.root / "native-runs" / f"{sid}-host"
+                            / f"{session['run_id']}.sqlite3")
+            manifest = read_swarm_manifest(journal_path)
+            generation = session.get("resume_generation", 0)
+            if type(generation) is not int or generation >= 100:
+                raise ValueError("Swarm resume generation limit reached")
+            with RuntimeJournal(journal_path) as journal:
+                native_board = NativeSwarmBoard(
+                    journal, session["run_id"], str(manifest["scope_digest"]),
+                )
+                phase = native_board.snapshot()["phase"]
+                if phase == "complete":
+                    raise ValueError("Completed Swarm board has no work to resume")
+                if phase == "incomplete":
+                    native_board.continue_work(
+                        native_studio_plan(session["config"]).max_task_attempts,
+                    )
+                if message:
+                    native_board.message("operator", ["all"], message)
+            store.annotate_session(sid, {"resume_generation": generation + 1,
+                                         "resume_message": message})
+            store.append(sid, {"kind": "runtime_state", "lifecycle": "starting",
+                               "activity": "idle", "cleanup_verified": False})
+            try:
+                await manager.start(store.session(sid))
+            except Exception as exc:
+                prior_error = store.session(sid)["snapshot"]["error"]
+                error = prior_error or str(exc)
+                if not prior_error:
+                    store.append(sid, {"kind": "runtime_error", "error": error})
+                store.append(sid, {"kind": "runtime_state", "lifecycle": "failed",
+                                   "activity": "idle"})
+                raise ValueError(f"Swarm resume startup failed: {error}") from None
+            if current_sid != sid:
+                engagement["session_id"] = sid
+                engagement["config"] = session["config"]
+                if "target_routes" in session:
+                    engagement["target_routes"] = session["target_routes"]
+                store.save_engagement(engagement)
+            result = {"outcome": "resumed", "session_id": sid}
         else:
-            raise ValueError("Unknown session operation")
+            worker = manager.worker(sid)
+            if action == "close":
+                await worker.close()
+                result = {"outcome": "closed"}
+            elif action == "cancel-turn":
+                result = await worker.command("cancel")
+            elif action == "messages":
+                text = text_value(data, "text")
+                run_id = (
+                    identity()
+                    if session["snapshot"]["lifecycle"] == "idle"
+                    else session["snapshot"]["run_id"]
+                )
+                result = await worker.command(
+                    "message", {"text": text, "run_id": run_id, "message_id": identity()}
+                )
+            else:
+                raise ValueError("Unknown session operation")
         store.remember(key, result)
         return JSONResponse(result)
 
@@ -579,9 +721,9 @@ async def resources(request):
     )
     sid = request.query_params.get("session_id")
     if resource == "findings":
-        result = findings(store, eid, sid)
+        result = findings(store, eid, sid, request.query_params.get("history_snapshot"))
     elif resource == "artifacts":
-        result = inventory(store, eid, sid)
+        result = inventory(store, eid, sid, request.query_params.get("history_snapshot"))
     elif resource == "conversation":
         result = [
             {
@@ -605,6 +747,14 @@ async def resources(request):
             query=request.query_params.get("q", ""),
             actor=request.query_params.get("actor", ""),
         )
+    elif resource == "approvals":
+        result = approval_history(
+            store, eid, sid=sid,
+            decision=request.query_params.get("decision", "all"),
+            offset=max(0, int(request.query_params.get("offset", 0))),
+        )
+    elif resource == "actor-objectives":
+        result = actor_objectives(store, eid, sid=sid)
     else:
         raise KeyError("Resource not found")
     return JSONResponse(result)
@@ -612,16 +762,29 @@ async def resources(request):
 
 async def read_artifact(request):
     eid, aid = request.path_params["eid"], request.path_params["aid"]
-    item, path = artifact(request.app.state.store, eid, aid, request.query_params.get("session_id"))
+    item, path = artifact(
+        request.app.state.store, eid, aid, request.query_params.get("session_id"),
+        request.query_params.get("history_snapshot"),
+    )
+    corrected = finding_artifact_bytes(item, path)
     if request.query_params.get("download") == "1":
+        if corrected is not None:
+            return Response(
+                corrected, media_type="application/octet-stream",
+                headers={"Content-Disposition":
+                         f"attachment; filename*=utf-8''{quote(path.name)}"},
+            )
         return FileResponse(
             path,
             media_type="application/octet-stream",
             filename=path.name,
             content_disposition_type="attachment",
         )
-    with path.open("rb") as handle:
-        raw = handle.read(MAX_PREVIEW + 1)
+    if corrected is not None:
+        raw = corrected
+    else:
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_PREVIEW + 1)
     return JSONResponse(
         {
             **item,
@@ -638,7 +801,7 @@ async def error(request, exc):
 
 def create_app(data_root: Path | None = None, *, scripted=False, dev_origin=None):
     root = data_root or Path(__file__).resolve().parents[2] / ".local"
-    from zero.orchestrator.ownership import WorkspaceOwnership
+    from zero.runtime.ownership import WorkspaceOwnership
 
     ownership = WorkspaceOwnership(root)
     ownership.__enter__()

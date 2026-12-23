@@ -17,7 +17,7 @@ npm --prefix ui/web run build
 uv run --project ui/server zero-web
 ```
 
-Open `http://127.0.0.1:4318`. Opening Studio does not start a model or target request. Create an attack, enter a target and goal, and use **Fill from template** to build a `pentest.md` with a `zero-scope` block. Enter one pinned `ORIGIN=IP:PORT` route for each allowed origin before starting. Studio offers orchestrated and single agent runs. Its active runtime uses Codex in Kali; Claude, Swarm, Ralph, and recorded audit replay are not part of this execution path.
+Open `http://127.0.0.1:4318`. Opening Studio does not start a model or target request. Create an attack, enter a target and goal, and use **Fill from template** to build a `pentest.md` with a `zero-scope` block. Enter one pinned `ORIGIN=IP:PORT` route for each allowed origin before starting. Studio offers orchestrated, single agent, and opt-in Swarm runs. All run Codex in Kali.
 
 ### Terminal run
 
@@ -43,13 +43,17 @@ uv run --project /path/to/zero-day zero run \
   --target-route 'https://app.example:443=203.0.113.10:443'
 ```
 
-`zero run` uses orchestrated mode by default. `--execution-mode a` selects one investigator with independent validators. `--daybreak-blue --model gpt-6-sol` requests Daybreak Blue on each Codex turn and checks access before starting an actor. See [CLI.md](CLI.md) for budgets and other flags.
+`zero run` uses orchestrated mode by default. `--execution-mode a` selects one investigator with independent validators. `--execution-mode swarm` starts an operator-approved plan and concurrent task board; the CLI pauses for plan review. `zero resume --journal PATH` continues an interrupted Swarm run from its saved board and frozen scope. In Studio, a message after an incomplete Swarm run continues its approved plan and open tasks in the same session, with a fresh bounded attempt window. Add `--interactive` to enter another goal after a completed run; each goal starts a new native run with bounded journal context. Saved findings are available through read-only list and read tools, so their full contents are not inserted into the prompt. `--daybreak-blue --model gpt-6-sol` requests Daybreak Blue on each Codex turn and checks access before starting an actor. See [CLI.md](CLI.md) for budgets and other flags.
 
 ## Runtime and evidence
 
 The agent and its native tools run inside networkless Kali actor containers. A host gateway forwards only pinned provider and target origins, enforces the frozen `zero-scope` policy, and handles HTTPS inspection. A host Command Validator reviews proposed native actions; ambiguous actions ask the operator. The host records runtime events in SQLite and owns finding verdicts. A pentester can submit a candidate, but only an independent Finding Validator can confirm or reject it.
 
-The host engagement directory is not mounted into an actor container. Each run gets a fresh private work directory, immutable `pentest.md` snapshot, and separate evidence and journal paths. The CLI prints the journal path. Studio mirrors reviewed journal events, findings, and run artifacts into the attack workspace. Ending a session verifies container cleanup before marking it closed.
+The Codex review hook is fail-open on a hook crash or timeout by the operator's
+explicit choice. Normal hook decisions still pass through review. The frozen
+scope gateway continues to restrict network destinations independently.
+
+The host engagement directory is not mounted into an actor container. Each run gets a fresh private work directory, immutable `pentest.md` snapshot, and separate evidence and journal paths. The CLI prints the journal path; `zero audit --journal PATH` reads its committed native events. Studio mirrors journal events, findings, and run artifacts into the attack workspace. Ending a session verifies container cleanup before marking it closed.
 
 Scope and pinned routes are required. A run stops when the Docker image, Codex authentication, provider connection, or target routing preflight fails. Zero does not fall back to host tool execution.
 
@@ -86,4 +90,4 @@ Previously saved observations can be compared without rerunning either suite.
 See [benchmarks/capability_compare.md](benchmarks/capability_compare.md) and
 [benchmarks/bountybench/README.md](benchmarks/bountybench/README.md).
 
-[architecture.md](architecture.md) describes the native boundaries. [ui/README.md](ui/README.md) covers Studio operation and tests. [refactor.md](refactor.md) records the original migration design and historical gates.
+[architecture.md](architecture.md) describes the native boundaries. [ui/README.md](ui/README.md) covers Studio operation and tests.

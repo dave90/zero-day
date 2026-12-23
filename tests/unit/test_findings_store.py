@@ -71,3 +71,26 @@ def test_all_records_filter(tmp_path: Path):
         s.promote(rec, verdict)  # type: ignore[arg-type]
     assert len(s.all_records()) == 3
     assert len(s.all_records("confirmed")) == 1
+
+
+def test_unscored_validation_export_does_not_claim_zero_cvss(tmp_path: Path):
+    store = FindingsStore(tmp_path)
+    finding = _finding()
+    unscored = _validation(cvss40_vector="", cvss40_score=0.0)
+    record = FindingRecord(id=new_finding_id(), finding=finding,
+                           validation=unscored, dedup_hash=dedup_hash(finding))
+    text = store.promote(record, "confirmed").read_text(encoding="utf-8")
+    assert "**CVSS 4.0:** Unscored" in text
+    assert "**CVSS 4.0:** 0.0" not in text
+
+    scored_zero = record.model_copy(update={
+        "validation": _validation(cvss40_vector="CVSS:4.0/AV:L", cvss40_score=0.0),
+    })
+    text = store.promote(scored_zero, "confirmed").read_text(encoding="utf-8")
+    assert "**CVSS 4.0:** 0.0 (`CVSS:4.0/AV:L`)" in text
+
+    no_score = record.model_copy(update={
+        "validation": _validation(cvss40_vector="CVSS:4.0/AV:L", cvss40_score=None),
+    })
+    text = store.promote(no_score, "confirmed").read_text(encoding="utf-8")
+    assert "**CVSS 4.0:** Unscored" in text

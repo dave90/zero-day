@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 from zero.runtime import HostEvent, RuntimeJournal
-from zero.runtime.command_review import ActionProposal, ReviewVerdict
+from zero.runtime.command_review import (
+    OPERATOR_REVIEW_TIMEOUT_SECONDS, ActionProposal, ReviewVerdict,
+)
 from zero.runtime.native_cli import NativeRunReport
 from zero.runtime.native_single_flow import NativeSingleFlowResult
 from zero_web import native_worker
@@ -19,7 +22,7 @@ async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call
         "version": 1, "action": "init", "command_id": "init-1", "run_id": "run-1",
         "native_run_root": str(run_root), "target_routes": ["route"],
         "config": {"container_image": "unused", "goal": "Read fixture",
-                   "llm_timeout": 10, "max_total_subagents": 0},
+                   "llm_timeout": 10, "max_total_subagents": 1},
     }
     input_lines: asyncio.Queue[str] = asyncio.Queue()
     input_lines.put_nowait(json.dumps(first))
@@ -93,6 +96,8 @@ async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call
     assert first_question["scope_digest"] == "a" * 64
     assert first_question["options"] == ["Deny action", "Approve this action"]
     assert first_question["free_form"] is False
+    assert abs(first_question["expires_at"] - time.time()
+               - OPERATOR_REVIEW_TIMEOUT_SECONDS) < 5
 
     await input_lines.put(json.dumps({"version": 1, "action": "answer",
                                       "command_id": "wrong", "body": {

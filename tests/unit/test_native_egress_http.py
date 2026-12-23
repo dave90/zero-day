@@ -11,7 +11,7 @@ import pytest
 
 import zero.container.native_egress as native_egress
 from zero.container.native_egress import MAX_REQUEST_BODY, GatewayEndpoint, ScopeGateway
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md
 
 
 ALLOWED = "http://app.test:8080"

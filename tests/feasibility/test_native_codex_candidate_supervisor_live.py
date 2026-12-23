@@ -14,7 +14,7 @@ from zero.container.native_egress import GatewayEndpoint
 from zero.container.native_layout import prepare_native_layout
 from zero.findings.store import FindingsStore
 from zero.llm.agent_session import AgentEvent, AgentSession
-from zero.orchestrator.frozen_scope import Origin
+from zero.runtime.frozen_scope import Origin
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.finding_projector import NativeFindingProjector
 from zero.runtime.journal import RuntimeJournal

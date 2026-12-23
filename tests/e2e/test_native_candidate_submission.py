@@ -15,11 +15,12 @@ from zero.container.native_egress import GatewayEndpoint
 from zero.container.native_layout import prepare_native_layout
 from zero.findings.store import FindingsStore
 from zero.llm.agent_session import AgentEvent, AgentSession
-from zero.orchestrator.frozen_scope import Origin
+from zero.runtime.frozen_scope import Origin
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.finding_projector import NativeFindingProjector
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
+from zero.runtime.native_continuation import stage_prior_findings
 
 
 IMAGE = os.environ.get("ZERO_NATIVE_IMAGE", "zero-sandbox:latest")
@@ -79,6 +80,10 @@ async def test_native_mcp_candidate_is_journaled_then_pending_only(tmp_path: Pat
     layout = prepare_native_layout(engagement, tmp_path / "private-run")
     auth_source = tmp_path / "fake-host-auth.json"
     auth_source.write_text('{"synthetic":true}', encoding="utf-8")
+    (tmp_path / "host-journal").mkdir(mode=0o700)
+    prior = stage_prior_findings(tmp_path / "host-journal", [{
+        "path": "confirmed/known.md", "content": "severity_hint: high\n",
+    }])
     with RuntimeJournal(tmp_path / "host-journal" / "events.sqlite3") as journal:
         supervisor = _FakeCodexSupervisor(
             journal, layout, image=IMAGE,
@@ -88,6 +93,7 @@ async def test_native_mcp_candidate_is_journaled_then_pending_only(tmp_path: Pat
             target_routes={Origin("http", "host.docker.internal", 8080):
                            GatewayEndpoint("127.0.0.1", 8080)},
             codex_binary="/usr/local/bin/fake-codex",
+            prior_findings_dir=prior,
         )
         try:
             await supervisor.start(timeout=45)
@@ -102,6 +108,7 @@ async def test_native_mcp_candidate_is_journaled_then_pending_only(tmp_path: Pat
             assert mcp["env"] == {
                 "PYTHONPATH": "/opt/zero",
                 "ZERO_FINDING_SOCKET": "/tmp/zero-findings/candidate.sock",
+                "ZERO_PRIOR_FINDINGS_DIR": "/prior-findings",
             }
             assert mcp["default_tools_approval_mode"] == "approve"
             isolated = subprocess.run([
@@ -109,6 +116,22 @@ async def test_native_mcp_candidate_is_journaled_then_pending_only(tmp_path: Pat
                 "/bin/sh", "-c", "test ! -e /work/.pentest/findings",
             ], capture_output=True, timeout=10)
             assert isolated.returncode == 0
+            prior_read = subprocess.run([
+                "docker", "exec", "--user", "10001:10001", supervisor.name,
+                "python3", "-c", (
+                    "from zero.runtime.finding_mcp import list_prior_findings, "
+                    "read_prior_finding; "
+                    "assert list_prior_findings()['files'][0]['path'] == 'confirmed/known.md'; "
+                    "assert 'severity_hint: high' in "
+                    "read_prior_finding('confirmed/known.md')['content']"
+                ),
+            ], capture_output=True, text=True, timeout=15)
+            assert prior_read.returncode == 0, prior_read.stderr
+            prior_write = subprocess.run([
+                "docker", "exec", "--user", "10001:10001", supervisor.name,
+                "/bin/sh", "-c", "echo changed > /prior-findings/confirmed/known.md",
+            ], capture_output=True, timeout=15)
+            assert prior_write.returncode != 0
             await supervisor.start_turn("submit candidate", turn_id="candidate-turn")
             finished = await supervisor.wait_turn("candidate-turn", timeout=45)
             assert finished["payload"]["status"] == "completed"

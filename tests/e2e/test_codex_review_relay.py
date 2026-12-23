@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from zero.orchestrator.frozen_scope import freeze_pentest_md
+from zero.runtime.frozen_scope import freeze_pentest_md
 from zero.runtime.command_review import (
     CommandReviewService,
     DockerExecReviewBridge,

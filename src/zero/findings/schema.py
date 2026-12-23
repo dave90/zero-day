@@ -38,9 +38,15 @@ class Validation(BaseModel):
         default="",
         description="CVSS 4.0 vector, e.g. 'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N'",
     )
-    cvss40_score: float = Field(default=0.0, ge=0.0, le=10.0)
+    cvss40_score: float | None = Field(default=None, ge=0.0, le=10.0)
     cwe: str = ""  # may refine the agent's CWE
     additional_evidence: str = ""
+
+    @property
+    def has_cvss40_score(self) -> bool:
+        """An omitted vector leaves the legacy default score unscored."""
+        return (self.cvss40_score is not None and
+                self.cvss40_vector.strip().startswith("CVSS:4.0/"))
 
 
 class FindingRecord(BaseModel):
@@ -53,7 +59,7 @@ class FindingRecord(BaseModel):
     duplicate_of: str | None = None
     created_at: float = Field(default_factory=time.time)
     submitted_by: str = "pentest"
-    # Native journal provenance. Empty for records created by legacy agent loops.
+    # Native journal provenance; defaults support reading older finding records.
     source_session_id: str = ""
     source_run_id: str = ""
     source_turn_id: str = ""

@@ -44,13 +44,20 @@ def validate_config(raw: dict) -> dict:
         if field["choices"] and value not in field["choices"]:
             raise ValueError(f"Invalid {field['label']}")
     for key in ("native_lead_max_turns", "native_pentester_max_turns",
-                "native_validator_max_turns"):
+                "native_validator_max_turns", "native_swarm_lead_max_turns",
+                "native_swarm_worker_max_turns"):
         if not 1 <= cfg[key] <= 100:
             raise ValueError(f"{key} must be between 1 and 100")
-    if not 1 <= cfg["max_subagents"] <= 3:
-        raise ValueError("Max concurrent actors must be between 1 and 3")
-    if not 1 <= cfg["max_total_subagents"] <= 9:
-        raise ValueError("Total specialist budget must be between 1 and 9")
+    if not 1 <= cfg["max_subagents"] <= 100:
+        raise ValueError("Max concurrent actors must be between 1 and 100")
+    if not 1 <= cfg["max_total_subagents"] <= 500:
+        raise ValueError("Total specialist budget must be between 1 and 500")
+    if not 1 <= cfg["native_swarm_max_workers"] <= 100:
+        raise ValueError("Swarm worker count must be between 1 and 100")
+    if not 0 <= cfg["native_swarm_children_per_task"] <= 10:
+        raise ValueError("Swarm children per task must be between 0 and 10")
+    if not 1 <= cfg["native_swarm_task_attempts"] <= 20:
+        raise ValueError("Swarm task attempts must be between 1 and 20")
     if not 1 <= cfg["llm_timeout"] <= 1_000_000:
         raise ValueError("Turn timeout must be positive")
     if not cfg["container_image"].strip():
@@ -79,6 +86,13 @@ def command_for(cfg: dict) -> str:
         "--validator-max-turns", str(plan.validator_max_turns),
         "--turn-timeout", str(cfg["llm_timeout"]),
     ]
+    if plan.execution_mode == "swarm":
+        args += [
+            "--max-workers", str(plan.max_workers),
+            "--max-children-per-task", str(plan.max_children_per_task),
+            "--max-task-attempts", str(plan.max_task_attempts),
+            "--swarm-worker-max-turns", str(plan.swarm_worker_max_turns),
+        ]
     if cfg["model"]:
         args += ["--model", cfg["model"]]
     if cfg["native_daybreak_blue"]:

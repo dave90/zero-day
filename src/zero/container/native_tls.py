@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from zero.orchestrator.frozen_scope import Origin
+from zero.runtime.frozen_scope import Origin
 
 
 class TargetTLSAuthority:

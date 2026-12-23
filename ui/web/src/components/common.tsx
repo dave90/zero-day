@@ -114,7 +114,9 @@ export function ExternalHint() {
   );
 }
 export const modeName = (c: Record<string, unknown>) =>
-  c.ralph
+  c.execution_mode === "swarm"
+    ? "Swarm"
+    : c.ralph
     ? "Ralph"
     : Number(c.swarm_size) > 1
       ? "Swarm"

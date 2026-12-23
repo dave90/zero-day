@@ -7,6 +7,9 @@ export const emptyState = (): SessionState => ({
   actors: {},
   tools: {},
   native_activity: [],
+  swarm_board: null,
+  swarm_history: [],
+  swarm_history_truncated: false,
   interactions: {},
   effective: {},
   phase: "",
@@ -32,6 +35,10 @@ export function reduceEvent(
   s.seq = event.seq;
   if (k === "user_text" || !s.run_id) s.run_id = event.run_id;
   if (k === "runtime_state") {
+    if (p.lifecycle === "starting") {
+      s.error = "";
+      s.warning = "";
+    }
     if (p.lifecycle) s.lifecycle = p.lifecycle;
     if (p.activity) s.activity = p.activity;
     Object.entries(p).forEach(([key, v]) => {
@@ -59,7 +66,9 @@ export function reduceEvent(
         m.complete = true;
       });
   } else if (["approval_prompt", "ask_user", "plan_checkpoint"].includes(k)) {
-    const id = p.call_id || p.ask_id || p.request_id;
+    const id = k === "ask_user"
+      ? p.ask_id || p.request_id || p.call_id
+      : p.call_id || p.ask_id || p.request_id;
     s.interactions[id] = { ...p, id, kind: k, actor_id: event.actor_id };
   } else if (k === "interaction_resolved") delete s.interactions[p.request_id];
   else if (["tool_proposal", "tool_running", "tool_observation"].includes(k))
@@ -96,6 +105,16 @@ export function reduceEvent(
   else if (k === "ralph_iteration" || k === "swarm_phase")
     s.phase = p.phase || "";
   else if (k === "finding" && p.finding_id) s.findings[p.finding_id] = p;
+  else if (k === "swarm_board" && p.board && typeof p.board === "object") {
+    s.swarm_board = p.board;
+    const history = [
+      ...(s.swarm_history || []),
+      { operation: p.operation || "", detail: p.detail || {},
+        timestamp: event.timestamp },
+    ];
+    s.swarm_history_truncated = !!s.swarm_history_truncated || history.length > 200;
+    s.swarm_history = history.slice(-200);
+  }
   else if (k === "runtime_error") s.error = p.error;
   else if (k === "runtime_warning") s.warning = p.warning;
   if (["closed", "failed", "interrupted"].includes(s.lifecycle)) {

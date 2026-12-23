@@ -6,9 +6,10 @@ from zero_web.native_plan import native_studio_plan
 
 @pytest.mark.parametrize(
     ("mode", "total", "pentesters", "validators"),
-    [("a", 0, 0, 6), ("a", 1, 0, 1),
-     ("c", 0, 3, 6), ("c", 1, 0, 1), ("c", 2, 1, 1),
-     ("c", 3, 1, 2), ("c", 4, 2, 2), ("c", 6, 3, 3), ("c", 100, 3, 6)],
+    [("a", 1, 0, 1), ("a", 500, 0, 500),
+     ("c", 1, 0, 1), ("c", 2, 1, 1),
+     ("c", 3, 1, 2), ("c", 4, 2, 2), ("c", 6, 3, 3),
+     ("c", 9, 3, 6), ("c", 100, 33, 67), ("c", 500, 166, 334)],
 )
 def test_native_studio_budget_is_bounded_and_names_planned_actors(
     mode, total, pentesters, validators,
@@ -26,10 +27,20 @@ def test_native_studio_budget_is_bounded_and_names_planned_actors(
 
 
 @pytest.mark.parametrize("config", [
-    {"execution_mode": "swarm"},
+    {"execution_mode": "swarm", "max_subagents": 1},
+    {"execution_mode": "swarm", "native_swarm_task_attempts": 0},
     {"execution_mode": "c", "max_total_subagents": -1},
+    {"execution_mode": "c", "max_total_subagents": 0},
+    {"execution_mode": "c", "max_total_subagents": 501},
     {"execution_mode": "c", "max_subagents": 0},
+    {"execution_mode": "c", "max_subagents": 101},
 ])
 def test_native_studio_plan_rejects_invalid_limits(config):
     with pytest.raises(ValueError):
         native_studio_plan(config)
+
+
+def test_swarm_studio_plan_is_opt_in_and_bounded():
+    plan = native_studio_plan({"execution_mode": "swarm"})
+    assert (plan.max_workers, plan.max_children_per_task, plan.max_task_attempts) == (20, 10, 5)
+    assert plan.actor_ids == ("lead",)

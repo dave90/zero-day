@@ -12,17 +12,45 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-from zero.orchestrator.ownership import WorkspaceOwnership
+from zero.runtime.ownership import WorkspaceOwnership
 from zero.runtime.journal import RuntimeJournal
+from zero_web.artifacts import base_for, contained, findings
 from zero_web.native_bridge import NativeJournalStudioBridge
 from zero_web.native_evidence import NativeEvidenceMirror
 from zero_web.native_plan import native_studio_plan
 from zero_web.storage import Store, TERMINAL, identity
+from zero_web.stdio import MAX_COMMAND_BYTES
 
 
 _NATIVE_CONTAINER = re.compile(r"zero-native-[0-9a-f]{12}\Z")
+
+
+def prior_findings_for_session(store: Store, session: dict) -> list[dict[str, str]]:
+    """Select each prior run's provenance-checked finding files once."""
+    if not session.get("findings_source_session_id"):
+        return []
+    eid = session["engagement_id"]
+    sessions = store.sessions(eid)
+    current_index = next(index for index, item in enumerate(sessions)
+                         if item["id"] == session["id"])
+    sources = [item for item in reversed(sessions[current_index + 1:])
+               if item["snapshot"].get("findings")]
+    files_by_id: dict[str, dict[str, str]] = {}
+    for prior in sources:
+        source_root = base_for(store, eid, prior["id"])
+        for record in findings(store, eid, prior["id"]):
+            relative = f"{record['verdict']}/{record['id']}.md"
+            source = contained(source_root, source_root / ".pentest" / "findings" / relative)
+            files_by_id[record["id"]] = {
+                "path": relative, "content": source.read_text(encoding="utf-8"),
+            }
+    files = list(files_by_id.values())
+    if len(json.dumps(files, ensure_ascii=False).encode("utf-8")) > MAX_COMMAND_BYTES // 2:
+        raise ValueError("prior finding files exceed the worker handoff limit")
+    return files
 
 
 async def _docker_output(*args: str) -> tuple[int, str]:
@@ -99,7 +127,16 @@ class Worker:
         self.native_evidence_error_reported = False
 
     def native_run_root(self) -> Path:
-        return self.store.root / "native-runs" / self.sid
+        generation = self.store.session(self.sid).get("resume_generation", 0)
+        if type(generation) is not int or generation < 0 or generation > 100:
+            raise ValueError("Native resume generation is invalid")
+        name = self.sid if generation == 0 else f"{self.sid}-resume-{generation}"
+        return self.store.root / "native-runs" / name
+
+    def native_journal_path(self) -> Path:
+        session = self.store.session(self.sid)
+        return (self.store.root / "native-runs" / f"{self.sid}-host"
+                / f"{session['run_id']}.sqlite3")
 
     async def start(self):
         session = self.store.session(self.sid)
@@ -139,11 +176,18 @@ class Worker:
             asyncio.create_task(self.watch()),
         ]
         try:
+            prior_findings = prior_findings_for_session(self.store, session)
             await self.command(
                 "init",
                 config=session["config"],
+                continuation_context=session.get("continuation_context", ""),
+                findings_readout=session.get("findings_readout", False),
+                prior_findings=prior_findings,
                 run_id=session["run_id"],
                 native_run_root=str(self.native_run_root()),
+                resume_message=session.get("resume_message", ""),
+                **({"resume_journal_path": str(self.native_journal_path())}
+                   if session.get("resume_generation", 0) > 0 else {}),
                 target_routes=session.get("target_routes", []),
                 timeout=90,
             )
@@ -219,6 +263,8 @@ class Worker:
                     )
                 elif data["type"] == "native_binding":
                     self.bind_native(data)
+                elif data["type"] == "native_actor":
+                    self.bind_native_actor(data)
                 elif data["type"] == "ack":
                     future = self.pending.get(data["command_id"])
                     if future and not future.done():
@@ -237,16 +283,16 @@ class Worker:
         if session.get("runtime") != "native_codex" or self.native_journal is not None:
             raise ValueError("Unexpected native journal binding")
         run_id = session["run_id"]
-        expected = (self.native_run_root().parent /
-                    f"{self.native_run_root().name}-host" / f"{run_id}.sqlite3")
+        expected = self.native_journal_path()
         if (data.get("run_id") != run_id or not expected.is_file()
                 or expected.is_symlink() or Path(data.get("journal_path", "")) != expected):
             raise ValueError("Native journal binding differs from this Studio run")
         actors = data.get("actors")
         if (not isinstance(actors, dict) or actors.get("lead") is None
-                or len(actors) > 33 or any(
+                or len(actors) > 2 or any(
                     not isinstance(actor_id, str) or not isinstance(native_sid, str)
-                    or not native_sid.startswith("native-")
+                    or not (native_sid.startswith("native-") or
+                            actor_id == "host-board" and native_sid == f"board-{run_id}")
                     for actor_id, native_sid in actors.items()
                 )):
             raise ValueError("Native actor binding is malformed")
@@ -260,7 +306,7 @@ class Worker:
                 run_root=self.native_run_root(),
                 work_root=self.store.work(session["engagement_id"]),
                 session_id=self.sid,
-                actor_ids=tuple(actors),
+                actor_ids=tuple(actor_id for actor_id in actors if actor_id != "host-board"),
             )
         except BaseException:
             journal.close()
@@ -269,6 +315,38 @@ class Worker:
         self.native_bridges = bridges
         self.native_evidence = evidence
         self.native_pump = asyncio.create_task(self.poll_native())
+
+    def bind_native_actor(self, data: dict) -> None:
+        """Bind a dynamically spawned actor only after journaled startup."""
+        session = self.store.session(self.sid)
+        if self.native_journal is None or data.get("run_id") != session["run_id"]:
+            raise ValueError("Unexpected native actor binding")
+        actor_id = data.get("actor_id")
+        native_sid = data.get("session_id")
+        plan = native_studio_plan(session["config"])
+        if (not isinstance(actor_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", actor_id)
+                or (plan.execution_mode != "swarm" and actor_id not in plan.actor_ids)
+                or not isinstance(native_sid, str)
+                or native_sid != "native-" + hashlib.sha256(
+                    f"{session['run_id']}:{actor_id}".encode(),
+                ).hexdigest()[:24]):
+            raise ValueError("Native actor identity is invalid")
+        if any(bridge.native_session_id == native_sid for bridge in self.native_bridges):
+            return
+        rows = self.native_journal.events_after(native_sid)
+        if not any(row["origin"] == "supervisor"
+                   and row["event"]["kind"] == "session_started"
+                   and row["event"]["run_id"] == session["run_id"]
+                   and row["event"]["actor_id"] == actor_id for row in rows):
+            raise ValueError("Native actor has no host startup event")
+        if len(self.native_bridges) >= 5000:
+            raise ValueError("Native actor projection exceeds its limit")
+        self.native_bridges.append(NativeJournalStudioBridge(
+            journal=self.native_journal, store=self.store, studio_session_id=self.sid,
+            native_session_id=native_sid, run_id=session["run_id"], actor_id=actor_id,
+        ))
+        if self.native_evidence is not None:
+            self.native_evidence.actor_ids = (*self.native_evidence.actor_ids, actor_id)
 
     async def poll_native(self) -> None:
         try:
@@ -339,17 +417,37 @@ class Worker:
     async def recover_native_files(self) -> None:
         """Mirror the stopped actors and seal exactly this Studio session."""
         session = self.store.session(self.sid)
-        actors = native_studio_plan(session["config"]).actor_ids
-        journal_path = (self.native_run_root().parent / f"{self.sid}-host"
-                        / f"{session['run_id']}.sqlite3")
+        plan = native_studio_plan(session["config"])
+        planned = set(plan.actor_ids)
+        actors = ("lead",)
+        journal_path = self.native_journal_path()
         if journal_path.is_symlink():
             raise ValueError("Native host journal is redirected")
         if journal_path.is_file():
             with RuntimeJournal(journal_path) as journal:
-                for actor_id in actors:
-                    native_sid = "native-" + hashlib.sha256(
+                streams = {
+                    actor_id: "native-" + hashlib.sha256(
                         f"{session['run_id']}:{actor_id}".encode(),
                     ).hexdigest()[:24]
+                    for actor_id in actors
+                }
+                if session["config"].get("execution_mode") == "swarm":
+                    streams["host-board"] = f"board-{session['run_id']}"
+                for row in journal.events_for_run(session["run_id"]):
+                    event = row["event"]
+                    actor_id, native_sid = event["actor_id"], event["session_id"]
+                    if plan.execution_mode == "swarm":
+                        include = (row["origin"] == "supervisor"
+                                   and event["kind"] == "session_started")
+                    else:
+                        include = (actor_id in planned
+                                   and native_sid == "native-" + hashlib.sha256(
+                                       f"{session['run_id']}:{actor_id}".encode(),
+                                   ).hexdigest()[:24])
+                    if include:
+                        streams[actor_id] = native_sid
+                actors = tuple(actor_id for actor_id in streams if actor_id != "host-board")
+                for actor_id, native_sid in streams.items():
                     bridge = NativeJournalStudioBridge(
                         journal=journal, store=self.store, studio_session_id=self.sid,
                         native_session_id=native_sid, run_id=session["run_id"], actor_id=actor_id,
@@ -449,25 +547,47 @@ class Worker:
             )
 
     def seal_files(self, eid, context, files_root="zero_files", goal_id=None):
-        # Only file copying leaves the event loop; SQLite stays on its owner thread.
+        # Publish each generation once. A resumed run must never merge files into
+        # an archive already shown to the operator as sealed.
         work = self.store.root / "engagements" / eid / "work"
-        destination = work.parent / "history" / self.sid
+        generation = self.store.session(self.sid).get("resume_generation", 0)
+        if type(generation) is not int or not 0 <= generation <= 100:
+            raise ValueError("Native resume generation is invalid")
+        name = self.sid if generation == 0 else f"{self.sid}-resume-{generation}"
         if goal_id:
-            destination = destination / "goals" / goal_id
-        destination.mkdir(parents=True, exist_ok=True)
-        for name in (".pentest", "pentest.md", files_root):
-            source = work / name
-            if source.is_symlink() or not source.exists():
-                continue
-            if source.is_dir():
-                shutil.copytree(source, destination / name, symlinks=True, dirs_exist_ok=True)
-            else:
-                shutil.copy2(source, destination / name)
-        source = work / ".native_artifacts" / self.sid
-        if source.is_dir() and not source.is_symlink():
-            shutil.copytree(source, destination / ".native_artifacts" / self.sid,
-                            symlinks=True, dirs_exist_ok=True)
-        (destination / "pentest.md").write_text(context, encoding="utf-8", newline="")
+            if re.fullmatch(r"[0-9a-f]{32}", goal_id) is None:
+                raise ValueError("Invalid native goal ID")
+            name += f"-goal-{goal_id}"
+        parent = work.parent / "history"
+        if parent.is_symlink():
+            raise ValueError("Sealed history directory is redirected")
+        parent.mkdir(parents=True, exist_ok=True)
+        destination = parent / name
+        if destination.is_symlink():
+            raise ValueError("Sealed history path is redirected")
+        if destination.is_dir():
+            return destination.relative_to(self.store.root).as_posix()
+        stage = Path(tempfile.mkdtemp(prefix=".seal-", dir=parent))
+        try:
+            for item in (".pentest", "pentest.md", files_root):
+                source = work / item
+                if source.is_symlink() or not source.exists():
+                    continue
+                if source.is_dir():
+                    shutil.copytree(source, stage / item, symlinks=True)
+                else:
+                    shutil.copy2(source, stage / item)
+            source = work / ".native_artifacts" / self.sid
+            if source.is_dir() and not source.is_symlink():
+                shutil.copytree(source, stage / ".native_artifacts" / self.sid,
+                                symlinks=True)
+            (stage / "pentest.md").write_text(context, encoding="utf-8", newline="")
+            if destination.exists() or destination.is_symlink():
+                raise ValueError("Sealed history path already exists")
+            stage.rename(destination)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
         return destination.relative_to(self.store.root).as_posix()
 
     async def close(self):
@@ -497,7 +617,7 @@ class Manager:
                 snapshot = session["snapshot"]
                 if (session.get("runtime") == "native_codex"
                         and (snapshot["effective"].get("cleanup_verified") is not True
-                             or not session["history_path"])):
+                             or not store.has_current_seal(session))):
                     self.recover_native.append(session["id"])
                     prior = snapshot["effective"].get("recovery_prior_lifecycle")
                     if prior not in TERMINAL and snapshot["lifecycle"] in TERMINAL:
@@ -542,10 +662,11 @@ class Manager:
             current = self.store.session(sid)
             snapshot = current["snapshot"]
             cleanup_verified = snapshot["effective"].get("cleanup_verified") is True
-        if cleanup_verified and current["history_path"]:
+        if cleanup_verified and self.store.has_current_seal(current):
             return True
         recovery = Worker(self.store, sid, self.scripted)
-        owner_dir = self.store.root / "native-runs" / f"{sid}-owner"
+        owner_dir = (recovery.native_run_root().parent
+                     / f"{recovery.native_run_root().name}-owner")
         try:
             # An orphaned worker holds this lock until its model and Docker
             # actors exit. Never declare cleanup while it could start a new one.

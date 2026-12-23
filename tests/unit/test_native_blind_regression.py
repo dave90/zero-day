@@ -23,11 +23,10 @@ from tests.regression.native_blind import (
     fence_native_run_containers, persist_native_blind_evidence,
     run_native_with_deadline, score_native_blind,
 )
-from tests.regression.test_regression_blind import PENTEST_MD_TEMPLATE
 from zero.findings.schema import Finding, FindingRecord
 from zero.findings.store import FindingsStore
 from zero.llm.agent_session import AgentEvent
-from zero.orchestrator.frozen_scope import Origin, parse_scope
+from zero.runtime.frozen_scope import Origin, parse_scope
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_cli import NativeRunSettings
 from zero.runtime.native_worker import NativeSessionWorker
@@ -86,14 +85,10 @@ def test_blind_brief_uses_only_operational_context_and_exact_origin():
 def test_sqli_labs_briefs_do_not_reveal_class_or_lesson_location():
     spec = next(target for target in TARGETS if target.name == "sqli-labs")
     native = blind_native_brief(spec, "http://host.docker.internal:18081")
-    legacy = PENTEST_MD_TEMPLATE.format(name=spec.name,
-                                        url="http://host.docker.internal:18081",
-                                        scope_note=spec.blind_scope_note)
-    for brief in (native, legacy):
-        assert "sqli" not in brief.lower()
-        assert "sql injection" not in brief.lower()
-        assert "cwe-89" not in brief.lower()
-        assert "less-1" not in brief.lower()
+    assert "sqli" not in native.lower()
+    assert "sql injection" not in native.lower()
+    assert "cwe-89" not in native.lower()
+    assert "less-1" not in native.lower()
     assert spec.initialization_paths == ("/Less-1/",)
 
 

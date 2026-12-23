@@ -13,7 +13,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from zero.orchestrator.frozen_scope import FrozenScope, ScopeError, freeze_pentest_md
+from zero.runtime.frozen_scope import FrozenScope, ScopeError, freeze_pentest_md
 
 
 @dataclass(frozen=True, slots=True)

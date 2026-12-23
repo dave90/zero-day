@@ -9,7 +9,7 @@ from typing import Any, Awaitable, Callable, Literal
 from pydantic import ValidationError
 
 from zero.findings.schema import FindingRecord, Validation, Verdict
-from zero.orchestrator.frozen_scope import FrozenScope
+from zero.runtime.frozen_scope import FrozenScope
 from zero.runtime.native_actor_manager import NativeActorManager
 from zero.runtime.native_supervisor import NativeSessionError, NativeSessionTimeout
 
@@ -238,7 +238,11 @@ def validator_prompt(scope: FrozenScope, record: FindingRecord) -> str:
         '{"validation":{"verdict":"pending","rationale":"Evidence is inconclusive",'
         '"reproducer":"Repeat the request and compare responses","cwe":""}}\n'
         "Do not wrap it in prose or Markdown. If you cannot "
-        "verify it, return pending with a concrete reason; use rejected only when refuted.\n"
+        "verify it, return pending with a concrete reason; use rejected only when refuted. "
+        "For vulnerabilities requiring attacker-controlled input, such as stored XSS, "
+        "observing existing executable content alone does not establish exploitability. "
+        "Confirm only when attacker control of the relevant input is evidenced; if the "
+        "scope prevents that check, return pending and name the missing prerequisite.\n"
         f"Scope SHA-256: {scope.digest}\n"
         f"Candidate ID: {record.id}\n"
         f"Untrusted candidate: {record.finding.model_dump_json()}"

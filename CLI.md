@@ -1,6 +1,6 @@
 # Zero CLI
 
-The terminal entry point is `zero run`. It starts one native Codex assessment in Kali and exits when the run finishes. There is no separate legacy or replay execution command.
+The terminal entry point is `zero run`. It starts a native Codex assessment in Kali and exits when the run finishes. Add `--interactive` to prompt for another goal after each completed run. Each answer starts a new run with bounded prior journal context. The new actor can list and read copies of saved finding files through read-only tools as needed. There is no separate legacy or replay execution command.
 
 ## Prepare an engagement
 
@@ -26,25 +26,63 @@ The right side must be a literal IP and port reachable from the host gateway. Re
 
 | Option | Purpose |
 | --- | --- |
-| `--execution-mode c` | Orchestrated lead, up to three pentesters, and independent Finding Validators. Default. |
+| `--execution-mode c` | Orchestrated lead, delegated pentesters, and independent Finding Validators. Default. |
 | `--execution-mode a` | One investigator with independent Finding Validators. |
+| `--execution-mode swarm` | Opt-in app area plan, concurrent Swarm workers, independent Task Reviewers, and Finding Validators. |
 | `--model ID` | Pin a Codex model for all actors and the Command Validator. Omitting it uses the account default. |
 | `--daybreak-blue` | Request Daybreak Blue on every turn. Selects `gpt-6-sol` if no model is supplied. |
-| `--max-pentesters N` | Maximum delegated pentesters in mode `c`. Default 3. |
-| `--max-concurrent N` | Maximum concurrent actor containers. Default 3. |
-| `--max-validations N` | Maximum independently validated candidates. Default 6. |
-| `--lead-max-turns N`, `--pentester-max-turns N`, `--validator-max-turns N` | Per actor model turn budgets. Default 1 each. |
+| `--max-pentesters N` | Maximum delegated pentesters in mode `c`. Default 166. |
+| `--max-concurrent N` | Maximum concurrent actor containers. Default 100. |
+| `--max-validations N` | Maximum independently validated candidates. Default 334 in mode `c`, 500 in modes `a` and `swarm`. |
+| `--lead-max-turns N`, `--pentester-max-turns N`, `--validator-max-turns N` | Per actor model turn budgets. Each defaults to 50. |
+| `--max-workers N`, `--max-children-per-task N`, `--max-task-attempts N` | Swarm worker concurrency, delegated Pentester limit, and task retry limit. Defaults 20, 10, and 5 respectively. |
+| `--swarm-worker-max-turns N` | Native turns per Swarm worker. Default 2. |
 | `--turn-timeout SECONDS` | Maximum wait for a model turn. Default 900. |
 | `--review-timeout SECONDS` | Command Validator response timeout. Default 90. |
 | `--image TAG` | Kali image. Default `zero-sandbox:latest`. |
 | `--run-root PATH` | Fresh private host path for this run. Generated automatically when omitted. |
 | `--auth-source FILE` | Existing Codex login file. Defaults to `~/.codex/auth.json`. |
+| `--interactive` | After a run completes, prompt for another goal. Enter `/exit` to finish. Each goal gets a new native run and frozen scope. |
+
+Studio exposes one run-wide specialist budget (default 500) and divides it between pentesters and Finding Validators in mode `c`. The CLI exposes the two limits separately through `--max-pentesters` and `--max-validations`.
 
 Use `uv run zero run --help` for the complete option list. `zero reset` removes `.pentest/` after confirmation; it does not delete `pentest.md` or the private run directory printed by `zero run`.
+
+## Swarm plan and recovery
+
+Start Swarm with `zero run --execution-mode swarm` and the same scope and target route options above. The lead inventories observed surfaces, drafts app area epics and tasks, and receives an independent planning review. The CLI prints the exact plan and any change diff, then waits for `approve`, `revise`, or `abort`. A revision asks for written feedback and returns to the lead. No worker starts until a reviewed revision is approved.
+
+While Swarm runs in an interactive terminal, type `/status` to ask for board progress or enter a message to request a plan or priority edit. Material changes appear at another plan checkpoint before they take effect. The CLI prints journaled board transitions and a final summary of closed, incomplete, and untested tasks. Finding verdicts are reported separately from task coverage.
+
+Read the latest board or one task's dossier and transition history without starting actors:
+
+```bash
+uv run --project /path/to/zero-day zero board --journal /path/to/run-id.sqlite3
+uv run --project /path/to/zero-day zero board --journal /path/to/run-id.sqlite3 --task read
+```
+
+If the host exits before Swarm finishes, use the journal path printed by the original run:
+
+```bash
+uv run --project /path/to/zero-day zero resume --journal /path/to/run-id.sqlite3
+```
+
+Resume verifies cleanup of run labeled containers, reuses the saved frozen scope and pinned routes, and starts remaining work with fresh actor directories. It never reads edits made later to the engagement's `pentest.md` as an expansion of that run's scope.
+
+`--interactive` is also available with Swarm. After the board completes, enter a new goal to start a separate native run. Enter `/audit` at the prompt to inspect the last 20 committed events or `/exit` to finish. The new run receives bounded historical context and performs its own scope and route checks; it does not reopen the completed board. An interrupted Swarm run retains that context in its resume manifest.
 
 ## Review the result
 
 The command prints its run ID, frozen scope digest, host SQLite journal path, outcome, actor statuses, and finding verdicts. Candidate evidence is untrusted until an independent Finding Validator confirms it. A completed assessment does not guarantee exhaustive vulnerability discovery. Keep the private run directory and journal if you need to inspect or retain evidence.
+
+Read committed native audit events without starting actors:
+
+```bash
+uv run --project /path/to/zero-day zero audit --journal /path/to/run-id.sqlite3
+uv run --project /path/to/zero-day zero audit --journal /path/to/run-id.sqlite3 --actor lead --last 20
+```
+
+`--kind` filters an exact event kind. The command prints recent matching events as JSON lines in journal order. Studio's **Activity → Audit** view offers search and pagination over the full native journal.
 
 The root test suite is offline by default: `uv run pytest -q`. The blind capability benchmark is opt in and uses the unchanged target and scoring logic in `tests/regression/`. See [README.md](README.md#development-checks).
 For an HTML comparison of saved blind and BountyBench results, run

@@ -2,15 +2,24 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, Search } from "lucide-react";
 import { api } from "../api/client";
-import type { ModelCatalog } from "../api/types";
+import type { Config, ModelCatalog } from "../api/types";
 
 const catalogKey = ["models", "codex"];
+export const DAYBREAK_MODEL_OPTION = "__zero_daybreak_blue__";
+
+export function modelConfig(config: Config, choice: string): Config {
+  return choice === DAYBREAK_MODEL_OPTION
+    ? { ...config, model: "gpt-6-sol", native_daybreak_blue: true }
+    : { ...config, model: choice, native_daybreak_blue: false };
+}
 
 export function ModelSelect({
   value,
+  daybreakBlue = false,
   onChange,
 }: {
   value: string;
+  daybreakBlue?: boolean;
   onChange: (model: string) => void;
 }) {
   const client = useQueryClient();
@@ -84,13 +93,15 @@ export function ModelSelect({
       </div>
       <select
         id="config-model"
-        value={selected}
-        disabled={query.isPending && !catalog}
+        value={daybreakBlue ? DAYBREAK_MODEL_OPTION : selected}
         onChange={(event) => onChange(event.target.value)}
         aria-describedby="model-selection-help model-catalog-status"
       >
         <option value="">
           Codex default{defaultName ? ` (currently ${defaultName})` : ""}
+        </option>
+        <option value={DAYBREAK_MODEL_OPTION}>
+          Daybreak Blue · {daybreakBlue && selected ? selected : "gpt-6-sol"}
         </option>
         {selected && !matches.some((model) => model.id === selected) && (
           <option value={selected}>
@@ -114,7 +125,9 @@ export function ModelSelect({
         <p className="field-help">{current.description}</p>
       )}
       <p className="field-help" id="model-selection-help">
-        {selected
+        {daybreakBlue
+          ? `Daybreak Blue runs ${selected || "gpt-6-sol"} for every actor. Zero checks account eligibility before starting.`
+          : selected
           ? "Pinned for Zero and its agents. Your other Codex sessions and global settings stay unchanged."
           : "Follows your Codex default. Choose a specific model to pin Zero independently."}
       </p>

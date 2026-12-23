@@ -11,6 +11,7 @@ Linux needs an explicit UID mapping or ownership plan before this is a release g
 from __future__ import annotations
 
 import os
+import json
 import platform
 import shutil
 import subprocess
@@ -31,6 +32,10 @@ FIXTURE_URL = "http://browser-fixture:8765/"
 _HTML = ("<!doctype html><title>Browser fixture</title>"
          "<h1 id='state'>starting</h1>"
          "<a id='download' href='/download'>Download proof</a>"
+         "<a id='script' href='javascript:window.__proof=1'>Proof script</a>"
+         "<form action='/saveprofile' method='post'><button>Update profile</button></form>"
+         "<form action='javascript:window.__proof=2'><button>Script form</button></form>"
+         "<button id='dynamic' onclick=\"location.href='/dynamic'\">Dynamic action</button>"
          "<script>document.querySelector('#state').textContent='JavaScript ready'</script>")
 _SERVER = "\n".join([
     "from http.server import BaseHTTPRequestHandler, HTTPServer",
@@ -134,9 +139,14 @@ def test_candidate_image_has_codex_and_browser_user():
 async def test_mcp_javascript_screenshot_download_and_trace(browser_fixture):
     network, evidence = browser_fixture
     async with _actor("browser-evidence", network, evidence) as session:
-        tools = {tool.name for tool in (await session.list_tools()).tools}
+        listing = (await session.list_tools()).tools
+        tools = {tool.name for tool in listing}
         assert {"browser_navigate", "browser_click", "browser_take_screenshot",
-                "browser_start_tracing", "browser_stop_tracing"} <= tools
+                "browser_start_tracing", "browser_stop_tracing",
+                "browser_inspect_click"} <= tools
+        click = next(tool for tool in listing if tool.name == "browser_click")
+        assert "destination_url" in click.inputSchema["properties"]
+        assert "First call browser_inspect_click" in click.description
         _text(await session.call_tool("browser_start_tracing", {}))
         _text(await session.call_tool("browser_navigate", {"url": FIXTURE_URL}))
         rendered = _text(await session.call_tool("browser_evaluate", {
@@ -144,8 +154,53 @@ async def test_mcp_javascript_screenshot_download_and_trace(browser_fixture):
         }))
         assert "JavaScript ready" in rendered
         _text(await session.call_tool("browser_take_screenshot", {}))
+        inspected = _text(await session.call_tool("browser_inspect_click", {
+            "element": "Download proof", "target": "#download",
+        }))
+        assert '"destination_url":"http://browser-fixture:8765/download"' in inspected
+        described = _text(await session.call_tool("browser_inspect_click", {
+            "element": "Download proof link", "target": "e27",
+        }))
+        assert '"destination_url":"http://browser-fixture:8765/download"' in described
+        assert json.loads(described)["target_selector"] == "#download"
+        css_target = _text(await session.call_tool("browser_inspect_click", {
+            "element": "Download proof", "target": "a[href='/download']",
+        }))
+        assert json.loads(css_target)["matched_by_selector"] is True
+        assert json.loads(css_target)["destination_url"] == "http://browser-fixture:8765/download"
+        script_target = _text(await session.call_tool("browser_inspect_click", {
+            "element": "Proof script", "target": "a[href='javascript:window.__proof=1']",
+        }))
+        assert json.loads(script_target)["status"] == "ambiguous"
+        assert json.loads(script_target)["reason"] == "JavaScript link has no HTTP destination"
+        form = _text(await session.call_tool("browser_inspect_click", {
+            "element": "Update profile button", "target": "e28",
+        }))
+        assert '"destination_url":"http://browser-fixture:8765/saveprofile"' in form
+        assert '"method":"POST"' in form
+        assert json.loads(form)["target_selector"].endswith("button:nth-of-type(1)")
+        script_form = _text(await session.call_tool("browser_inspect_click", {
+            "element": "Script form", "target": "form:nth-of-type(2) > button:nth-of-type(1)",
+        }))
+        assert json.loads(script_form)["status"] == "ambiguous"
+        assert json.loads(script_form)["reason"] == "Form has no HTTP destination"
+        dynamic = _text(await session.call_tool("browser_inspect_click", {
+            "element": "Dynamic action", "target": "#dynamic",
+        }))
+        assert '"status":"ambiguous"' in dynamic
+        mismatch = await session.call_tool("browser_click", {
+            "element": "Download proof", "target": "#download",
+            "destination_url": "http://browser-fixture:8765/other",
+        })
+        assert mismatch.isError
+        opaque = await session.call_tool("browser_click", {
+            "element": "Download proof link", "target": "e27",
+            "destination_url": "http://browser-fixture:8765/download",
+        })
+        assert opaque.isError
         _text(await session.call_tool("browser_click", {
             "element": "Download proof", "target": "#download",
+            "destination_url": "http://browser-fixture:8765/download",
         }))
         _text(await session.call_tool("browser_stop_tracing", {}))
 

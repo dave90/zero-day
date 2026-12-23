@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Mapping
 from urllib.parse import urlsplit
 
-from zero.orchestrator.frozen_scope import (
+from zero.runtime.frozen_scope import (
     FrozenScope, Origin, ScopeError, TargetDecision, parse_scope, target_origin,
 )
 from zero.container.native_tls import TargetTLSAuthority

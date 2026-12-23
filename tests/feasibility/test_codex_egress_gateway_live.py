@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from zero.container.native_egress import DockerExecEgressRelay, GatewayEndpoint, ScopeGateway
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md
 
 
 pytestmark = [pytest.mark.docker, pytest.mark.live, pytest.mark.live_codex]

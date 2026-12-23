@@ -16,7 +16,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from zero.container.native_egress import DockerExecEgressRelay, GatewayEndpoint, ScopeGateway
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md
 
 
 IMAGE = os.environ.get("ZERO_NATIVE_IMAGE", "zero-sandbox:latest")

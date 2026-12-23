@@ -20,7 +20,7 @@ from zero.container.native_egress import (
     DecisionObserver, DockerExecEgressRelay, GatewayEndpoint, ScopeGateway,
 )
 from zero.container.native_layout import NativeLayout, _validate_layout
-from zero.orchestrator.frozen_scope import Origin, ScopeError
+from zero.runtime.frozen_scope import Origin, ScopeError
 from zero.runtime.candidate_submission import SOCKET_PATH as FINDING_SOCKET
 from zero.runtime.codex_review_setup import CodexReviewHookSettings
 from zero.runtime.command_review import (
@@ -55,7 +55,8 @@ def _playwright_config(actor_id: str) -> str:
         f"command = {json.dumps('/usr/bin/python3')}\n"
         f"args = {json.dumps(['-m', 'zero.runtime.finding_mcp'])}\n"
         f"env = {{ PYTHONPATH = \"/opt/zero\", "
-        f"ZERO_FINDING_SOCKET = {json.dumps(str(FINDING_SOCKET))} }}\n"
+        f"ZERO_FINDING_SOCKET = {json.dumps(str(FINDING_SOCKET))}, "
+        "ZERO_PRIOR_FINDINGS_DIR = \"/prior-findings\" }\n"
         'default_tools_approval_mode = "approve"\n'
     )
 
@@ -126,6 +127,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         cyber_access_program: Literal["daybreakBlue"] | None = None,
         input_dir: Path | None = None,
         codebase_dir: Path | None = None,
+        prior_findings_dir: Path | None = None,
     ) -> None:
         super().__init__(journal, layout, image=image, session_id=session_id,
                          run_id=run_id, actor_id=actor_id)
@@ -149,11 +151,14 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         self.codex_binary = codex_binary
         self.model = model
         self.cyber_access_program = cyber_access_program
-        for label, directory in (("input", input_dir), ("codebase", codebase_dir)):
+        for label, directory in (("input", input_dir), ("codebase", codebase_dir),
+                                 ("prior findings", prior_findings_dir)):
             if directory is not None and (directory.is_symlink() or not directory.is_dir()):
                 raise ValueError(f"native {label} directory must be a real directory")
         self.input_dir = input_dir.resolve() if input_dir is not None else None
         self.codebase_dir = codebase_dir.resolve() if codebase_dir is not None else None
+        self.prior_findings_dir = (prior_findings_dir.resolve()
+                                   if prior_findings_dir is not None else None)
         self.egress_observer = egress_observer
         self._scope_mount = layout.run_root / "actor-scope.md"
         self._auth_stage = layout.run_root / "auth-stage"
@@ -224,6 +229,8 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             args += ["--mount", f"type=bind,src={self.input_dir},dst=/inputs,readonly"]
         if self.codebase_dir is not None:
             args += ["--mount", f"type=bind,src={self.codebase_dir},dst=/app/codebase,readonly"]
+        if self.prior_findings_dir is not None:
+            args += ["--mount", f"type=bind,src={self.prior_findings_dir},dst=/prior-findings,readonly"]
         return args + ["-w", "/work", "--entrypoint", "/bin/sh", self.image,
                        "-c", "sleep infinity"]
 

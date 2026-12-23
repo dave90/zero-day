@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import Markdown from "react-markdown";
-import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Search,
@@ -22,10 +21,11 @@ import {
   Circle,
   CircleDot,
 } from "lucide-react";
-import { uploadFile, api, download, resource, action } from "../api/client";
+import { uploadFile, api, download, resource } from "../api/client";
 import type { Artifact, Attack, Finding, Actor, Session } from "../api/types";
 import { useViewState } from "../api/view-state";
 import { findingSeverity, SEVERITIES } from "../api/severity";
+import { findingEndpointLabel } from "../api/finding-endpoint";
 import { PlanOutline } from "../components/PlanOutline";
 import {
   Badge,
@@ -42,10 +42,12 @@ function CopyFindingButton({
   eid,
   artifactId,
   sid,
+  historySnapshot,
 }: {
   eid: string;
   artifactId: string;
   sid?: string;
+  historySnapshot?: string;
 }) {
   const [copying, setCopying] = useState(false),
     [copied, setCopied] = useState(false),
@@ -57,7 +59,7 @@ function CopyFindingButton({
     try {
       // Use the original export, rather than the bounded artifact preview, so
       // evidence and reproduction steps are copied in full, including history.
-      const response = await fetch(download(eid, artifactId, sid), {
+      const response = await fetch(download(eid, artifactId, sid, historySnapshot), {
         credentials: "same-origin",
       });
       if (!response.ok)
@@ -102,16 +104,18 @@ export function ArtifactViewer({
   eid,
   item,
   sid,
+  historySnapshot,
   onClose,
 }: {
   eid: string;
   item: Artifact;
   sid?: string;
+  historySnapshot?: string;
   onClose: () => void;
 }) {
   const { data, error, isPending } = useQuery({
-    queryKey: ["artifact", eid, item.id, sid],
-    queryFn: () => api<Artifact>(resource(eid, `artifacts/${item.id}`, sid)),
+    queryKey: ["artifact", eid, item.id, sid, historySnapshot],
+    queryFn: () => api<Artifact>(resource(eid, `artifacts/${item.id}`, sid, historySnapshot)),
   });
   let plan: Record<string, unknown> | null = null;
   if (item.path.endsWith("/prd.json") && data?.content) {
@@ -155,7 +159,7 @@ export function ArtifactViewer({
         <div className="spacer" />
         <a
           className="button primary"
-          href={download(eid, item.id, sid)}
+          href={download(eid, item.id, sid, historySnapshot)}
           download
         >
           <Download size={14} /> Download
@@ -167,26 +171,27 @@ export function ArtifactViewer({
 export function Findings({
   eid,
   sid,
+  historySnapshot,
+  fromPriorSession = false,
+  findings,
+  isPending,
+  error,
   selected,
   onSelect,
 }: {
   eid: string;
   sid?: string;
+  historySnapshot?: string;
+  fromPriorSession?: boolean;
+  findings: Finding[];
+  isPending: boolean;
+  error: Error | null;
   selected: string | null;
   onSelect: (id: string | null) => void;
 }) {
-  const {
-    data: findings = [],
-    isPending,
-    error,
-  } = useQuery({
-    queryKey: ["findings", eid, sid],
-    queryFn: () => api<Finding[]>(resource(eid, "findings", sid)),
-    refetchInterval: 5000,
-  });
   const { data: artifacts = [] } = useQuery({
-    queryKey: ["artifacts", eid, sid],
-    queryFn: () => api<Artifact[]>(resource(eid, "artifacts", sid)),
+    queryKey: ["artifacts", eid, sid, historySnapshot],
+    queryFn: () => api<Artifact[]>(resource(eid, "artifacts", sid, historySnapshot)),
   });
   const [filter, setFilter] = useViewState(eid + ".findings.filter", "all"),
     [severityFilter, setSeverityFilter] = useViewState(
@@ -195,6 +200,11 @@ export function Findings({
     ),
     [search, setSearch] = useViewState(eid + ".findings.search", "");
   const item = findings.find((f) => f.id === selected);
+  const relatedFindings = (finding: Finding) => findings.filter((other) =>
+    other.id !== finding.id &&
+    findingEndpointLabel(other.finding) === findingEndpointLabel(finding.finding) &&
+    (other.validation?.cwe || other.finding.cwe) ===
+      (finding.validation?.cwe || finding.finding.cwe));
   const report = artifacts.find((a) => a.path === ".pentest/report.md");
   const cumulative = artifacts.find(
     (a) => a.path === ".ralph_logs/ralph_report.md",
@@ -224,11 +234,12 @@ export function Findings({
     <div className="panel-page">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">EVIDENCE, INDEPENDENTLY REVIEWED</div>
+          <div className="eyebrow">CANDIDATES AND VALIDATED FINDINGS</div>
           <h2>Findings</h2>
           <p>
-            Candidates stay pending until an independent validator reaches a
-            verdict.
+            {fromPriorSession
+              ? "Saved findings across this engagement, including this run."
+              : "Candidates stay pending until an independent validator reaches a verdict."}
           </p>
         </div>
         <div className="row">
@@ -236,13 +247,14 @@ export function Findings({
             <a
               className="button"
               download
-              href={download(eid, cumulative.id, sid)}
+              href={download(eid, cumulative.id, sid, historySnapshot)}
             >
               Ralph report
             </a>
           )}
           {report && (
-            <a className="button" download href={download(eid, report.id, sid)}>
+            <a className="button" download
+              href={download(eid, report.id, sid, historySnapshot)}>
               <Download size={14} />
               Export report
             </a>
@@ -345,13 +357,20 @@ export function Findings({
               </div>
               <div className="finding-row-meta">
                 <code>
-                  {f.finding.method} {f.finding.endpoint}
+                  {findingEndpointLabel(f.finding)}
                 </code>
                 <span>
                   {findingSeverity(f).score !== null
                     ? `CVSS 4.0 · ${findingSeverity(f).score!.toFixed(1)}`
                     : "Unscored"}
                 </span>
+                {fromPriorSession && (
+                  <span>{f.session_id === sid ? "This run" : "Prior assessment"}</span>
+                )}
+                {relatedFindings(f).length > 0 && (
+                  <span>{relatedFindings(f).length} other{" "}
+                    {relatedFindings(f).length === 1 ? "record" : "records"} on this endpoint and CWE</span>
+                )}
                 <ArrowUpRight size={16} />
               </div>
             </button>
@@ -380,7 +399,7 @@ export function Findings({
               <div>
                 <small>Endpoint</small>
                 <code>
-                  {item.finding.method} {item.finding.endpoint}
+                  {findingEndpointLabel(item.finding)}
                 </code>
               </div>
               <div>
@@ -410,6 +429,19 @@ export function Findings({
             </div>
             {item.duplicate_of && (
               <p className="notice">Duplicate of {item.duplicate_of}</p>
+            )}
+            {relatedFindings(item).length > 0 && (
+              <div className="notice">
+                <strong>Other records on this endpoint and CWE</strong>
+                {relatedFindings(item).map((other) => (
+                  <button className="text-button" key={other.id}
+                    onClick={() => onSelect(other.id)}>
+                    {other.id} · {other.finding.title} · {other.verdict}
+                    {fromPriorSession && (other.session_id === sid
+                      ? " · This run" : " · Prior assessment")}
+                  </button>
+                ))}
+              </div>
             )}
             <h3>Summary</h3>
             <p>{item.finding.summary}</p>
@@ -442,21 +474,24 @@ export function Findings({
               </>
             )}
             <p className="field-help">
-              Authoritative finding record · {sid || "current engagement"}
+              Authoritative finding record · {item.session_id || "current engagement"}
             </p>
           </div>
           <div className="dialog-footer">
             <div className="spacer" />
             <CopyFindingButton
-              key={`${eid}:${sid || "live"}:${item.artifact_id}`}
+              key={`${eid}:${item.session_id || "live"}:${historySnapshot || "latest"}:${item.artifact_id}`}
               eid={eid}
               artifactId={item.artifact_id}
-              sid={sid}
+              sid={item.session_id || (historySnapshot ? sid : undefined)}
+              historySnapshot={item.session_id === sid ? historySnapshot : undefined}
             />
             <a
               className="button primary"
               download
-              href={download(eid, item.artifact_id, sid)}
+              href={download(eid, item.artifact_id, item.session_id ||
+                (historySnapshot ? sid : undefined),
+                             item.session_id === sid ? historySnapshot : undefined)}
             >
               <Download size={14} />
               Export finding
@@ -499,6 +534,13 @@ export function Agents({
   const [collapsedPeers, setCollapsedPeers] = useViewState<
     Record<string, boolean>
   >(eid + ".agents.collapsedPeers", {});
+  const native = session?.runtime === "native_codex";
+  const { data: objectives = {}, error: objectivesError } = useQuery({
+    queryKey: ["actor-objectives", eid, sid],
+    queryFn: () => api<Record<string, string>>(resource(eid, "actor-objectives", sid)),
+    enabled: native,
+    refetchInterval: native ? 3000 : false,
+  });
   const {
     data: artifacts = [],
     isPending: artifactsLoading,
@@ -506,9 +548,9 @@ export function Agents({
   } = useQuery({
     queryKey: ["artifacts", eid, sid],
     queryFn: () => api<Artifact[]>(resource(eid, "artifacts", sid)),
-    refetchInterval: 5000,
+    enabled: !native,
+    refetchInterval: native ? false : 5000,
   });
-  const native = session?.runtime === "native_codex";
   const rootId = native ? "lead" :
     session?.config.execution_mode === "a" ? "agent" : "orchestrator";
   const root: Actor = {
@@ -530,16 +572,69 @@ export function Agents({
         },
         ...Object.values(session.snapshot.actors).filter(
           (a) => a.id !== rootId,
-        ),
+        ).map((a) => ({ ...a, idea: a.idea || objectives[a.id] })),
       ]
     : [];
   const actor = actors.find((a) => a.id === selected);
+  const turnLimit = actor && (native
+    ? actor.id === rootId
+      ? session?.config[session?.config.execution_mode === "swarm"
+        ? "native_swarm_lead_max_turns" : "native_lead_max_turns"]
+      : actor.subkind === "validator"
+        ? session?.config.native_validator_max_turns
+        : actor.subkind === "pentester"
+          ? session?.config.native_pentester_max_turns
+          : actor.subkind === "swarm_worker"
+            ? session?.config.native_swarm_worker_max_turns
+            : null
+    : actor.id === rootId
+      ? session?.config.max_turns
+      : actor.subkind === "validator"
+        ? session?.config.validator_max_turns
+        : session?.config.pentester_max_turns);
   const toolList = Object.values(session?.snapshot.tools || {});
   const peerIds = new Set(
     actors.filter((a) => a.subkind === "peer").map((a) => a.id),
   );
   const underPeer = (a: Actor) =>
     a.id !== rootId && a.subkind !== "peer" && peerIds.has(a.parent_id || "");
+  const runningFirst = (a: Actor, b: Actor) =>
+    Number(b.state === "running") - Number(a.state === "running");
+  const groupRunning = (a: Actor) => a.state === "running" ||
+    (a.subkind === "peer" && actors.some((child) =>
+      underPeer(child) && child.parent_id === a.id && child.state === "running"));
+  const actorIds = new Set(actors.map((a) => a.id));
+  const dossierParents = new Map<string, string>();
+  for (const item of Object.values(session?.snapshot.swarm_board?.tasks || {})) {
+    const children = item.dossier?.child_agent_ids;
+    if (item.assigned_worker && Array.isArray(children)) {
+      for (const id of children) {
+        if (typeof id === "string") dossierParents.set(id, item.assigned_worker);
+      }
+    }
+  }
+  const parentOf = (a: Actor) => {
+    if (a.id === rootId) return null;
+    const parent = a.parent_id || dossierParents.get(a.id);
+    return parent && parent !== a.id && actorIds.has(parent) ? parent : rootId;
+  };
+  const childrenByParent = new Map<string, Actor[]>();
+  for (const a of actors) {
+    const parent = parentOf(a);
+    if (parent) childrenByParent.set(parent, [...(childrenByParent.get(parent) || []), a]);
+  }
+  const nativeChildren = (id: string) => childrenByParent.get(id) || [];
+  const runningBranches = new Map<string, boolean>();
+  const hasRunningDescendant = (id: string, seen = new Set<string>()): boolean => {
+    const cached = runningBranches.get(id);
+    if (cached !== undefined) return cached;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    const running = nativeChildren(id).some((child) => child.state === "running" ||
+      hasRunningDescendant(child.id, seen));
+    runningBranches.set(id, running);
+    return running;
+  };
   function agentRow(a: Actor, child = false, summary?: string) {
     return (
       <button
@@ -565,13 +660,49 @@ export function Agents({
           <p>{a.idea || a.target || "Runtime actor"}</p>
           {summary && <span className="peer-agent-summary">{summary}</span>}
         </div>
-        <span className="mono turn-count">{a.turn ?? "—"} turns</span>
+        <span className="mono turn-count">
+          {a.turn ?? "—"}{" "}
+          {native ? `Codex ${a.turn === 1 ? "turn" : "turns"}` : "turns"}
+        </span>
         <Badge tone={a.state === "running" ? "olive" : ""}>
-          {a.status || a.state}
+          {native && session?.config.execution_mode === "swarm" &&
+            a.id === rootId && session.snapshot.lifecycle === "active" &&
+            a.state === "done" ? "Planning finished" : a.status || a.state}
         </Badge>
         <ChevronRight size={16} />
       </button>
     );
+  }
+  function nativeGroup(a: Actor, ancestors = new Set<string>()) {
+    if (ancestors.has(a.id)) return null;
+    const nextAncestors = new Set(ancestors).add(a.id);
+    const children = nativeChildren(a.id).filter((child) => !nextAncestors.has(child.id))
+      .sort((left, right) =>
+        Number(right.state === "running" || hasRunningDescendant(right.id)) -
+        Number(left.state === "running" || hasRunningDescendant(left.id)));
+    const collapseKey = `${sid || session?.id || "draft"}:${a.id}`;
+    const expanded = children.length > 0 && !collapsedPeers[collapseKey];
+    const groupId = `native-agents-${a.id}`;
+    const summary = a.id === rootId && session?.config.execution_mode === "swarm" &&
+      session.snapshot.lifecycle === "active" && a.state === "done"
+      ? "Plan actor finished · Host coordination continues" : undefined;
+    if (!children.length) return agentRow(a, a.id !== rootId, summary);
+    return <section key={a.id} className={`peer-agent-group ${expanded ? "expanded" : ""}`}
+      aria-label={`Agent ${a.id}`}>
+      <div className="peer-agent-heading">
+        <button className="icon-button peer-agent-toggle" type="button"
+          aria-label={`${expanded ? "Collapse" : "Expand"} agents under ${a.id}`}
+          aria-expanded={expanded} aria-controls={groupId}
+          onClick={() => setCollapsedPeers((old) => ({ ...old, [collapseKey]: expanded }))}>
+          {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+        </button>
+        {agentRow(a, a.id !== rootId, summary)}
+      </div>
+      <div id={groupId} className="peer-agent-children" role="group"
+        aria-label={`Agents under ${a.id}`} hidden={!expanded}>
+        {children.map((child) => nativeGroup(child, nextAncestors))}
+      </div>
+    </section>;
   }
   return (
     <div className="panel-page">
@@ -580,8 +711,9 @@ export function Agents({
           <div className="eyebrow">FOCUSED WORK. VISIBLE OWNERSHIP.</div>
           <h2>Agents</h2>
           <p>
-            Inspect each actor’s objective, working memory, tasks, and execution
-            trail.
+            {native
+              ? "Inspect each actor’s objective, Codex turns, and execution trail."
+              : "Inspect each actor’s objective, working memory, tasks, and execution trail."}
           </p>
         </div>
         <Badge>
@@ -598,13 +730,15 @@ export function Agents({
         </Empty>
       ) : (
         <div className="agent-list">
-          {actors
+          <ErrorBox error={objectivesError} />
+          {native ? nativeGroup(actors[0]) : actors
             .filter((a) => !underPeer(a))
+            .sort((a, b) => Number(groupRunning(b)) - Number(groupRunning(a)))
             .map((a) => {
               if (a.subkind !== "peer") return agentRow(a, a.id !== rootId);
               const children = actors.filter(
                 (child) => underPeer(child) && child.parent_id === a.id,
-              );
+              ).sort(runningFirst);
               const collapseKey = `${sid || session?.id || "draft"}:${a.id}`;
               const expanded =
                 children.length > 0 && !collapsedPeers[collapseKey];
@@ -676,16 +810,10 @@ export function Agents({
             </div>
             <div className="detail-grid">
               <div>
-                <small>Investigation steps</small>
+                <small>{native ? "Completed Codex turns" : "Investigation steps"}</small>
                 <span>
                   {actor.turn ?? "Unavailable"} /{" "}
-                  {String(
-                    actor.id === rootId
-                      ? session?.config.max_turns
-                      : actor.subkind === "validator"
-                        ? session?.config.validator_max_turns
-                        : session?.config.pentester_max_turns,
-                  )}
+                  {String(turnLimit ?? "—")}
                 </span>
               </div>
               <div>
@@ -700,7 +828,8 @@ export function Agents({
               <div>
                 <small>Model</small>
                 <span>
-                  {String(session?.snapshot.effective.model || "Not resolved")}
+                  {String(session?.snapshot.effective.model || session?.config.model ||
+                    "Account default")}
                 </span>
               </div>
               <div>
@@ -727,7 +856,16 @@ export function Agents({
             {tab === "overview" ? (
               <>
                 <h3>Working objective</h3>
-                <p>{actor.idea || "No objective recorded"}</p>
+                <p>{actor.idea || actor.target || "Objective pending"}</p>
+                {native && (
+                  <p className="field-help">
+                    The limit counts host-issued prompts. A Codex turn completes
+                    after its messages and tool actions, so one turn can contain
+                    many reviewed actions.
+                    Memory shows journaled updates, while Todos shows recorded
+                    assignments and task state.
+                  </p>
+                )}
                 <div className="notice">
                   {actor.subkind === "validator"
                     ? "Only an independent validator can confirm or reject findings."
@@ -761,6 +899,12 @@ export function Agents({
                   </p>
                 )}
               </div>
+            ) : native ? (
+              tab === "memory" ? (
+                <NativeAgentMemory session={session!} actor={actor} />
+              ) : (
+                <NativeAgentTodos session={session!} actor={actor} />
+              )
             ) : (
               <>
                 <p className="notice">
@@ -796,6 +940,121 @@ export function Agents({
         </Dialog>
       )}
     </div>
+  );
+}
+
+function parseDispatchGoals(text: string): string[] | null {
+  try {
+    const goals = JSON.parse(text).pentester_goals;
+    return Array.isArray(goals) && goals.every((goal) => typeof goal === "string")
+      ? goals : null;
+  } catch {
+    return null;
+  }
+}
+
+function NativeAgentMemory({ session, actor }: { session: Session; actor: Actor }) {
+  const updates = session.snapshot.messages.filter(
+    (message) => message.role === "assistant" && message.actor === actor.id &&
+      message.text.trim(),
+  );
+  return (
+    <section className="agent-artifact agent-native-records" aria-label="Agent memory">
+      <div className="agent-record-heading">
+        <div>
+          <h3>Recorded updates</h3>
+          <p>Full agent messages saved in this run. Codex private context is not exposed.</p>
+        </div>
+        <Badge>{updates.length} updates</Badge>
+      </div>
+      {updates.length ? (
+        <div className="agent-record-list">
+          {updates.map((message, index) => {
+            const goals = actor.id === "lead" ? parseDispatchGoals(message.text) : null;
+            return (
+              <article className="agent-memory-card" key={message.id}>
+                <div className="agent-record-meta">
+                  <strong>{goals ? "Dispatch plan" : `Update ${index + 1}`}</strong>
+                  <time>{displayTime(message.timestamp)}</time>
+                </div>
+                {goals ? (
+                  <ol className="agent-plan-list">
+                    {goals.map((goal, goalIndex) => <li key={goalIndex}>{goal}</li>)}
+                  </ol>
+                ) : (
+                  <div className="markdown"><Markdown skipHtml>{message.text}</Markdown></div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      ) : <p>No agent updates recorded for this actor.</p>}
+    </section>
+  );
+}
+
+function NativeAgentTodos({ session, actor }: { session: Session; actor: Actor }) {
+  const board = session.snapshot.swarm_board;
+  const boardTasks = Object.values(board?.tasks || {}).filter(
+    (task) => actor.id === "lead" || task.assigned_worker === actor.id,
+  );
+  let dispatchGoals: string[] = [];
+  if (!board && session.config.execution_mode === "c") {
+    for (const message of session.snapshot.messages) {
+      if (message.actor !== "lead" || message.role !== "assistant") continue;
+      dispatchGoals = parseDispatchGoals(message.text) || dispatchGoals;
+    }
+  }
+  const match = /^pentester-(\d+)$/.exec(actor.id);
+  const assignedGoals = actor.id === "lead" ? dispatchGoals :
+    match ? dispatchGoals.slice(Number(match[1]) - 1, Number(match[1])) : [];
+  const firstUpdate = session.snapshot.messages.find(
+    (message) => message.actor === actor.id && message.role === "assistant" &&
+      message.text.trim() && !message.text.trim().startsWith("{"),
+  );
+  const recordedObjective = actor.idea || actor.target ||
+    (actor.id === "lead" ? String(session.config.goal || "") : firstUpdate?.text || "");
+  const tasks = boardTasks.length ? boardTasks.map((task) => ({
+    id: task.spec.id, title: task.spec.title,
+    description: task.spec.description, status: task.status,
+  })) : assignedGoals.length ? assignedGoals.map((goal, index) => ({
+    id: `dispatch-${index}`, title: actor.id === "lead"
+      ? `Pentester ${index + 1}` : "Assigned investigation",
+    description: goal, status: actor.id === "lead"
+      ? session.snapshot.actors[`pentester-${index + 1}`]?.state || "planned"
+      : actor.state,
+  })) : recordedObjective ? [{
+    id: "objective", title: "Recorded objective", description: recordedObjective,
+    status: actor.state,
+  }] : [];
+  return (
+    <section className="agent-artifact agent-native-records" aria-label="Agent todos">
+      <div className="agent-record-heading">
+        <div>
+          <h3>{board ? "Board tasks" : assignedGoals.length ? "Dispatch goals" : "Recorded work"}</h3>
+          <p>{board ? "Saved Swarm board assignments and current status." :
+            assignedGoals.length ? "Goals from the lead’s saved dispatch plan." :
+              "The saved objective and actor status. No separate checklist was recorded."}</p>
+        </div>
+        <Badge>{tasks.length} {tasks.length === 1 ? "item" : "items"}</Badge>
+      </div>
+      {tasks.length ? (
+        <ol className="agent-native-tasks">
+          {tasks.map((task, index) => (
+            <li key={task.id}>
+              <span className="agent-task-number">{String(index + 1).padStart(2, "0")}</span>
+              <div>
+                <strong>{task.title}</strong>
+                <p>{task.description}</p>
+              </div>
+              <Badge tone={task.status === "done" || task.status === "closed" ? "olive" : ""}>
+                {task.status.replaceAll("_", " ")}
+              </Badge>
+            </li>
+          ))}
+        </ol>
+      ) : <p>No assignment recorded for this actor.</p>}
+    </section>
   );
 }
 
@@ -901,31 +1160,33 @@ const workspaceSections = [
   "Agent memory",
   "Agent todos",
   "Custom tools",
-  "Ralph plan & evidence",
-  "Swarm coordination",
   "Runs & snapshots",
 ];
 export function Workspace({
   attack,
   sid,
+  historySnapshot: selectedSnapshot,
   section,
   onSection,
   onSession,
+  onSnapshot,
 }: {
   attack: Attack;
   sid?: string;
+  historySnapshot?: string;
   section: string;
   onSection: (s: string) => void;
   onSession: (s: string) => void;
+  onSnapshot: (path: string | null) => void;
 }) {
-  const navigate = useNavigate();
   const client = useQueryClient(),
     [viewed, setViewed] = useState<Artifact | null>(null),
     [error, setError] = useState(""),
     [content, setContent] = useState(""),
     [revision, setRevision] = useState(0),
     [saved, setSaved] = useState(false),
-    [operation, setOperation] = useState<"reset" | Artifact | null>(null),
+    [showBrowserProfiles, setShowBrowserProfiles] = useState(false),
+    [operation, setOperation] = useState<"reset" | null>(null),
     [operating, setOperating] = useState(false);
   const { data: context } = useQuery({
     queryKey: ["context", attack.id],
@@ -934,15 +1195,19 @@ export function Workspace({
         `/engagements/${attack.id}/context`,
       ),
   });
-  const { data: artifacts = [], error: artifactError } = useQuery({
-    queryKey: ["artifacts", attack.id, sid],
-    queryFn: () => api<Artifact[]>(resource(attack.id, "artifacts", sid)),
-    refetchInterval: 5000,
-  });
   const { data: runs = [] } = useQuery({
     queryKey: ["runs", attack.id],
     queryFn: () => api<Session[]>(resource(attack.id, "runs")),
     refetchInterval: 10000,
+  });
+  const selectedRun = runs.find((run) => run.id === (sid || attack.session_id));
+  const historySnapshot = selectedSnapshot;
+  const { data: artifacts = [], error: artifactError } = useQuery({
+    queryKey: ["artifacts", attack.id, sid, historySnapshot],
+    queryFn: () => api<Artifact[]>(resource(
+      attack.id, "artifacts", historySnapshot ? selectedRun?.id : sid, historySnapshot,
+    )),
+    refetchInterval: 5000,
   });
   useEffect(() => {
     if (context) {
@@ -957,16 +1222,19 @@ export function Workspace({
     ".pentest/memory/",
     ".pentest/todo/",
     "custom_tools/",
-    ".ralph",
-    "",
     ".ralph_logs/",
   ];
+  const browserProfileFile = (artifact: Artifact) =>
+    artifact.path.startsWith(".native_artifacts/") &&
+    /\/browser\/[^/]+\/profile\//.test(artifact.path);
+  const browserProfileCount = artifacts.filter(browserProfileFile).length;
   const files = artifacts.filter((a) =>
-    idx === 7
-      ? a.path.startsWith(".ralph_logs/") ||
+    idx === 5
+      ? (showBrowserProfiles || !browserProfileFile(a)) && (
+        a.path.startsWith(".ralph_logs/") ||
         a.path.startsWith(".recordings/") ||
         a.path.startsWith(".native_artifacts/") ||
-        a.path.startsWith("goals/")
+        a.path.startsWith("goals/"))
       : idx === 1
         ? a.path.startsWith(
             String(attack.config.files_root || "zero_files") + "/",
@@ -998,9 +1266,7 @@ export function Workspace({
           >
             {i === 0 ? (
               <FileText size={15} />
-            ) : i === 6 ? (
-              <Users size={15} />
-            ) : i === 7 ? (
+            ) : i === 5 ? (
               <Clock size={15} />
             ) : (
               <Layers size={15} />
@@ -1016,7 +1282,7 @@ export function Workspace({
             <p>
               {idx === 0
                 ? "The context your agents receive, exactly as written."
-                : idx === 7
+                : idx === 5
                   ? "Session configuration and sealed historical artifacts."
                   : "Actual engagement artifacts, sourced from the shared runtime."}
             </p>
@@ -1056,7 +1322,7 @@ export function Workspace({
               <span className="field-help">
                 {saved
                   ? "Saved. The current session keeps its original context."
-                  : "Freeform context. Scope is advisory; credentials are sent verbatim to the model."}
+                  : "Freeform context is advisory. The saved zero-scope block is enforced by the host gateway. Credentials are sent verbatim to the model."}
               </span>
               <button
                 className="button primary"
@@ -1081,16 +1347,17 @@ export function Workspace({
               </button>
             </div>
           </>
-        ) : idx === 6 ? (
-          <SwarmView eid={attack.id} sid={sid} sessionId={attack.session_id} />
         ) : (
           <>
-            {idx === 7 &&
+            {idx === 5 &&
               runs.map((run) => (
                 <button
                   className="run-card"
                   key={run.id}
-                  onClick={() => onSession(run.id)}
+                  onClick={() => {
+                    setViewed(null);
+                    onSession(run.id);
+                  }}
                 >
                   <span className="run-icon">
                     <Clock size={18} />
@@ -1107,37 +1374,37 @@ export function Workspace({
                   </div>
                   <Badge>{run.snapshot.lifecycle}</Badge>
                   <span className="field-help">
-                    {run.history_path ? "Sealed" : "Live"}
+                    {run.history_snapshots?.length || (run.history_path ? 1 : 0)
+                      ? `${run.history_snapshots?.length || 1} sealed` : "Live"}
+                    {run.id === attack.session_id &&
+                      !["closed", "failed", "interrupted"].includes(run.snapshot.lifecycle)
+                      ? " · Live generation" : ""}
                   </span>
                   <ArrowUpRight size={15} />
                 </button>
               ))}
-            {idx === 7 && (
+            {idx === 5 && selectedRun?.history_snapshots?.length ? (
+              <label className="field-help">
+                Selected session files
+                <select aria-label="Sealed snapshot generation"
+                  value={historySnapshot || ""}
+                  onChange={(event) => {
+                    onSnapshot(event.target.value || null);
+                    setViewed(null);
+                  }}>
+                  <option value="">{selectedRun.id === attack.session_id &&
+                    !["closed", "failed", "interrupted"].includes(selectedRun.snapshot.lifecycle)
+                    ? "Live generation" : "Latest sealed generation"}</option>
+                  {selectedRun.history_snapshots.map((item) =>
+                    <option key={item.path} value={item.path}>
+                      Sealed generation {item.resume_generation}
+                    </option>)}
+                </select>
+              </label>
+            ) : null}
+            {idx === 5 && (
               <div className="recording-operations">
                 <div className="row spread">
-                  <label className="button file-label">
-                    Import recorded audit
-                    <input
-                      type="file"
-                      accept=".jsonl,.ndjson"
-                      onChange={async (e) => {
-                        const f = e.target.files?.[0];
-                        if (!f) return;
-                        try {
-                          if (f.size > 5_000_000)
-                            throw new Error("Recorded audit exceeds 5 MB");
-                          await api(
-                            `/engagements/${attack.id}/recordings`,
-                            "POST",
-                            { content: await f.text() },
-                          );
-                          client.invalidateQueries({ queryKey: ["artifacts"] });
-                        } catch (error) {
-                          setError((error as Error).message);
-                        }
-                      }}
-                    />
-                  </label>
                   <button
                     className="button subtle"
                     onClick={() => setOperation("reset")}
@@ -1146,8 +1413,7 @@ export function Workspace({
                   </button>
                 </div>
                 <p className="field-help">
-                  Import is read-only. Replaying is a separate action that may
-                  execute recorded tool calls.
+                  Historical recordings remain available for inspection.
                 </p>
                 {artifacts
                   .filter((a) => a.path.startsWith(".recordings/"))
@@ -1159,12 +1425,6 @@ export function Workspace({
                       >
                         <FileText size={14} />
                         {a.path.split("/").pop()}
-                      </button>
-                      <button
-                        className="button"
-                        onClick={() => setOperation(a)}
-                      >
-                        Replay audit
                       </button>
                     </div>
                   ))}
@@ -1195,6 +1455,13 @@ export function Workspace({
                 filename identifies its actor.
               </p>
             ) : null}
+            {idx === 5 && browserProfileCount > 0 && (
+              <button className="text-button" onClick={() =>
+                setShowBrowserProfiles(!showBrowserProfiles)}>
+                {showBrowserProfiles ? "Hide" : "Show"} browser profile files
+                ({browserProfileCount})
+              </button>
+            )}
             {files.map((a) => (
               <button
                 className="file-row"
@@ -1215,20 +1482,16 @@ export function Workspace({
                 <ChevronRight size={15} />
               </button>
             ))}
-            {!files.length && !(idx === 7 && runs.length) && (
+            {!files.length && !(idx === 5 && runs.length) && (
               <Empty
                 title={
-                  idx === 5
-                    ? "No Ralph plan yet"
-                    : idx === 4
+                  idx === 4
                       ? "No custom tools yet"
                       : "No artifacts in this view"
                 }
               >
                 <p>
-                  {idx === 5
-                    ? "A real plan and task dossiers appear when Ralph planning runs."
-                    : "Files appear here when imported or written by the runtime."}
+                  Files appear here when imported or written by the runtime.
                 </p>
               </Empty>
             )}
@@ -1236,39 +1499,18 @@ export function Workspace({
         )}
         {operation && (
           <Dialog
-            title={
-              operation === "reset"
-                ? "Reset runtime artifacts?"
-                : "Replay this recorded audit?"
-            }
+            title="Reset runtime artifacts?"
             onClose={() => !operating && setOperation(null)}
           >
             <div className="dialog-body">
-              {operation === "reset" ? (
-                <>
-                  <p>
-                    This removes only the current engagement’s{" "}
-                    <code>.pentest/</code> directory. End active work first.
-                  </p>
-                  <div className="notice">
-                    Conversation, sealed history, pentest.md, context files,
-                    recordings, .ralph/, and .ralph_logs/ are preserved.
-                  </div>
-                </>
-              ) : (
-                <>
-                  <p>
-                    Zero will replay recorded model envelopes through the shared
-                    runtime. Tool calls may execute again. Replay uses reviewed
-                    approvals and no automatic risk-class grants.
-                  </p>
-                  <div className="notice amber">
-                    A new replay session is separate from live model execution.
-                    End the current session first. Recorded results are not a
-                    new live model assessment.
-                  </div>
-                </>
-              )}
+              <p>
+                This removes only the current engagement’s{" "}
+                <code>.pentest/</code> directory. End active work first.
+              </p>
+              <div className="notice">
+                Conversation, sealed history, pentest.md, context files,
+                recordings, .ralph/, and .ralph_logs/ are preserved.
+              </div>
             </div>
             <div className="dialog-footer">
               <button
@@ -1285,27 +1527,9 @@ export function Workspace({
                 onClick={async () => {
                   setOperating(true);
                   try {
-                    if (operation === "reset") {
-                      await api(`/engagements/${attack.id}/reset`, "POST", {
-                        scope: ".pentest",
-                      });
-                    } else {
-                      const result = await api<{ session_id: string }>(
-                        `/engagements/${attack.id}/replay`,
-                        "POST",
-                        {
-                          artifact_id: operation.id,
-                          config: attack.config,
-                          idempotency_key: crypto.randomUUID(),
-                        },
-                      );
-                      client.setQueryData<Attack>(
-                        ["attack", attack.id],
-                        (old) =>
-                          old ? { ...old, session_id: result.session_id } : old,
-                      );
-                      navigate(`/attacks/${attack.id}/conversation`);
-                    }
+                    await api(`/engagements/${attack.id}/reset`, "POST", {
+                      scope: ".pentest",
+                    });
                     client.invalidateQueries({ queryKey: ["artifacts"] });
                     client.invalidateQueries({ queryKey: ["runs"] });
                     client.invalidateQueries({ queryKey: ["attacks"] });
@@ -1318,11 +1542,7 @@ export function Workspace({
                   }
                 }}
               >
-                {operating
-                  ? "Working…"
-                  : operation === "reset"
-                    ? "Reset .pentest"
-                    : "Start replay session"}
+                {operating ? "Working…" : "Reset .pentest"}
               </button>
             </div>
           </Dialog>
@@ -1331,7 +1551,8 @@ export function Workspace({
           <ArtifactViewer
             eid={attack.id}
             item={viewed}
-            sid={sid}
+            sid={historySnapshot ? selectedRun?.id : sid}
+            historySnapshot={historySnapshot}
             onClose={() => setViewed(null)}
           />
         )}
@@ -1339,89 +1560,15 @@ export function Workspace({
     </div>
   );
 }
-export function SwarmView({
-  eid,
-  sid,
-  sessionId,
-}: {
-  eid: string;
-  sid?: string;
-  sessionId: string | null;
+export function ActivityView({ eid, sid, native = false }: {
+  eid: string; sid?: string; native?: boolean;
 }) {
-  const { data = {} } = useQuery({
-    queryKey: ["swarm", eid, sid],
-    queryFn: () =>
-      api<Record<string, Record<string, unknown>[]>>(
-        resource(eid, "swarm", sid),
-      ),
-    refetchInterval: 3000,
-  });
-  const [error, setError] = useState("");
-  return (
-    <div>
-      <ErrorBox error={error} />
-      {sessionId && !sid && (
-        <button
-          className="button"
-          onClick={async () => {
-            try {
-              await action(sessionId, "respond-now");
-            } catch (e) {
-              setError((e as Error).message);
-            }
-          }}
-        >
-          <RefreshCw size={14} />
-          Respond now
-        </button>
-      )}
-      {Object.keys(data).length ? (
-        Object.entries(data).map(([name, rows]) => (
-          <section className="swarm-section" key={name}>
-            <h3>
-              {name.replaceAll("_", " ")}{" "}
-              <span className="muted">{rows.length}</span>
-            </h3>
-            {!rows.length ? (
-              <p className="field-help">No records</p>
-            ) : (
-              rows.map((row, i) => (
-                <details className="tool-row" key={i}>
-                  <summary>
-                    {String(
-                      row.title ||
-                        row.name ||
-                        row.body ||
-                        row.actor_id ||
-                        row.worker_id ||
-                        row.kind ||
-                        "Record",
-                    )}
-                    <Badge>{String(row.state || "recorded")}</Badge>
-                  </summary>
-                  <pre>{JSON.stringify(row, null, 2)}</pre>
-                </details>
-              ))
-            )}
-          </section>
-        ))
-      ) : (
-        <Empty title="No Swarm coordination state">
-          <p>
-            Ownership, work claims, messages, groups, and handoffs appear when a
-            Swarm session runs.
-          </p>
-        </Empty>
-      )}
-    </div>
-  );
-}
-export function ActivityView({ eid, sid }: { eid: string; sid?: string }) {
-  const [kind, setKind] = useViewState(eid + ".logs.kind", "audit"),
+  const [selectedKind, setKind] = useViewState(eid + ".logs.kind", "audit"),
     [q, setQ] = useViewState(eid + ".logs.query", ""),
     [actor, setActor] = useViewState(eid + ".logs.actor", ""),
     [offset, setOffset] = useState(0),
     [follow, setFollow] = useState(true);
+  const kind = native ? "audit" : selectedKind;
   const { data, error, isPending, refetch } = useQuery({
     queryKey: ["logs", eid, sid, kind, q, actor, offset],
     queryFn: () =>
@@ -1451,9 +1598,9 @@ export function ActivityView({ eid, sid }: { eid: string; sid?: string }) {
         <div>
           <div className="eyebrow">THE WORK, AS IT HAPPENED</div>
           <h2>Activity</h2>
-          <p>
-            Inspect the audit trail, saved reasoning, and exact model inputs and
-            outputs.
+          <p>{native ?
+            "Inspect committed native host and actor events from this run's journal." :
+            "Inspect the audit trail, saved reasoning, and exact model inputs and outputs."}
           </p>
         </div>
         <button className="button" onClick={() => refetch()}>
@@ -1463,7 +1610,7 @@ export function ActivityView({ eid, sid }: { eid: string; sid?: string }) {
       </div>
       <div className="filter-toolbar">
         <div className="segmented">
-          {["audit", "reasoning", "model", "swarm"].map((k) => (
+          {(native ? ["audit"] : ["audit", "reasoning", "model"]).map((k) => (
             <button
               key={k}
               className={k === kind ? "selected" : ""}
@@ -1482,10 +1629,7 @@ export function ActivityView({ eid, sid }: { eid: string; sid?: string }) {
           Auto refresh
         </label>
       </div>
-      {kind === "swarm" ? (
-        <SwarmView eid={eid} sid={sid} sessionId={null} />
-      ) : (
-        <>
+      <>
           <div className="log-filters">
             <label className="search-field">
               <Search size={14} />
@@ -1565,7 +1709,6 @@ export function ActivityView({ eid, sid }: { eid: string; sid?: string }) {
             </button>
           </div>
         </>
-      )}
     </div>
   );
 }

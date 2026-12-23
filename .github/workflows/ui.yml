@@ -22,7 +22,7 @@ jobs:
           python-version: '3.12'
       - run: uv sync --locked --project ui/server
       - run: uv run --no-sync --project ui/server pytest ui/server/tests -q
-      - run: uv run --no-sync --project ui/server pytest tests/unit/test_workspace_ownership.py tests/unit/test_headless_runtime.py -q
+      - run: uv run --no-sync --project ui/server pytest tests/unit/test_workspace_ownership.py tests/unit/test_native_cli.py -q
       - run: uv run --no-sync --project ui/server ruff check ui
   browser:
     # Keep the pinned Playwright release on a supported browser/dependency image.
@@ -54,7 +54,7 @@ jobs:
           python-version: '3.12'
       - run: uv sync --locked --project ui/server
       - run: docker build -t zero-sandbox:latest -f docker/Dockerfile .
-      - run: uv run --no-sync --project ui/server pytest ui/server/tests/test_docker_workers.py -q
+      - run: uv run --no-sync --project ui/server pytest tests/e2e/test_native_layout_in_kali.py -q
   core:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -16,6 +16,7 @@ from zero.runtime.candidate_submission import (
 )
 from zero.runtime.finding_projector import native_finding_id
 from zero.runtime.finding_mcp import _reply
+from zero.runtime.native_continuation import stage_prior_findings
 from zero.runtime.native_worker import NativeSessionWorker, ScriptedAgentSession
 from zero.runtime.protocol import RuntimeEvent
 
@@ -115,11 +116,13 @@ async def test_worker_binds_candidate_to_its_active_turn_and_actor():
             await worker._turn_task
 
 
-def test_mcp_exposes_only_candidate_tool_and_returns_pending(monkeypatch):
+def test_mcp_exposes_candidate_and_prior_finding_read_tools(monkeypatch):
     listed = _reply({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     assert listed is not None
     tools = listed["result"]["tools"]
-    assert [tool["name"] for tool in tools] == ["submit_candidate_finding"]
+    assert [tool["name"] for tool in tools] == [
+        "submit_candidate_finding", "list_prior_findings", "read_prior_finding",
+    ]
     assert "title" in tools[0]["inputSchema"]["properties"]
 
     monkeypatch.setattr("zero.runtime.finding_mcp.submit_candidate", lambda _item: {
@@ -131,3 +134,28 @@ def test_mcp_exposes_only_candidate_tool_and_returns_pending(monkeypatch):
     assert called is not None
     assert called["result"]["isError"] is False
     assert json.loads(called["result"]["content"][0]["text"])["status"] == "pending"
+
+
+def test_mcp_lists_and_reads_prior_finding_files_in_chunks(tmp_path, monkeypatch):
+    root = stage_prior_findings(tmp_path, [{
+        "path": "confirmed/known.md", "content": "Severity: high\nEvidence: reproduced\n",
+    }])
+    monkeypatch.setenv("ZERO_PRIOR_FINDINGS_DIR", str(root))
+    listed = _reply({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "list_prior_findings", "arguments": {},
+    }})
+    assert json.loads(listed["result"]["content"][0]["text"])["files"] == [
+        {"path": "confirmed/known.md", "size": 36},
+    ]
+    read = _reply({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "read_prior_finding", "arguments": {
+            "path": "confirmed/known.md", "limit": 14,
+        },
+    }})
+    first = json.loads(read["result"]["content"][0]["text"])
+    assert first["content"] == "Severity: high"
+    assert first["next_offset"] == 14
+    rejected = _reply({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "read_prior_finding", "arguments": {"path": "../secret.md"},
+    }})
+    assert rejected["result"]["isError"] is True

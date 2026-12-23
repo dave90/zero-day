@@ -227,3 +227,6 @@ plan.md
 
 # Per-engagement runtime ownership (local process state).
 .zero-runtime.lock
+
+/.agents/skills/
+/.claude/skills

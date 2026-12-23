@@ -27,7 +27,7 @@ import {
   Copy,
 } from "lucide-react";
 import { api, health, action, resource, download } from "../api/client";
-import { navigation, forgetAttack } from "../api/view-state";
+import { navigation, forgetAttack, saveViewState } from "../api/view-state";
 import { useSession } from "../api/hooks";
 import { runtimeStatus } from "../api/runtime-status";
 import type {
@@ -37,6 +37,7 @@ import type {
   Schema,
   Session,
   Artifact,
+  Finding,
   Message,
 } from "../api/types";
 import {
@@ -57,6 +58,8 @@ import {
 import { ConfigSheet } from "../features/configuration";
 import { currentConfig } from "../api/config";
 import { Conversation } from "../features/conversation";
+import { Approvals } from "../features/approvals";
+import { SwarmBoard } from "../components/SwarmBoard";
 import {
   Findings,
   Agents,
@@ -65,8 +68,10 @@ import {
 } from "../features/evidence";
 const TABS = [
   ["conversation", "Conversation"],
+  ["approvals", "Approvals"],
   ["findings", "Findings"],
   ["agents", "Agents"],
+  ["swarm", "Swarm coordination"],
   ["workspace", "Workspace"],
   ["activity", "Activity"],
 ];
@@ -172,12 +177,44 @@ export default function App() {
   const sessionQuery = useSession(sid),
     session = sessionQuery.data,
     state = session?.snapshot;
+  const snapshotParam = params.get("history_snapshot");
+  const historySnapshot = snapshotParam && session?.history_snapshots?.some(
+    (item) => item.path === snapshotParam,
+  ) ? snapshotParam : undefined;
+  const currentEngagement = !!sid && sid === attack?.session_id && !historySnapshot;
+  const { data: runs = [] } = useQuery({
+    queryKey: ["runs", id],
+    queryFn: () => api<Session[]>(resource(id!, "runs")),
+    enabled: !!id,
+    refetchInterval: 10000,
+  });
   const { data: artifacts = [] } = useQuery({
-    queryKey: ["artifacts", id, sid],
+    queryKey: ["artifacts", id, sid, historySnapshot],
     queryFn: () =>
-      api<Artifact[]>(resource(id!, "artifacts", sid || undefined)),
+      api<Artifact[]>(resource(id!, "artifacts", sid || undefined, historySnapshot)),
     enabled: !!id,
   });
+  const findingsQuery = useQuery({
+    queryKey: ["findings", id, currentEngagement ? "engagement" : sid, historySnapshot],
+    queryFn: () => api<Finding[]>(resource(id!, "findings",
+      currentEngagement ? undefined : sid || undefined, historySnapshot)),
+    enabled: !!id && !!sid,
+    refetchInterval: 5000,
+  });
+  const sessionByRun = new Map(runs.flatMap((run) =>
+    [run.run_id, ...(run.runs || []).map((item) => item.id)]
+      .map((runId) => [runId, run.id] as const),
+  ));
+  const savedFindings = (findingsQuery.data || []).map((finding) => ({
+    ...finding,
+    session_id: finding.session_id ||
+      (finding.source_run_id && sessionByRun.get(finding.source_run_id)) || null,
+  }));
+  const hasPriorFindings = currentEngagement && savedFindings.some(
+    (finding) => finding.session_id && finding.session_id !== sid,
+  );
+  const findingsPending = findingsQuery.isPending;
+  const findingsError = findingsQuery.error;
   const [newOpen, setNewOpen] = useState(false),
     [templatesOpen, setTemplatesOpen] = useState(false),
     [initialTemplate, setInitialTemplate] = useState<AttackTemplate>(),
@@ -218,6 +255,9 @@ export default function App() {
   }, [id, params]);
   const draft = id ? (drafts.current[id] ?? attack?.draft ?? "") : "";
   const draftConfig = schema ? currentConfig(schema, attack?.config) : attack?.config || {};
+  const swarmMode = session
+    ? session.runtime === "native_codex" && session.config.execution_mode === "swarm"
+    : draftConfig.execution_mode === "swarm";
   const live = active(state?.lifecycle),
     progress = runtimeStatus(state),
     pending = Object.values(state?.interactions || {}),
@@ -288,6 +328,15 @@ export default function App() {
       if (v) p.set(k, v);
       else p.delete(k);
       return p;
+    });
+  }
+  function selectSession(value: string | null) {
+    setParams((old) => {
+      const next = new URLSearchParams(old);
+      if (value) next.set("session", value);
+      else next.delete("session");
+      next.delete("history_snapshot");
+      return next;
     });
   }
   async function archive(a: Attack) {
@@ -572,7 +621,7 @@ export default function App() {
                     </button>
                     {report && (
                       <a
-                        href={download(attack.id, report.id, sid || undefined)}
+                        href={download(attack.id, report.id, sid || undefined, historySnapshot)}
                         className="button"
                         download
                       >
@@ -615,18 +664,34 @@ export default function App() {
                       : progress.label}
                   </Badge>
                 </div>
+                {pending.length > 0 && !historical && view !== "approvals" && (
+                  <button className="operator-review-alert"
+                    onClick={() => {
+                      saveViewState(attack.id + ".approvals.filter", "pending");
+                      go("approvals");
+                    }}
+                    aria-label="Review pending decisions">
+                    <ShieldCheck size={18} />
+                    <span>
+                      <strong>{pending.length} decision{pending.length === 1 ? "" : "s"} await{pending.length === 1 ? "s" : ""} your review</strong>
+                      <small>Open Approvals now. Timed action reviews default to deny.</small>
+                    </span>
+                    <ArrowUpRight size={17} />
+                  </button>
+                )}
                 <nav className="view-tabs" aria-label="Engagement views">
-                  {TABS.map(([tab, label]) => (
+                  {TABS.filter(([tab]) => tab !== "swarm" || swarmMode).map(([tab, label]) => (
                     <button
                       key={tab}
                       className={view === tab ? "selected" : ""}
                       onClick={() => go(tab)}
                     >
                       {label}
-                      {tab === "findings" &&
-                        Object.keys(state?.findings || {}).length > 0 && (
-                          <span>{Object.keys(state!.findings).length}</span>
-                        )}
+                      {tab === "approvals" && pending.length > 0 &&
+                        <span>{pending.length}</span>}
+                      {tab === "findings" && savedFindings.length > 0 && (
+                        <span>{savedFindings.length}</span>
+                      )}
                       {tab === "agents" &&
                         Object.values(state?.actors || {}).filter(
                           (a) => a.state === "running",
@@ -644,7 +709,7 @@ export default function App() {
                     : "session history"}
                   <button
                     className="text-button"
-                    onClick={() => parameter("session", null)}
+                    onClick={() => selectSession(null)}
                   >
                     Return to current session <ArrowUpRight size={13} />
                   </button>
@@ -665,7 +730,6 @@ export default function App() {
                       attack={attack}
                       session={session}
                       connected={sessionQuery.connected}
-                      lastEventAt={sessionQuery.lastEventAt}
                       history={historical ? [] : history}
                       config={draftConfig}
                       draft={draft}
@@ -687,9 +751,16 @@ export default function App() {
                       key={attack.id}
                       eid={attack.id}
                       sid={sid || undefined}
+                      historySnapshot={historySnapshot}
+                      fromPriorSession={hasPriorFindings}
+                      findings={savedFindings}
+                      isPending={findingsPending}
+                      error={findingsError}
                       selected={params.get("finding")}
                       onSelect={(v) => parameter("finding", v)}
                     />
+                  ) : view === "approvals" ? (
+                    <Approvals eid={attack.id} session={session} />
                   ) : view === "agents" ? (
                     <Agents
                       key={attack.id}
@@ -699,17 +770,61 @@ export default function App() {
                       selected={params.get("actor")}
                       onSelect={(v) => parameter("actor", v)}
                     />
+                  ) : view === "swarm" && swarmMode ? (
+                    <div className="panel-page">
+                      {state?.swarm_board ? (
+                        <SwarmBoard board={state.swarm_board}
+                          history={state.swarm_history}
+                          historyTruncated={state.swarm_history_truncated}
+                          resumeBlocked={historical && ![
+                            "closed", "failed", "interrupted",
+                          ].includes(runs.find((run) => run.id === attack.session_id)
+                            ?.snapshot.lifecycle || "starting") &&
+                            state.swarm_board.phase !== "complete"
+                            ? "End the current run to resume this saved plan." : undefined}
+                          onResume={session && !live &&
+                            state.swarm_board.phase !== "complete" &&
+                            (session.id === attack.session_id || [
+                              "closed", "failed", "interrupted",
+                            ].includes(runs.find((run) => run.id === attack.session_id)
+                              ?.snapshot.lifecycle || "starting"))
+                            ? async () => {
+                                try {
+                                  await action(session.id, "resume");
+                                  client.setQueryData<Attack>(["attack", id], (old) =>
+                                    old ? { ...old, session_id: session.id,
+                                      config: session.config } : old,
+                                  );
+                                  selectSession(null);
+                                  client.invalidateQueries({ queryKey: ["session", session.id] });
+                                  client.invalidateQueries({ queryKey: ["attacks"] });
+                                  client.invalidateQueries({ queryKey: ["attack", attack.id] });
+                                  client.invalidateQueries({ queryKey: ["runs", attack.id] });
+                                } catch (error) {
+                                  setError((error as Error).message);
+                                }
+                              }
+                            : undefined} />
+                      ) : (
+                        <Empty title="No native Swarm board yet">
+                          <p>The board appears after the lead drafts a plan.</p>
+                        </Empty>
+                      )}
+                    </div>
                   ) : view === "workspace" ? (
                     <Workspace
                       key={attack.id}
                       attack={attack}
                       sid={sid || undefined}
+                      historySnapshot={historySnapshot}
                       section={params.get("section") || "Scope context"}
                       onSection={(s) => parameter("section", s)}
-                      onSession={(s) => parameter("session", s)}
+                      onSession={(s) => selectSession(s)}
+                      onSnapshot={(path) => parameter("history_snapshot", path)}
                     />
                   ) : view === "activity" ? (
-                    <ActivityView eid={attack.id} sid={sid || undefined} />
+                    <ActivityView eid={attack.id} sid={sid || undefined}
+                      native={session?.runtime === "native_codex"} />
                   ) : (
                     <Empty title="View not found">
                       <button
@@ -738,36 +853,38 @@ export default function App() {
                         <PanelRightClose size={15} />
                       </button>
                     </div>
-                    <div
-                      className={
-                        "runtime-card " + (pending.length ? "attention" : "")
-                      }
-                    >
-                      <div className="row">
-                        <span
-                          className={
-                            progress.running ? "working-dot" : "quiet-dot"
-                          }
-                        />
-                        <strong>{progress.label}</strong>
-                      </div>
-                      <p>{progress.detail}</p>
-                      {state && (
-                        <div className="runtime-card-bottom">
-                          <span>
-                            {sessionQuery.connected
-                              ? "Connected"
-                              : "Reconnecting"}
-                          </span>
-                          <span>
-                            {String(
-                              state.effective.execution_location ||
-                                "Not started",
-                            )}
-                          </span>
+                    {state?.lifecycle !== "closed" && (
+                      <div
+                        className={
+                          "runtime-card " + (pending.length ? "attention" : "")
+                        }
+                      >
+                        <div className="row">
+                          <span
+                            className={
+                              progress.running ? "working-dot" : "quiet-dot"
+                            }
+                          />
+                          <strong>{progress.label}</strong>
                         </div>
-                      )}
-                    </div>
+                        <p>{progress.detail}</p>
+                        {state && (
+                          <div className="runtime-card-bottom">
+                            <span>
+                              {sessionQuery.connected
+                                ? "Connected"
+                                : "Reconnecting"}
+                            </span>
+                            <span>
+                              {String(
+                                state.effective.execution_location ||
+                                  "Not started",
+                              )}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <div className="inspector-section">
                       <div className="row spread">
                         <h3>Working team</h3>
@@ -805,7 +922,7 @@ export default function App() {
                             <div>
                               <strong>
                                 {modeName(session.config) === "Single agent"
-                                  ? "Pentester"
+                                  ? "Pentest Lead"
                                   : "Orchestrator"}
                               </strong>
                               <small>
@@ -814,7 +931,9 @@ export default function App() {
                                   : state?.lifecycle} · {session.runtime === "native_codex"
                                   ? state?.actors?.lead?.turn || 0
                                   : state?.status?.turn || 0}{" "}
-                                turns
+                                {session.runtime === "native_codex"
+                                  ? `Codex ${state?.actors?.lead?.turn === 1 ? "turn" : "turns"}`
+                                  : "turns"}
                               </small>
                             </div>
                           </button>
@@ -873,10 +992,7 @@ export default function App() {
                           <div key={v}>
                             <strong>
                               {
-                                Object.values(state?.findings || {}).filter(
-                                  (f) =>
-                                    (f as { verdict: string }).verdict === v,
-                                ).length
+                                savedFindings.filter((f) => f.verdict === v).length
                               }
                             </strong>
                             <span>{v}</span>
@@ -885,7 +1001,9 @@ export default function App() {
                       </div>
                       <p className="inspector-caption">
                         <ShieldCheck size={13} />
-                        Every confirmation needs an independent validator.
+                        {hasPriorFindings
+                          ? "Includes saved verdicts across this engagement."
+                          : "Every confirmation needs an independent validator."}
                       </p>
                     </div>
                     <div className="inspector-section">
@@ -904,17 +1022,15 @@ export default function App() {
                         <div>
                           <dt>Model</dt>
                           <dd className="mono">
-                            {String(state?.effective.model || "Not resolved")}
+                            {String(state?.effective.model || session?.config.model ||
+                              draftConfig.model || "Account default")}
                           </dd>
                         </div>
                         <div>
                           <dt>Tools</dt>
                           <dd>
                             {String(
-                              state?.effective.execution_location ||
-                                (draftConfig.container
-                                  ? "Docker requested"
-                                  : "Host requested"),
+                              state?.effective.execution_location || "Not started",
                             )}
                           </dd>
                         </div>
@@ -926,15 +1042,10 @@ export default function App() {
                               : "Unavailable"}
                           </dd>
                         </div>
-                        <div>
+                        {session && session.runtime !== "native_codex" && <div>
                           <dt>Rate limit</dt>
-                          <dd>
-                            {String(
-                              session?.config.rate_limit ||
-                                draftConfig.rate_limit,
-                            )}
-                          </dd>
-                        </div>
+                          <dd>{String(session?.config.rate_limit || draftConfig.rate_limit)}</dd>
+                        </div>}
                       </dl>
                       <button
                         className="text-button"
@@ -946,16 +1057,28 @@ export default function App() {
                     </div>
                     <div className="inspector-section">
                       <div className="row spread">
-                        <h3>Recent tools</h3>
+                        <h3>{!session || session.runtime === "native_codex" ?
+                          "Recent reviews" : "Recent tools"}</h3>
                         <button
                           className="text-button"
-                          onClick={() => go("activity")}
+                          onClick={() => go(session?.runtime === "native_codex"
+                            ? "approvals" : "activity")}
                         >
-                          Activity
+                          {session?.runtime === "native_codex" ? "Approvals" : "Activity"}
                           <ArrowUpRight size={12} />
                         </button>
                       </div>
-                      {Object.values(state?.tools || {})
+                      {session?.runtime === "native_codex" &&
+                        (state?.native_activity || []).filter((item) =>
+                          item.kind === "native_review" && item.final,
+                        ).slice(-4).reverse().map((item) => (
+                          <div className="inspector-tool" key={item.id}>
+                            <ShieldCheck size={13} />
+                            <code>{item.tool || "Action"}</code>
+                            <span>{item.decision}</span>
+                          </div>
+                        ))}
+                      {session?.runtime !== "native_codex" && Object.values(state?.tools || {})
                         .slice(-4)
                         .reverse()
                         .map((t) => (
@@ -973,7 +1096,15 @@ export default function App() {
                             </span>
                           </div>
                         ))}
-                      {!Object.keys(state?.tools || {}).length && (
+                      {(!session || session.runtime === "native_codex") &&
+                        !(state?.native_activity || []).some((item) =>
+                          item.kind === "native_review" && item.final,
+                        ) && <p className="inspector-empty">
+                          {session ? "Full review history is in Approvals." :
+                            "Review events appear after the run starts."}
+                        </p>}
+                      {session && session.runtime !== "native_codex" &&
+                        !Object.keys(state?.tools || {}).length && (
                         <p className="inspector-empty">
                           Execution events will appear here.
                         </p>
@@ -982,9 +1113,13 @@ export default function App() {
                     <div className="inspector-bottom">
                       <LockIcon />
                       <span>
-                        Agent loops run on the host.
-                        <br />
-                        Eligible tools run in the sandbox.
+                        {!session || session.runtime === "native_codex" ? <>
+                          Codex actors run in isolated Kali containers.<br />
+                          The host enforces scope and reviews actions.
+                        </> : <>
+                          Agent loops run on the host.<br />
+                          Eligible tools run in the sandbox.
+                        </>}
                       </span>
                     </div>
                   </aside>
@@ -1067,10 +1202,13 @@ export default function App() {
       {configOpen && attack && (
         <ConfigSheet
           initial={draftConfig}
+          initialRoutes={attack.target_routes ?? session?.target_routes ?? []}
           running={live}
           onClose={() => setConfigOpen(false)}
-          onSave={async (cfg) => {
-            await api(`/engagements/${attack.id}`, "PATCH", { config: cfg });
+          onSave={async (cfg, routes) => {
+            await api(`/engagements/${attack.id}`, "PATCH", {
+              config: cfg, target_routes: routes,
+            });
             client.invalidateQueries({ queryKey: ["attack", attack.id] });
             client.invalidateQueries({ queryKey: ["attacks"] });
           }}

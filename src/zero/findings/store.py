@@ -165,7 +165,9 @@ class FindingsStore:
         ]
         if rec.validation:
             body += [
-                f"**CVSS 4.0:** {rec.validation.cvss40_score} (`{rec.validation.cvss40_vector}`)",
+                (f"**CVSS 4.0:** {rec.validation.cvss40_score} "
+                 f"(`{rec.validation.cvss40_vector}`)")
+                if rec.validation.has_cvss40_score else "**CVSS 4.0:** Unscored",
                 "",
                 "## Validator verdict",
                 rec.validation.verdict,

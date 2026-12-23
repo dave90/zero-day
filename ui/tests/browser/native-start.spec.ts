@@ -4,6 +4,11 @@ async function closedNativeFixture(
   page: Page, executionMode: "a" | "c" = "a", daybreak = false,
   onConfigSave?: (config: Record<string, unknown>) => void,
   warning = "",
+  longHistory = false,
+  savedFindings: { id: string; verdict: string; source_run_id?: string }[] = [],
+  findingsSource = "",
+  findingsReadout?: boolean,
+  lifecycle: "closed" | "active" = "closed",
 ) {
   const attack = {
     id: "native-start-fixture", name: "Native start fixture",
@@ -18,6 +23,7 @@ async function closedNativeFixture(
       container_image: "zero-sandbox:latest", files_root: "zero_files",
     },
     draft: "", view: "conversation",
+    target_routes: ["http://fixture.example:8080=127.0.0.1:8080"],
   };
   const session = {
     id: attack.session_id, engagement_id: attack.id, config: attack.config,
@@ -26,12 +32,19 @@ async function closedNativeFixture(
     ],
     created_at: 1, run_id: "run-1", context_revision: 1,
     context: "# Frozen scope", history_path: "engagements/native-start-fixture/history/prior-native-session",
+    findings_readout: findingsReadout ?? !!findingsSource,
+    findings_source_session_id: findingsSource || null,
     snapshot: {
-      seq: 2, lifecycle: "closed", activity: "idle", run_id: "run-1",
+      seq: 2, lifecycle, activity: "idle", run_id: "run-1",
       messages: [
         { id: "lead-answer", role: "assistant", actor: "lead",
           text: "The first native goal finished.", complete: true,
           timestamp: 1, run_id: "run-1" },
+        ...(longHistory ? Array.from({ length: 40 }, (_, index) => ({
+          id: `history-${index}`, role: "assistant", actor: "lead",
+          text: `Saved investigation update ${index + 1}. ${"Detailed evidence. ".repeat(12)}`,
+          complete: true, timestamp: index + 2, run_id: "run-1",
+        })) : []),
         ...(executionMode === "c" ? [
           { id: "pentester-answer", role: "assistant", actor: "pentester-1",
             text: "Pentester evidence is visible.", complete: true,
@@ -67,13 +80,27 @@ async function closedNativeFixture(
     if (path === "/api/v1/engagements") return route.fulfill({ json: [attack] });
     if (path === `/api/v1/engagements/${attack.id}` &&
         route.request().method() === "PATCH") {
-      onConfigSave?.(route.request().postDataJSON().config);
+      attack.config = route.request().postDataJSON().config;
+      attack.target_routes = route.request().postDataJSON().target_routes;
+      onConfigSave?.(attack.config);
       return route.fulfill({ json: attack });
     }
     if (path === `/api/v1/engagements/${attack.id}`) return route.fulfill({ json: attack });
+    if (path === `/api/v1/engagements/${attack.id}/runs`)
+      return route.fulfill({ json: [session,
+        { id: "middle-session", run_id: "run-middle" },
+        { id: "older-session", run_id: "run-old" },
+      ] });
     if (path === `/api/v1/engagements/${attack.id}/conversation` ||
         path === `/api/v1/engagements/${attack.id}/artifacts`)
       return route.fulfill({ json: [] });
+    if (path === `/api/v1/engagements/${attack.id}/findings`) {
+      return route.fulfill({ json: savedFindings.map((finding) => ({
+        ...finding,
+        source_run_id: finding.source_run_id ||
+          (findingsSource ? "run-old" : "run-1"),
+      })) });
+    }
     if (path === `/api/v1/sessions/${session.id}/snapshot`)
       return route.fulfill({ json: session });
     if (path === `/api/v1/sessions/${session.id}/events`)
@@ -94,37 +121,159 @@ test("a closed native run displays its partial validation warning", async ({ pag
   await closedNativeFixture(
     page, "c", false, undefined, "Peer validator timed out after partial validation",
   );
+  await expect(page.locator(".runtime-progress")).toHaveCount(0);
+  await expect(page.locator(".runtime-card")).toHaveCount(0);
+  await expect(page.getByRole("navigation", { name: "Engagement views" })
+    .getByRole("button", { name: "Swarm coordination" })).toHaveCount(0);
   await expect(page.getByRole("status").filter({ hasText: "Run warning:" })).toContainText(
     "Peer validator timed out after partial validation",
   );
   await expect(page.getByRole("button", { name: "Start assessment" })).toBeVisible();
 });
 
+test("returning to Conversation opens at the latest message", async ({ page }) => {
+  await closedNativeFixture(page, "a", false, undefined, "", true);
+  const scroll = page.locator(".conversation-scroll");
+  const distanceFromEnd = () => scroll.evaluate((element) =>
+    element.scrollHeight - element.clientHeight - element.scrollTop);
+  await expect.poll(distanceFromEnd).toBeLessThan(5);
+  await scroll.evaluate((element) => { element.scrollTop = 0; });
+  await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBe(0);
+  await page.getByRole("navigation", { name: "Engagement views" })
+    .getByRole("button", { name: "Agents" }).click();
+  await page.getByRole("navigation", { name: "Engagement views" })
+    .getByRole("button", { name: "Conversation" }).click();
+  await expect.poll(distanceFromEnd).toBeLessThan(5);
+});
+
+test("validation inspector counts saved findings while snapshot has no finding events", async ({ page }) => {
+  await closedNativeFixture(page, "a", false, undefined, "", false, [
+    { id: "one", verdict: "confirmed" },
+    { id: "two", verdict: "confirmed" },
+    { id: "three", verdict: "pending" },
+  ], "older-session");
+  const counts = page.locator(".validation-counts");
+  await expect(counts).toContainText("2confirmed");
+  await expect(counts).toContainText("1pending");
+  await expect(counts).toContainText("0rejected");
+  await expect(page.getByText("Includes saved verdicts across this engagement.")).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Engagement views" })
+    .getByRole("button", { name: "Findings" })).toContainText("3");
+});
+
+test("a retest keeps prior findings visible with their original download source", async ({ page }) => {
+  const prior = {
+    id: "prior-finding", verdict: "confirmed", session_id: "older-session",
+    artifact_id: "saved-artifact", submitted_by: "pentester-1",
+    created_at: 1, duplicate_of: null,
+    finding: { title: "Saved upload finding", summary: "Saved evidence",
+      endpoint: "GET /upload", method: "GET", cwe: "CWE-434",
+      severity_hint: "high", evidence: "Reproduced", notes: "" },
+    validation: null,
+  };
+  await closedNativeFixture(page, "a", false, undefined, "", false,
+    [prior], "older-session", false, "active");
+  await expect(page.locator(".validation-counts")).toContainText("1confirmed");
+  await page.getByRole("navigation", { name: "Engagement views" })
+    .getByRole("button", { name: "Findings" }).click();
+  await expect(page.getByText("Saved upload finding")).toBeVisible();
+  await expect(page.getByText("Prior assessment", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: /Saved upload finding/ }).click();
+  await expect(page.getByRole("link", { name: "Export finding" }))
+    .toHaveAttribute("href", /session_id=older-session/);
+});
+
+test("findings from three run generations remain visible", async ({ page }) => {
+  const record = (id: string, title: string, source_run_id: string) => ({
+    id, verdict: "confirmed", source_run_id,
+    artifact_id: `artifact-${id}`, submitted_by: "pentester-1",
+    created_at: 1, duplicate_of: null,
+    finding: { title, summary: "Saved evidence", endpoint: "GET /profile",
+      method: "GET", cwe: "CWE-200", severity_hint: "medium",
+      evidence: "Reproduced", notes: "" },
+    validation: null,
+  });
+  await closedNativeFixture(page, "a", false, undefined, "", false, [
+    record("first", "First run finding", "run-old"),
+    record("second", "Second run finding", "run-middle"),
+    record("third", "Current run finding", "run-1"),
+  ], "middle-session", false, "active");
+  await page.getByRole("navigation", { name: "Engagement views" })
+    .getByRole("button", { name: "Findings" }).click();
+  await expect(page.getByText("First run finding")).toBeVisible();
+  await expect(page.getByText("Second run finding")).toBeVisible();
+  await expect(page.getByText("Current run finding")).toBeVisible();
+  await page.getByRole("button", { name: /First run finding/ }).click();
+  await expect(page.getByRole("link", { name: "Export finding" }))
+    .toHaveAttribute("href", /session_id=older-session/);
+});
+
 test("a closed native session starts another native run with its pinned routes", async ({ page }) => {
   const startBody = await closedNativeFixture(page);
-  await expect(page.getByText("Native Codex in Kali", { exact: true })).toBeVisible();
+  await expect(page.getByText("Target connection", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Configure run" }).click();
+  await page.getByRole("button", { name: /Scope & context/ }).click();
   await expect(page.getByRole("textbox", { name: /Pinned target routes/ })).toHaveValue(
     "http://fixture.example:8080=127.0.0.1:8080",
   );
+  await page.getByRole("textbox", { name: /Pinned target routes/ }).fill(
+    "http://fixture.example:8080=127.0.0.2:8080",
+  );
+  await page.getByRole("button", { name: "Save configuration" }).click();
+  await page.getByRole("button", { name: "Configure run" }).click();
+  await page.getByRole("button", { name: /Scope & context/ }).click();
+  await expect(page.getByRole("textbox", { name: /Pinned target routes/ })).toHaveValue(
+    "http://fixture.example:8080=127.0.0.2:8080",
+  );
+  await page.getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("textbox", { name: "Assessment goal or message" }).fill("Next scoped goal");
   await page.screenshot({ path: "test-results/studio-native-start.png" });
   await page.getByRole("button", { name: "Start assessment" }).click();
   await expect.poll(startBody).toMatchObject({
-    target_routes: ["http://fixture.example:8080=127.0.0.1:8080"],
+    target_routes: ["http://fixture.example:8080=127.0.0.2:8080"],
     config: { execution_mode: "a", goal: "Next scoped goal" },
   });
+});
+
+test("send acknowledges a slow startup immediately and restores the draft on failure", async ({ page }) => {
+  await closedNativeFixture(page);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/v1/engagements/native-start-fixture/sessions", async (route) => {
+    await gate;
+    await route.fulfill({ status: 500, json: { detail: "Startup failed" } });
+  });
+  const composer = page.getByRole("textbox", { name: "Assessment goal or message" });
+  await composer.fill("Follow-up about saved findings");
+  await page.getByRole("button", { name: "Start assessment" }).click();
+  try {
+    await expect(page.locator(".pending-message")).toContainText(
+      "Follow-up about saved findings",
+    );
+    await expect(composer).toHaveValue("");
+    await expect(page.locator(".pending-message")).toContainText("Sending…");
+  } finally {
+    release();
+  }
+  await expect(page.locator(".pending-message")).toHaveCount(0);
+  await expect(composer).toHaveValue("Follow-up about saved findings");
 });
 
 test("a closed session has no legacy execution choice", async ({ page }) => {
   await closedNativeFixture(page, "a", true);
   await expect(page.getByRole("combobox", { name: "Runtime for next session" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Configure run" }).click();
+  await page.getByRole("button", { name: /Scope & context/ }).click();
   await expect(page.getByRole("textbox", { name: /Pinned target routes/ })).toBeVisible();
 });
 
 test("next native run can select Daybreak Blue and an explicit model", async ({ page }) => {
   const startBody = await closedNativeFixture(page);
-  await page.getByRole("checkbox", { name: "Daybreak Blue" }).check();
-  await expect(page.getByRole("checkbox", { name: "Daybreak Blue" })).toBeChecked();
+  await page.getByRole("button", { name: "Configure run" }).click();
+  await page.getByRole("button", { name: /Model/ }).click();
+  await page.getByLabel("Codex model", { exact: true })
+    .selectOption("__zero_daybreak_blue__");
+  await page.getByRole("button", { name: "Save configuration" }).click();
   await expect(page.getByRole("button", { name: /codex.*gpt-6-sol.*Daybreak Blue/i }))
     .toBeVisible();
   await page.getByRole("textbox", { name: "Assessment goal or message" })
@@ -146,10 +295,9 @@ test("Configure saves Daybreak Blue and its explicit Codex model", async ({ page
   let saved: Record<string, unknown> | undefined;
   await closedNativeFixture(page, "a", false, (config) => { saved = config; });
   await page.getByRole("button", { name: "Configure run" }).click();
-  await page.getByRole("button", { name: /Codex turn budgets/ }).click();
-  await page.locator("#config-native_daybreak_blue").check();
   await page.getByRole("button", { name: /Model/ }).click();
-  await expect(page.getByLabel("Codex model", { exact: true })).toHaveValue("gpt-6-sol");
+  await page.getByLabel("Codex model", { exact: true })
+    .selectOption("__zero_daybreak_blue__");
   await page.getByRole("button", { name: "Save configuration" }).click();
   await expect.poll(() => saved).toMatchObject({
     native_daybreak_blue: true, model: "gpt-6-sol",
@@ -161,13 +309,12 @@ test("an orchestrated native session retains bounded mode for its next run", asy
   await expect(page.getByText("Pentester evidence is visible.")).toBeVisible();
   await expect(page.getByText("Validator rationale is visible.", { exact: true })).toBeVisible();
   await expect(page.getByText("Fourth validator rationale is visible.", { exact: true })).toBeVisible();
-  await expect(page.getByText(/Native turn limits: lead 2, pentester 3/)).toBeVisible();
   await expect(page.locator(".inspector-agent")).toHaveCount(4);
   await page.getByRole("button", { name: "Agents", exact: true }).click();
   await expect(page.getByText("pentester-1").first()).toBeVisible();
   await expect(page.getByText("finding-validator-1").first()).toBeVisible();
   await page.getByRole("button", { name: "Conversation", exact: true }).click();
-  await expect(page.getByText("Native Codex in Kali", { exact: true })).toBeVisible();
+  await expect(page.getByText("Target connection", { exact: true })).toHaveCount(0);
   await page.getByRole("textbox", { name: "Assessment goal or message" })
     .fill("Next orchestrated goal");
   await page.screenshot({ path: "test-results/studio-native-orchestrated.png" });

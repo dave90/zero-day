@@ -10,11 +10,12 @@ from typing import AsyncIterator
 import pytest
 
 from zero.llm.agent_session import AgentEvent, AgentSession
-from zero.orchestrator.frozen_scope import freeze_pentest_md
+from zero.runtime.frozen_scope import freeze_pentest_md
 from zero.runtime.command_review import (
     ActionProposal,
     CommandReviewService,
     CommandValidatorAgent,
+    FindingsReadoutValidator,
     DockerExecReviewBridge,
     JournalReviewBinding,
     ReviewAudit,
@@ -96,6 +97,25 @@ def journal_service(tmp_path: Path, reviewer: ScriptedReviewer, *, operator=None
     return service, journal, mirror
 
 
+async def test_findings_readout_rejects_tools_without_reviewer_or_operator(tmp_path: Path):
+    frozen = scope(tmp_path)
+    session = ScriptedReviewer()
+    audit = ReviewAudit(tmp_path / "readout-review.jsonl")
+    service = CommandReviewService(
+        frozen, FindingsReadoutValidator(session, frozen), audit,
+    )
+    verdict = await service.decide(proposal(
+        frozen, "Bash", {"command": "curl http://allowed.test:8080"},
+    ))
+    assert verdict.decision == "reject"
+    assert "readout" in verdict.reason
+    read = await service.decide(proposal(
+        frozen, "mcp__zero_findings__list_prior_findings", {}, call_id="call-2",
+    ))
+    assert read.decision == "approve"
+    assert session.prompts == []
+
+
 def test_literal_exclusions_and_unsupported_tools_reject_before_model(tmp_path: Path):
     frozen = scope(tmp_path)
     for tool, args in [
@@ -115,6 +135,76 @@ def test_literal_exclusions_and_unsupported_tools_reject_before_model(tmp_path: 
     assert assess_scope(proposal(frozen, "Bash", {
         "command": "curl http://allowed.test:bad/",
     }), frozen).decision == "ambiguous"
+
+
+def test_browser_click_needs_declared_destination_for_scope_review(tmp_path: Path):
+    frozen = scope(tmp_path)
+    tool = "mcp__playwright__browser_click"
+    args = {"element": "Update profile", "target": "e27"}
+    assert assess_scope(proposal(frozen, tool, args), frozen).decision == "ambiguous"
+    assert assess_scope(proposal(frozen, tool, {
+        **args, "destination_url": "http://allowed.test:8080/saveprofile",
+    }), frozen).decision == "allow"
+    assert assess_scope(proposal(frozen, tool, {
+        **args, "destination_url": "http://other.test:8080/saveprofile",
+    }), frozen).decision == "exclude"
+    assert assess_scope(proposal(frozen, tool, {
+        **args, "element": "http://allowed.test:8080/saveprofile",
+    }), frozen).decision == "ambiguous"
+    script = {"element": "Proof link", "target": "a[href='javascript:window.__proof=1']"}
+    assessment = assess_scope(proposal(frozen, tool, script), frozen)
+    assert assessment.decision == "ambiguous"
+    assert "JavaScript link" in assessment.reason
+    assert assess_scope(proposal(frozen, tool, {
+        **script, "destination_url": "javascript:window.__proof=1",
+    }), frozen).decision == "ambiguous"
+    assert assess_scope(proposal(frozen, tool, {
+        **args, "destination_url": "mailto:owner@allowed.test",
+    }), frozen).decision == "ambiguous"
+
+
+async def test_verified_browser_click_does_not_ask_operator(tmp_path: Path):
+    calls = []
+
+    async def operator(_action, _verdict):
+        calls.append("asked")
+        return False
+
+    reviewer = ScriptedReviewer()
+    review, _ = service(tmp_path, reviewer, operator=operator)
+    result = await review.decide(proposal(review.scope, "mcp__playwright__browser_click", {
+        "element": "Update profile", "target": "e27",
+        "destination_url": "http://allowed.test:8080/saveprofile",
+    }))
+    assert result.decision == "approve"
+    assert calls == []
+
+
+async def test_script_link_review_explains_why_operator_is_needed(tmp_path: Path):
+    reasons = []
+
+    async def operator(_action, verdict):
+        reasons.append(verdict.reason)
+        return False
+
+    reviewer = ScriptedReviewer('{"decision":"ask_user","reason":"Destination unknown"}')
+    review, _ = service(tmp_path, reviewer, operator=operator)
+    result = await review.decide(proposal(review.scope, "mcp__playwright__browser_click", {
+        "element": "Proof link", "target": "a[href='javascript:window.__proof=1']",
+    }))
+    assert result.decision == "reject"
+    assert reasons == ["JavaScript link has no verifiable HTTP destination"]
+
+
+async def test_browser_inspection_is_read_only_and_needs_no_model(tmp_path: Path):
+    reviewer = ScriptedReviewer()
+    review, _ = service(tmp_path, reviewer)
+    result = await review.decide(proposal(review.scope,
+        "mcp__playwright__browser_inspect_click", {
+            "element": "Update profile", "target": "e27",
+        }))
+    assert result.decision == "approve"
+    assert reviewer.prompts == []
 
 
 @pytest.mark.parametrize("proxy_option", ["--proxy ", "--proxy=", "-x "])
@@ -160,6 +250,85 @@ def test_curl_local_relay_proxy_is_not_a_target(tmp_path: Path, proxy_option: st
         )
         assert assess_scope(proposal(frozen, "Bash", {"command": command}), frozen).decision \
             == "exclude"
+
+
+def test_browser_origin_guard_is_not_mistaken_for_navigation(tmp_path: Path):
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        "```zero-scope\n"
+        '{"version":2,"allow":[{"origin":"https://allowed.test:443",'
+        '"path_prefix":"/instance/"}],"exclude":[]}\n```\n',
+        encoding="utf-8",
+    )
+    frozen = freeze_pentest_md(engagement, tmp_path / "snapshot")
+    guarded = (
+        "async (page) => { const base='https://allowed.test:443/instance/'; "
+        "await page.route('**/*', route => { const u=new URL(route.request().url()); "
+        "if(u.origin==='https://allowed.test') return route.continue(); "
+        "return route.abort(); }); await page.goto(base); }"
+    )
+    assert assess_scope(proposal(frozen, "mcp__playwright__browser_run_code_unsafe",
+                                 {"code": guarded}), frozen).decision == "allow"
+    for code in (
+        "await page.goto('https://allowed.test')",
+        "if(u.origin==='https://outside.test') await page.goto(base)",
+        "if(u.origin==='https://allowed.test/outside/') await page.goto(base)",
+    ):
+        assert assess_scope(proposal(frozen, "mcp__playwright__browser_run_code_unsafe",
+                                     {"code": code}), frozen).decision == "exclude"
+    shell = (
+        "base='https://allowed.test:443/instance/'; "
+        "path=base.removeprefix('https://allowed.test:443').rstrip('/'); "
+        "requests.get(base+'login',allow_redirects=False)"
+    )
+    assert assess_scope(proposal(frozen, "Bash", {"command": shell}), frozen).decision == "allow"
+    for command in (
+        "requests.get('https://allowed.test:443')",
+        "base.removeprefix('https://outside.test')",
+        "base.removeprefix('https://allowed.test:443/outside/')",
+    ):
+        assert assess_scope(proposal(frozen, "Bash", {"command": command}), frozen).decision \
+            == "exclude"
+
+
+def test_candidate_evidence_urls_are_data_but_endpoint_is_checked(tmp_path: Path):
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        "```zero-scope\n"
+        '{"version":2,"allow":[{"origin":"https://allowed.test:443",'
+        '"path_prefix":"/instance/"}],"exclude":[]}\n```\n',
+        encoding="utf-8",
+    )
+    frozen = freeze_pentest_md(engagement, tmp_path / "snapshot")
+    tool = "mcp__zero_findings__submit_candidate_finding"
+    evidence = "The page origin was https://allowed.test. A separate host was not contacted."
+    assert assess_scope(proposal(frozen, tool, {
+        "endpoint": "POST /instance/upload", "evidence": evidence,
+    }), frozen).decision == "allow"
+    assert assess_scope(proposal(frozen, tool, {
+        "endpoint": "https://outside.test/report", "evidence": evidence,
+    }), frozen).decision == "exclude"
+
+
+async def test_url_free_browser_controls_can_escalate_to_operator(tmp_path: Path):
+    calls: list[str] = []
+
+    async def operator(action: ActionProposal, _verdict: ReviewVerdict) -> bool:
+        calls.append(action.call_id)
+        return True
+
+    reviewer = ScriptedReviewer('{"decision":"ask_user","reason":"page state is unclear"}')
+    review, _ = service(tmp_path, reviewer, operator=operator)
+    for tool, args, call_id in (
+        ("mcp__playwright__browser_click", {"target": "e27"}, "click"),
+        ("mcp__playwright__browser_press_key", {"key": "Enter"}, "enter"),
+    ):
+        action = proposal(review.scope, tool, args, call_id)
+        assert assess_scope(action, review.scope).decision == "ambiguous"
+        assert (await review.decide(action)).decision == "approve"
+    assert calls == ["click", "enter"]
 
 
 @pytest.mark.parametrize("tool,args", [
@@ -234,6 +403,42 @@ async def test_only_ambiguous_action_can_ask_operator(tmp_path: Path):
     }, "ambiguous"))
     assert clear.decision == "reject"
     assert ambiguous.decision == "approve" and calls == ["ambiguous"]
+
+
+async def test_operator_denial_records_reason(tmp_path: Path):
+    async def operator(_action: ActionProposal, _verdict: ReviewVerdict) -> bool:
+        return False
+
+    reviewer = ScriptedReviewer('{"decision":"ask_user","reason":"unclear target"}')
+    review, journal, _ = journal_service(tmp_path, reviewer, operator=operator)
+    result = await review.decide(proposal(review.scope, "Bash", {
+        "command": "curl http://allowed.test:bad/",
+    }))
+    assert result == ReviewVerdict("reject", "operator denied or run cancelled")
+    final = journal.events_after("session-1")[-1]["event"]
+    assert final["kind"] == "operator_decision"
+    assert final["payload"]["reason"] == "operator denied or run cancelled"
+    journal.close()
+
+
+async def test_unanswered_operator_review_denies_and_records_timeout(
+    tmp_path: Path, monkeypatch,
+):
+    monkeypatch.setattr("zero.runtime.command_review.OPERATOR_REVIEW_TIMEOUT_SECONDS", 0.01)
+
+    async def operator(_action: ActionProposal, _verdict: ReviewVerdict) -> bool:
+        await asyncio.sleep(1)
+        return True
+
+    reviewer = ScriptedReviewer('{"decision":"ask_user","reason":"destination unknown"}')
+    review, journal, _ = journal_service(tmp_path, reviewer, operator=operator)
+    result = await review.decide(proposal(review.scope, "mcp__playwright__browser_click",
+                                          {"target": "e27"}))
+    assert result == ReviewVerdict("reject", "operator review timed out")
+    final = journal.events_after("session-1")[-1]["event"]
+    assert final["kind"] == "operator_decision"
+    assert final["payload"]["reason"] == "operator review timed out"
+    journal.close()
 
 
 async def test_duplicate_call_cannot_reuse_previous_approval(tmp_path: Path):

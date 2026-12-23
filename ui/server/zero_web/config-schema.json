@@ -16,9 +16,10 @@
     "default": "c",
     "choices": [
       "a",
-      "c"
+      "c",
+      "swarm"
     ],
-    "help": "Orchestrated or single agent."
+    "help": "Orchestrated, single agent, or opt-in native Swarm."
   },
   {
     "key": "model",
@@ -43,7 +44,7 @@
     "flag": "--lead-max-turns",
     "label": "Lead max turns",
     "type": "number",
-    "default": 1,
+    "default": 50,
     "choices": [],
     "help": "Maximum turns for the lead."
   },
@@ -52,7 +53,7 @@
     "flag": "--pentester-max-turns",
     "label": "Pentester max turns",
     "type": "number",
-    "default": 1,
+    "default": 50,
     "choices": [],
     "help": "Maximum turns per pentester."
   },
@@ -61,27 +62,72 @@
     "flag": "--validator-max-turns",
     "label": "Finding Validator max turns",
     "type": "number",
-    "default": 1,
+    "default": 50,
     "choices": [],
     "help": "Maximum turns per Finding Validator."
+  },
+  {
+    "key": "native_swarm_lead_max_turns",
+    "flag": "--lead-max-turns",
+    "label": "Swarm lead max turns",
+    "type": "number",
+    "default": 50,
+    "choices": [],
+    "help": "Planning and plan revision turns for a Swarm lead."
+  },
+  {
+    "key": "native_swarm_worker_max_turns",
+    "flag": "--swarm-worker-max-turns",
+    "label": "Swarm worker max turns",
+    "type": "number",
+    "default": 2,
+    "choices": [],
+    "help": "Native turns per Swarm worker, including child evidence synthesis."
+  },
+  {
+    "key": "native_swarm_max_workers",
+    "flag": "--max-workers",
+    "label": "Swarm concurrent workers",
+    "type": "number",
+    "default": 20,
+    "choices": [],
+    "help": "Worker orchestrators that may own tasks concurrently."
+  },
+  {
+    "key": "native_swarm_children_per_task",
+    "flag": "--max-children-per-task",
+    "label": "Pentester children per task",
+    "type": "number",
+    "default": 10,
+    "choices": [],
+    "help": "Focused Pentester agents one worker may request."
+  },
+  {
+    "key": "native_swarm_task_attempts",
+    "flag": "--max-task-attempts",
+    "label": "Swarm task attempts",
+    "type": "number",
+    "default": 5,
+    "choices": [],
+    "help": "Worker attempts before a task remains explicitly incomplete."
   },
   {
     "key": "max_subagents",
     "flag": "--max-concurrent",
     "label": "Max concurrent actors",
     "type": "number",
-    "default": 3,
+    "default": 100,
     "choices": [],
-    "help": "Maximum concurrent native actors, up to three in Studio."
+    "help": "Maximum agent containers running at once, up to 100. Swarm needs at least 2."
   },
   {
     "key": "max_total_subagents",
-    "flag": "--max-validations",
+    "flag": "",
     "label": "Total specialist budget",
     "type": "number",
-    "default": 9,
+    "default": 500,
     "choices": [],
-    "help": "Total pentesters and finding validators, up to nine in Studio."
+    "help": "Run-wide cap for pentesters and Finding Validators, up to 500. Orchestrated divides it between pentesters and validators; Single agent and Swarm use it for validators."
   },
   {
     "key": "llm_timeout",

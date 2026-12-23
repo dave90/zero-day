@@ -42,8 +42,11 @@ export interface Interaction {
   options?: string[];
   free_form?: boolean;
   blocking?: boolean;
-  revision?: string;
+  expires_at?: number;
+  revision?: number | string;
   plan?: Record<string, unknown>;
+  previous_plan?: Record<string, unknown> | null;
+  review_feedback?: string;
 }
 export interface Actor {
   id: string;
@@ -102,18 +105,24 @@ export interface SessionState {
   actors: Record<string, Actor>;
   tools: Record<string, Tool>;
   native_activity: NativeActivity[];
+  swarm_board?: import("../components/SwarmBoard").SwarmBoardState | null;
+  swarm_history?: { operation: string; detail: Record<string, unknown>;
+                    timestamp: number }[];
+  swarm_history_truncated?: boolean;
   interactions: Record<string, Interaction>;
   effective: Record<string, unknown>;
   phase: string;
   error: string;
   warning: string;
-  findings: Record<string, unknown>;
+  findings: Record<string, { verdict?: string }>;
   run_id: string;
   status?: Record<string, number | string>;
 }
 export interface Session {
   kind?: string;
   runtime?: "native_codex";
+  findings_readout?: boolean;
+  findings_source_session_id?: string | null;
   target_routes?: string[];
   id: string;
   engagement_id: string;
@@ -123,10 +132,13 @@ export interface Session {
   context_revision: number;
   context: string;
   history_path: string | null;
+  runs?: { id: string }[];
+  history_snapshots?: { path: string; resume_generation: number }[];
   snapshot: SessionState;
 }
 export interface Attack {
   id: string;
+  target_routes?: string[];
   name: string;
   target: string;
   archived: boolean;
@@ -173,6 +185,8 @@ export interface Artifact {
 }
 export interface Finding {
   id: string;
+  session_id?: string | null;
+  source_run_id?: string;
   verdict: string;
   submitted_by: string;
   created_at: number;
@@ -192,7 +206,7 @@ export interface Finding {
     verdict: string;
     rationale: string;
     reproducer: string;
-    cvss40_score: number;
+    cvss40_score: number | null;
     cvss40_vector: string;
     additional_evidence: string;
     cwe: string;

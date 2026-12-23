@@ -12,8 +12,10 @@ from zero.findings.store import FindingsStore
 def _record_block(rec: Any, *, with_reproducer: bool) -> list[str]:
     lines = [f"## {rec.finding.title}", f"- ID: `{rec.id}`", f"- Endpoint: `{rec.finding.endpoint}`", f"- CWE: {rec.finding.cwe}"]
     if rec.validation:
-        if rec.validation.cvss40_score or rec.validation.cvss40_vector:
+        if rec.validation.has_cvss40_score:
             lines.append(f"- CVSS 4.0: {rec.validation.cvss40_score} (`{rec.validation.cvss40_vector}`)")
+        else:
+            lines.append("- CVSS 4.0: Unscored")
         lines.append(f"- Verdict: **{rec.validation.verdict}**")
     lines.append("")
     lines.append(rec.finding.summary)

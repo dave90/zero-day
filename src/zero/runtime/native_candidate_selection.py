@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from zero.findings.dedup import normalize_endpoint
 from zero.findings.schema import FindingRecord
-from zero.orchestrator.frozen_scope import ScopeError, target_origin
+from zero.runtime.frozen_scope import ScopeError, target_origin
 
 
 _CWE = re.compile(r"CWE-\d+", re.IGNORECASE)

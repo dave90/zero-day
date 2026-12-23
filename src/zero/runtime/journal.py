@@ -119,6 +119,16 @@ class RuntimeJournal:
             return [{"position": row["position"], "origin": row["origin"],
                      "event": json.loads(row["body"])} for row in rows]
 
+    def events_for_run_after(self, run_id: str, position: int) -> list[dict[str, Any]]:
+        """Read newly committed run rows without rescanning earlier actors."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT position, origin, body FROM events WHERE run_id=? AND position>? "
+                "ORDER BY position", (run_id, position),
+            )
+            return [{"position": row["position"], "origin": row["origin"],
+                     "event": json.loads(row["body"])} for row in rows]
+
     def append_runtime(self, event: RuntimeEvent) -> int:
         """Commit an observation and return the highest contiguous runtime sequence.
 
@@ -318,8 +328,8 @@ class RuntimeJournal:
 
     def _propose(self, event: RuntimeEvent | HostEvent) -> None:
         payload = event.payload
-        if payload.get("provider") not in {"codex", "claude"}:
-            raise ProtocolError("action_proposed requires a supported provider")
+        if payload.get("provider") != "codex":
+            raise ProtocolError("action_proposed requires Codex provider")
         if not isinstance(payload.get("tool"), str) or not payload["tool"]:
             raise ProtocolError("action_proposed requires tool")
         if not isinstance(payload.get("arguments"), dict):

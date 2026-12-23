@@ -402,6 +402,7 @@ class NativeOrchestratedFlow:
                     try:
                         handle = await self.manager.start_actor(
                             "pentester", actor_id, timeout=self.actor_timeout,
+                            parent_id=self.lead_actor_id,
                         )
                         try:
                             if self._cancel.is_set():

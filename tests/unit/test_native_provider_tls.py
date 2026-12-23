@@ -12,7 +12,7 @@ import pytest
 
 from tests.unit.test_native_https_gateway import _fixture_certificate
 from zero.container.native_egress import GatewayEndpoint, ScopeGateway
-from zero.orchestrator.frozen_scope import Origin, ScopeError, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, ScopeError, freeze_pentest_md
 
 
 PROVIDER = Origin("https", "provider.test", 443)

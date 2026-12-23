@@ -19,7 +19,7 @@ from zero.container.native_egress import GatewayEndpoint
 from zero.container.browser import browser_paths
 from zero.container.native_layout import prepare_native_layout
 from zero.llm.agent_session import AgentEvent, AgentSession
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_actor_manager import NativeActorManager

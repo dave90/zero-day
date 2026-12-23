@@ -1,7 +1,6 @@
 """Versioned messages at the native runtime's host/container boundary.
 
-These are transport records, separate from the current Studio event journal and
-the legacy JSONL audit format. The host may accept *observations* from the
+These are transport records, separate from the Studio event journal. The host may accept *observations* from the
 container; approvals, cancellation, and finding verdicts originate on the host.
 The transport must authenticate its sender before invoking the host-only APIs.
 """
@@ -19,13 +18,14 @@ RUNTIME_KINDS = frozenset({
     "runtime_error", "agent_tool_observation",
 })
 HOST_KINDS = {
-    "supervisor": frozenset({"session_started", "turn_cancelled", "session_closed",
-                             "runtime_interrupted", "candidate_handoff"}),
+    "supervisor": frozenset({"session_started", "actor_parent", "turn_cancelled",
+                             "session_closed", "runtime_interrupted", "candidate_handoff"}),
     "scope_guard": frozenset({"scope_decision"}),
     "command_validator": frozenset({"review_decision"}),
     "operator": frozenset({"operator_decision"}),
     "finding_validator": frozenset({"finding_verdict"}),
     "hook_observation": frozenset({"action_proposed"}),
+    "swarm_board": frozenset({"board_snapshot"}),
 }
 COMMAND_KINDS = frozenset({
     "start_turn", "follow_up_goal", "answer_user", "review_decision",
@@ -123,7 +123,7 @@ class HostEvent:
     run_id: str
     event_id: str
     origin: Literal["supervisor", "scope_guard", "command_validator", "operator",
-                    "finding_validator", "hook_observation"]
+                    "finding_validator", "hook_observation", "swarm_board"]
     actor_id: str
     kind: str
     payload: dict[str, Any] = field(default_factory=dict)
@@ -177,7 +177,7 @@ class HostEvent:
                         "timeout_cutoff_position", "reason",
                     }
                     or self.payload["reason"] not in {
-                        "lead_timeout", "pentester_timeout",
+                        "lead_timeout", "pentester_timeout", "swarm_worker_timeout",
                     }
                     or type(self.payload["timeout_cutoff_position"]) is not int
                     or self.payload["timeout_cutoff_position"] < 0

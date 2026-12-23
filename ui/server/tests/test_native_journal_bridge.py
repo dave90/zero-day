@@ -150,6 +150,23 @@ def test_native_actor_closed_before_turn_does_not_claim_work(tmp_path):
         assert (actor["turn"], actor["state"]) == (0, "closed")
 
 
+def test_native_actor_parent_survives_terminal_snapshot_and_replay(tmp_path):
+    store, sid, run_id = studio(tmp_path)
+    with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
+        journal.append_host(host(run_id, "start", "session_started", "supervisor"))
+        journal.append_host(host(run_id, "parent", "actor_parent", "supervisor",
+                                 payload={"parent_id": "worker-1"}))
+        journal.append_runtime(runtime(run_id, 1, "actor_finished",
+                                       payload={"status": "completed"}))
+        journal.append_host(host(run_id, "close", "session_closed", "supervisor"))
+        bridge(journal, store, sid, run_id).poll()
+        assert store.session(sid)["snapshot"]["actors"][ACTOR]["parent_id"] == "worker-1"
+        store.db.close()
+        restored = Store(tmp_path / "studio")
+        bridge(journal, restored, sid, run_id).poll()
+        assert restored.session(sid)["snapshot"]["actors"][ACTOR]["parent_id"] == "worker-1"
+
+
 def test_later_unfinished_turn_cannot_inherit_earlier_completed_status(tmp_path):
     store, sid, run_id = studio(tmp_path)
     with RuntimeJournal(tmp_path / "native.sqlite3") as journal:

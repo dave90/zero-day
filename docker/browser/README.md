@@ -1,13 +1,11 @@
-# Candidate Kali browser runtime
+# Kali browser runtime
 
-> Historical browser integration record. Native Codex actors now launch
-> this browser through the active `zero run` and Studio paths. See
-> [architecture.md](../../architecture.md) for current execution.
+Native Codex actors launch this browser through `zero run` and Studio. See
+[architecture.md](../../architecture.md) for current execution.
 
 The candidate image contains Codex CLI 0.173.0, Playwright MCP 0.0.88, and the
 Chromium revision downloaded by Playwright 1.67.0-alpha-2026-12-17. The npm
-lockfile pins this combination. The image still starts the legacy tool RPC
-server by default; installing these binaries does not enable native agent tools.
+lockfile pins this combination. The native supervisor starts each actor directly.
 
 ```bash
 docker build -t zero-sandbox:latest -f docker/Dockerfile .
@@ -19,7 +17,9 @@ Set `ZERO_NATIVE_IMAGE` to run the Docker test against another image tag.
 
 For each native actor, the trusted supervisor supplies a private writable
 `/evidence` mount and runs `python3 -m zero.container.browser <actor-id>` as UID
-10001. The launcher hashes the actor ID into
+10001. Its stdio proxy adds `browser_inspect_click` and verifies a declared
+`destination_url` and selector against the live link or form immediately before a click.
+The launcher hashes the actor ID into
 `/evidence/browser/<digest>/profile` and `artifacts`, then starts a distinct
 Playwright MCP stdio process. The profile persists across turns and process
 restarts. Screenshots, downloads, traces, and session files go into the actor's

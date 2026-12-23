@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from zero.orchestrator.frozen_scope import (
+from zero.runtime.frozen_scope import (
     Origin,
     ScopeError,
     TargetDecision,

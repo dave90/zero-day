@@ -16,7 +16,7 @@ from tests.unit.test_native_https_gateway import ORIGIN, _fixture_certificate, _
 from tests.e2e.test_native_codex_session import _FakeCodexSupervisor, _Reviewer
 from zero.container.native_egress import DockerExecEgressRelay, GatewayEndpoint, ScopeGateway
 from zero.container.native_layout import prepare_native_layout
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.journal import RuntimeJournal
 

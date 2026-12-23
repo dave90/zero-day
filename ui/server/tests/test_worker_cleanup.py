@@ -40,13 +40,13 @@ async def test_cleanup_stops_real_descendant(tmp_path):
     import asyncio
     import sys
 
-    from zero.orchestrator.ownership import WorkspaceOwnership
+    from zero.runtime.ownership import WorkspaceOwnership
 
     # The descendant owns a lock so reacquiring it proves the tool child exited.
     child = """
 import sys
 from pathlib import Path
-from zero.orchestrator.ownership import WorkspaceOwnership
+from zero.runtime.ownership import WorkspaceOwnership
 with WorkspaceOwnership(Path(sys.argv[1])):
     print('locked', flush=True)
     sys.stdin.readline()

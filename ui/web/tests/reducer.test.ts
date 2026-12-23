@@ -199,3 +199,35 @@ it("keeps native host review and untrusted provider telemetry outside approval c
   );
   expect(state.native_activity).toHaveLength(3);
 });
+
+it("projects live Swarm board revisions and exact native question IDs", () => {
+  let state = reduceEvent(emptyState(), event(1, "swarm_board", {
+    board: { revision: 1, tasks: { read: { status: "not_started" } } },
+    operation: "plan_approved", detail: { revision: 1 },
+  }));
+  state = reduceEvent(state, event(2, "swarm_board", {
+    board: { revision: 1, tasks: { read: { status: "in_progress" } } },
+    operation: "task_assigned", detail: { task_id: "read" },
+  }));
+  expect(state.swarm_board?.tasks.read.status).toBe("in_progress");
+  expect(state.swarm_history?.map((item) => item.operation))
+    .toEqual(["plan_approved", "task_assigned"]);
+  state = reduceEvent(state, event(3, "ask_user", {
+    ask_id: "question-1", call_id: "call-1", question: "Approve?",
+  }));
+  expect(Object.keys(state.interactions)).toEqual(["question-1"]);
+  state = reduceEvent(state, event(4, "runtime_state", { lifecycle: "starting" }));
+  expect(state.error).toBe("");
+});
+
+it("marks board history as partial when older transitions leave the snapshot", () => {
+  let state = emptyState();
+  for (let i = 0; i < 201; i++) {
+    state = reduceEvent(state, event(i + 1, "swarm_board", {
+      board: { revision: 1, tasks: {} },
+      operation: `step-${i}`, detail: { task_id: "read" },
+    }));
+  }
+  expect(state.swarm_history).toHaveLength(200);
+  expect(state.swarm_history_truncated).toBe(true);
+});

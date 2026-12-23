@@ -5,12 +5,16 @@ import asyncio
 import hashlib
 import shutil
 
+import httpx
 import pytest
 
-from zero.orchestrator.ownership import WorkspaceOwnership
+from zero.runtime.ownership import WorkspaceOwnership
 from zero.runtime import RuntimeEvent
 from zero.runtime.journal import RuntimeJournal
-from zero_web.artifacts import artifact, inventory
+from zero.findings.schema import Finding, FindingRecord, Validation
+from zero.findings.store import FindingsStore
+from zero_web.artifacts import artifact, findings, inventory
+from zero_web.app import create_app
 from zero_web.native_evidence import NativeEvidenceMirror
 from zero_web.sessions import Manager, Worker
 from zero_web.storage import Store
@@ -30,6 +34,137 @@ def _actor_source(run_root, actor_id="lead"):
     (root / "work").mkdir(parents=True)
     (root / "evidence").mkdir()
     return root
+
+
+def test_findings_artifacts_follow_the_selected_session_run(tmp_path):
+    store, engagement, first = _studio(tmp_path)
+    eid = engagement["id"]
+    disk = FindingsStore(store.work(eid) / ".pentest" / "findings")
+
+    def confirmed(fid, run_id):
+        disk.promote(FindingRecord(
+            id=fid, dedup_hash=fid, source_run_id=run_id,
+            finding=Finding(title=f"Finding {fid}", summary="Observed",
+                            endpoint="GET /test", evidence="Reproduced"),
+            validation=Validation(verdict="confirmed", rationale="Verified",
+                                  reproducer="Request /test", cvss40_score=7.2),
+        ), "confirmed")
+
+    confirmed("first-record", first["run_id"])
+    assert [item["id"] for item in findings(store, eid, first["id"])] == ["first-record"]
+    second = store.create_session(eid, {"files_root": "zero_files"})
+    # A new session shares the workspace, but must not inherit its counts.
+    assert findings(store, eid, second["id"]) == []
+    confirmed("second-record", second["run_id"])
+    assert [item["id"] for item in findings(store, eid, second["id"])] == ["second-record"]
+
+
+async def test_legacy_unscored_finding_download_is_corrected_without_rewriting_disk(tmp_path):
+    app = create_app(tmp_path / "studio", scripted=True)
+    async with app.router.lifespan_context(app):
+        store = app.state.store
+        engagement = store.create("Export", "http://fixture.test:8080", "# Scope")
+        eid = engagement["id"]
+        disk = FindingsStore(store.work(eid) / ".pentest" / "findings")
+        record = FindingRecord(
+            id="legacy-score", dedup_hash="legacy-score",
+            finding=Finding(title="Example", summary="Observed", endpoint="GET /test",
+                            evidence="Reproduced"),
+            validation=Validation(verdict="confirmed", rationale="Verified",
+                                  reproducer="Request /test"),
+        )
+        path = disk.promote(record, "confirmed")
+        legacy = path.read_text().replace("**CVSS 4.0:** Unscored",
+                                           "**CVSS 4.0:** 0.0 (``)")
+        path.write_text(legacy)
+        item = next(a for a in inventory(store, eid) if a["path"].endswith("legacy-score.md"))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://127.0.0.1:4318") as client:
+            response = await client.get(f"/api/v1/engagements/{eid}/artifacts/{item['id']}?download=1")
+            assert response.status_code == 200
+            assert "**CVSS 4.0:** Unscored" in response.text
+            assert "**CVSS 4.0:** 0.0" not in response.text
+            preview = await client.get(f"/api/v1/engagements/{eid}/artifacts/{item['id']}")
+            assert "**CVSS 4.0:** Unscored" in preview.json()["content"]
+        assert path.read_text() == legacy
+
+
+def test_resumed_session_seals_distinct_immutable_snapshot(tmp_path):
+    store, engagement, session = _studio(tmp_path)
+    work = store.work(engagement["id"])
+    (work / "zero_files" / "old.txt").write_text("first")
+    worker = Worker(store, session["id"], scripted=True)
+    first = worker.seal_files(engagement["id"], session["context"])
+    store.seal_path(session["id"], first)
+
+    (work / "zero_files" / "old.txt").unlink()
+    (work / "zero_files" / "new.txt").write_text("second")
+    store.annotate_session(session["id"], {"resume_generation": 1})
+    store.append(session["id"], {"kind": "runtime_state", "lifecycle": "starting"})
+    assert {item["path"] for item in inventory(store, engagement["id"], session["id"])
+            if item["path"].startswith("zero_files/")} == {"zero_files/new.txt"}
+    resumed = Worker(store, session["id"], scripted=True)
+    second = resumed.seal_files(engagement["id"], session["context"])
+    store.seal_path(session["id"], second)
+
+    assert second != first
+    assert (store.root / first / "zero_files" / "old.txt").read_text() == "first"
+    assert not (store.root / second / "zero_files" / "old.txt").exists()
+    assert (store.root / second / "zero_files" / "new.txt").read_text() == "second"
+    earlier = inventory(store, engagement["id"], session["id"], first)
+    assert {item["path"] for item in earlier if item["path"].startswith("zero_files/")} == {
+        "zero_files/old.txt",
+    }
+    old_item = next(item for item in earlier if item["path"] == "zero_files/old.txt")
+    assert artifact(store, engagement["id"], old_item["id"], session["id"], first)[1].read_text() == "first"
+    with pytest.raises(ValueError, match="does not belong"):
+        inventory(store, engagement["id"], session["id"], "engagements/other/history/run")
+    (work / "zero_files" / "new.txt").write_text("changed again")
+    assert resumed.seal_files(engagement["id"], session["context"]) == second
+    assert (store.root / second / "zero_files" / "new.txt").read_text() == "second"
+
+
+async def test_recovery_requires_the_current_resume_generation_seal(tmp_path, monkeypatch):
+    store, engagement, session = _studio(tmp_path)
+    first = Worker(store, session["id"], scripted=True).seal_files(
+        engagement["id"], session["context"],
+    )
+    store.seal_path(session["id"], first)
+    store.append(session["id"], {
+        "kind": "runtime_state", "lifecycle": "closed", "cleanup_verified": True,
+    })
+    assert store.has_current_seal(store.session(session["id"]))
+    store.annotate_session(session["id"], {"resume_generation": 1})
+    assert not store.has_current_seal(store.session(session["id"]))
+
+    recovered = []
+
+    async def recover(worker):
+        recovered.append(worker.sid)
+        relative = worker.seal_files(engagement["id"], session["context"])
+        worker.store.seal_path(worker.sid, relative)
+
+    monkeypatch.setattr(Worker, "recover_native_files", recover)
+    manager = Manager(store, scripted=True)
+    assert manager.recover_native == [session["id"]]
+    assert store.session(session["id"])["snapshot"]["lifecycle"] == "stopping"
+    assert await manager.ensure_native_cleanup(store.session(session["id"]))
+    assert recovered == [session["id"]]
+    current = store.session(session["id"])
+    assert store.has_current_seal(current)
+    assert current["history_path"].endswith("-resume-1")
+
+
+def test_seal_rejects_redirected_history_directory(tmp_path):
+    store, engagement, session = _studio(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (store.work(engagement["id"]).parent / "history").symlink_to(outside)
+    with pytest.raises(ValueError, match="redirected"):
+        Worker(store, session["id"], scripted=True).seal_files(
+            engagement["id"], session["context"],
+        )
+    assert list(outside.iterdir()) == []
 
 
 def test_native_mirror_exposes_work_and_evidence_then_preserves_sealed_history(tmp_path):
@@ -69,6 +204,7 @@ def test_native_mirror_exposes_work_and_evidence_then_preserves_sealed_history(t
 
     sealed = worker.seal_files(engagement["id"], session["context"])
     store.seal_path(session["id"], sealed)
+    store.append(session["id"], {"kind": "runtime_state", "lifecycle": "closed"})
     shutil.rmtree(worker.native_run_root())
     history = [item for item in inventory(store, engagement["id"], session["id"])
                if item["path"].startswith(".native_artifacts/")]

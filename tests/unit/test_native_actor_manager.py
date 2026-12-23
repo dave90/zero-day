@@ -11,7 +11,7 @@ from zero.container.native_egress import GatewayEndpoint
 from zero.findings.schema import Finding, Validation
 from zero.findings.store import FindingsStore
 from zero.llm.agent_session import AgentEvent, AgentSession
-from zero.orchestrator.frozen_scope import Origin, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, freeze_pentest_md
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.finding_projector import NativeFindingProjector, native_finding_id
 from zero.runtime.journal import RuntimeJournal
@@ -121,7 +121,7 @@ class _FakeSupervisor:
         self.active_turn = None
 
 
-def _manager(tmp_path: Path, *, max_concurrent=3, max_total_actors=0,
+def _manager(tmp_path: Path, *, max_concurrent=3, max_total_actors=0, prior_actors=0,
              model=None, cyber_access_program=None):
     engagement = tmp_path / "engagement"
     engagement.mkdir()
@@ -137,6 +137,7 @@ def _manager(tmp_path: Path, *, max_concurrent=3, max_total_actors=0,
         target_routes={Origin("http", "host.docker.internal", 8080):
                        GatewayEndpoint("127.0.0.1", 8080)},
         max_concurrent=max_concurrent, max_total_actors=max_total_actors,
+        prior_actors=prior_actors,
         turn_budgets=BUDGETS, supervisor_factory=_FakeSupervisor,
         model=model, cyber_access_program=cyber_access_program,
     )
@@ -217,6 +218,20 @@ async def test_daybreak_selection_reaches_every_actor_role(tmp_path: Path):
         journal.close()
 
 
+async def test_actor_parent_is_recorded_by_host_at_start(tmp_path: Path):
+    manager, journal, _engagement = _manager(tmp_path)
+    try:
+        handle = await manager.start_actor("pentester", "pentester-1", parent_id="lead")
+        events = journal.events_after(handle.session_id)
+        assert [(row["origin"], row["event"]["kind"], row["event"]["payload"])
+                for row in events] == [
+                    ("supervisor", "actor_parent", {"parent_id": "lead"}),
+                ]
+    finally:
+        await manager.close()
+        journal.close()
+
+
 async def test_capacity_total_limit_and_role_turn_budgets(tmp_path: Path):
     _FakeSupervisor.instances.clear()
     manager, journal, _engagement = _manager(
@@ -246,6 +261,19 @@ async def test_capacity_total_limit_and_role_turn_budgets(tmp_path: Path):
         await manager.close_actor("lead")
         with pytest.raises(NativeActorManagerError, match="total limit"):
             await manager.start_actor("pentester", "pentester-2")
+    finally:
+        await manager.close()
+        journal.close()
+
+
+async def test_prior_actor_count_consumes_resume_budget(tmp_path: Path):
+    manager, journal, _engagement = _manager(
+        tmp_path, max_total_actors=3, prior_actors=2,
+    )
+    try:
+        await manager.start_actor("lead", "lead-next")
+        with pytest.raises(NativeActorManagerError, match="total limit"):
+            await manager.start_actor("pentester", "pentester-next")
     finally:
         await manager.close()
         journal.close()

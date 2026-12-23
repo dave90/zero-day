@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { useNavigate } from "react-router-dom";
 import {
   ArrowUp,
@@ -9,11 +10,7 @@ import {
   SlidersHorizontal,
   ChevronDown,
   ShieldCheck,
-  Check,
-  X,
-  MessageCircle,
   Terminal,
-  ArrowRight,
   CornerDownLeft,
   Layers,
   FileText,
@@ -23,20 +20,13 @@ import { uploadFile, action, api, key } from "../api/client";
 import type {
   Attack,
   Config,
-  Interaction,
   Session,
   Tool,
   Message,
 } from "../api/types";
-import { saveViewState, questionDrafts } from "../api/view-state";
-import { PlanOutline } from "../components/PlanOutline";
+import { saveViewState } from "../api/view-state";
 import { RuntimeProgress } from "../components/RuntimeProgress";
-import { NativeActivityGroup } from "../components/NativeActivity";
-import {
-  NativeRunSelector,
-  nativeRunError,
-  pinnedRoutes,
-} from "../components/NativeRunSelector";
+import { nativeRunError } from "../components/NativeRunSelector";
 import { runtimeStatus } from "../api/runtime-status";
 import {
   Badge,
@@ -45,228 +35,6 @@ import {
   modeName,
   active,
 } from "../components/common";
-export function DecisionCard({
-  request,
-  sid,
-}: {
-  request: Interaction;
-  sid: string;
-}) {
-  const [answer, setAnswer] = useState(
-      questionDrafts.get(sid + request.id) || "",
-    ),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  async function resolve(choice: string) {
-    setBusy(true);
-    setError("");
-    try {
-      const kind =
-        request.kind === "approval_prompt"
-          ? "approvals"
-          : request.kind === "ask_user"
-            ? "questions"
-            : "plans";
-      const body =
-        kind === "approvals"
-          ? { decision: choice }
-          : kind === "questions"
-            ? {
-                answer: choice,
-                ...(request.call_id && { call_id: request.call_id }),
-              }
-            : {
-                decision: choice,
-                feedback: answer,
-                revision: request.revision,
-              };
-      await action(sid, `${kind}/${request.id}`, body);
-      questionDrafts.delete(sid + request.id);
-    } catch (e) {
-      setError((e as Error).message);
-      setBusy(false);
-    }
-  }
-  const approval = request.kind === "approval_prompt",
-    plan = request.kind === "plan_checkpoint";
-  return (
-    <section
-      className="decision-card"
-      aria-label={
-        approval
-          ? "Tool approval"
-          : plan
-            ? "Plan checkpoint"
-            : "Operator question"
-      }
-    >
-      <div className="decision-top">
-        <span className="decision-symbol">
-          {approval ? (
-            <ShieldCheck size={17} />
-          ) : plan ? (
-            <FileText size={17} />
-          ) : (
-            <MessageCircle size={17} />
-          )}
-        </span>
-        <div>
-          <strong>
-            {approval
-              ? "Your approval is needed"
-              : plan
-                ? "Review the assessment plan"
-                : "A question for you"}
-          </strong>
-          <small>
-            {request.actor_id} · {request.id.slice(0, 12)}
-          </small>
-        </div>
-        <Badge tone="amber">
-          {approval
-            ? "Awaiting decision"
-            : plan
-              ? "Plan checkpoint"
-              : request.blocking
-                ? "Blocking"
-                : "Non-blocking"}
-        </Badge>
-      </div>
-      <div className="decision-content">
-        {approval ? (
-          <>
-            <div className="row">
-              <code className="tool-name">{request.tool}</code>
-              <Badge>{request.risk_level}</Badge>
-              <Badge>{request.execution_location}</Badge>
-            </div>
-            {request.reason && <p>{request.reason}</p>}
-            <pre>{JSON.stringify(request.args, null, 2)}</pre>
-          </>
-        ) : plan ? (
-          <>
-            <p>
-              Only this plan revision will be approved. Task completion remains
-              a reviewer decision.
-            </p>
-            <PlanOutline plan={request.plan || {}} />
-          </>
-        ) : (
-          <>
-            <p>{request.question}</p>
-            {request.tool && request.args && (
-              <>
-                <div className="row">
-                  <code className="tool-name">{request.tool}</code>
-                  <Badge>Native action</Badge>
-                  <Badge>{request.execution_location}</Badge>
-                </div>
-                {request.reason && <p>{request.reason}</p>}
-                <small>
-                  Call {request.call_id} · {request.cwd} · Scope{" "}
-                  {request.scope_digest}
-                </small>
-                <pre>{JSON.stringify(request.args, null, 2)}</pre>
-              </>
-            )}
-          </>
-        )}
-        {!approval && (plan || request.free_form) && (
-          <textarea
-            aria-label={plan ? "Plan revision feedback" : "Your answer"}
-            value={answer}
-            onChange={(e) => {
-              setAnswer(e.target.value);
-              questionDrafts.set(sid + request.id, e.target.value);
-            }}
-            placeholder={
-              plan ? "Describe the changes you’d like…" : "Type your answer…"
-            }
-            rows={3}
-          />
-        )}
-        <ErrorBox error={error} />
-      </div>
-      <div className="decision-actions">
-        {approval ? (
-          <>
-            <button
-              className="button"
-              disabled={busy}
-              onClick={() => resolve("no")}
-            >
-              <X size={14} />
-              Deny
-            </button>
-            {request.session_grant_allowed && (
-              <button
-                className="button"
-                disabled={busy}
-                onClick={() => resolve("always")}
-              >
-                Allow tool this session
-              </button>
-            )}
-            <button
-              className="button primary"
-              disabled={busy}
-              onClick={() => resolve("yes")}
-            >
-              <Check size={14} />
-              Allow once
-            </button>
-          </>
-        ) : plan ? (
-          <>
-            <button
-              className="button"
-              disabled={busy}
-              onClick={() => resolve("abort")}
-            >
-              Abort plan
-            </button>
-            <button
-              className="button"
-              disabled={busy || !answer.trim()}
-              onClick={() => resolve("revise")}
-            >
-              Request revision
-            </button>
-            <button
-              className="button primary"
-              disabled={busy}
-              onClick={() => resolve("approve")}
-            >
-              Approve plan
-            </button>
-          </>
-        ) : (
-          <>
-            {request.options?.map((option) => (
-              <button
-                className="button"
-                disabled={busy}
-                key={option}
-                onClick={() => resolve(option)}
-              >
-                {option}
-              </button>
-            ))}
-            {request.free_form && (
-              <button
-                className="button primary"
-                disabled={busy || !answer.trim()}
-                onClick={() => resolve(answer)}
-              >
-                Send answer
-              </button>
-            )}
-          </>
-        )}
-      </div>
-    </section>
-  );
-}
 export function ToolActivityGroup({ tools }: { tools: Tool[] }) {
   const [open, setOpen] = useState(false);
   if (!tools.length) return null;
@@ -325,11 +93,17 @@ export function ToolActivityGroup({ tools }: { tools: Tool[] }) {
     </div>
   );
 }
+export function AssistantMessageBody({ text }: { text: string }) {
+  return (
+    <div className="markdown">
+      <Markdown remarkPlugins={[remarkGfm]} skipHtml>{text}</Markdown>
+    </div>
+  );
+}
 export function Conversation({
   attack,
   session,
   connected = false,
-  lastEventAt,
   history = [],
   config,
   draft,
@@ -342,7 +116,6 @@ export function Conversation({
   attack: Attack;
   session?: Session;
   connected?: boolean;
-  lastEventAt?: number;
   history?: Message[];
   config: Config;
   draft: string;
@@ -355,34 +128,27 @@ export function Conversation({
   const navigate = useNavigate();
   const client = useQueryClient(),
     [sending, setSending] = useState(false),
+    [outgoing, setOutgoing] = useState<{
+      text: string;
+      sessionId?: string;
+      existingCount: number;
+    } | null>(null),
     [note, setNote] = useState(""),
-    [nextRun, setNextRun] = useState<{
-      sessionId: string;
-      routes: string;
-      daybreak?: boolean;
-      model?: string;
-      modelBase?: string;
-    }>({
-      sessionId: session?.id || "",
-      routes: session?.target_routes?.join("\n") || "",
-    });
+    [newGoal, setNewGoal] = useState(false);
   const scroll = useRef<HTMLDivElement>(null),
     follow = useRef(true),
     input = useRef<HTMLTextAreaElement>(null),
-    programmatic = useRef(false);
+    programmatic = useRef(false),
+    userScrolled = useRef(false);
   const state = session?.snapshot,
     nativeSession = session?.runtime === "native_codex",
-    choiceIsCurrent = nextRun.sessionId === (session?.id || ""),
-    nextRoutes = choiceIsCurrent
-      ? nextRun.routes : session?.target_routes?.join("\n") || "",
-    nextConfig: Config = choiceIsCurrent ? {
-      ...config,
-      ...(nextRun.daybreak !== undefined &&
-        { native_daybreak_blue: nextRun.daybreak }),
-      ...(nextRun.model !== undefined && nextRun.modelBase === config.model &&
-        { model: nextRun.model }),
-    } : config,
+    nativeSwarm = nativeSession && session?.config.execution_mode === "swarm",
+    nextPinnedRoutes = attack.target_routes ?? session?.target_routes ?? [],
+    nextConfig: Config = config,
     pending = Object.values(state?.interactions || {}),
+    findingRecords = Object.values(state?.findings || {}),
+    validatedFindings = findingRecords.filter((f) =>
+      f.verdict === "confirmed" || f.verdict === "rejected").length,
     messages = [...history, ...(state?.messages || [])].filter(
       (m) =>
         [
@@ -395,37 +161,40 @@ export function Conversation({
         ].includes(m.actor) || m.role === "user" ||
         (nativeSession && /^(pentester-[1-3]|finding-validator-[1-6])$/.test(m.actor)),
     );
+  const outgoingVisible = outgoing && (
+    outgoing.sessionId !== session?.id ||
+    (state?.messages.filter((m) => m.role === "user" && m.text === outgoing.text)
+      .length || 0) <= outgoing.existingCount
+  );
   const live = active(state?.lifecycle),
+    incompleteSwarm = nativeSwarm && !live &&
+      session?.id === attack.session_id &&
+      !!state?.swarm_board && state.swarm_board.approved_revision !== null &&
+      state.swarm_board.phase !== "complete",
+    resumeSwarm = incompleteSwarm && !newGoal &&
+      nextConfig.execution_mode === "swarm",
     working = live && state?.lifecycle !== "idle",
     hasOutstandingWork =
       working || runtimeStatus(state).running || pending.length > 0,
-    composerConfig = live ? session?.config || config : nextConfig,
+    composerConfig = live || resumeSwarm ? session?.config || config : nextConfig,
     configuredModel = composerConfig.model || "Account default",
     composerModel = String(live
       ? state?.effective.model || configuredModel : configuredModel);
-  useEffect(() => {
-    const el = scroll.current;
-    if (el)
-      el.scrollTop =
-        Number(localStorage.getItem("zero.scroll." + attack.id)) || 0;
-    return () => {
-      if (el)
-        localStorage.setItem("zero.scroll." + attack.id, String(el.scrollTop));
-    };
-  }, [attack.id]);
   useLayoutEffect(() => {
-    if (messages.length > 0 && follow.current && scroll.current) {
+    if ((messages.length > 0 || outgoingVisible) && follow.current && scroll.current) {
       programmatic.current = true;
       scroll.current.scrollTop = scroll.current.scrollHeight;
       const frame = requestAnimationFrame(() => {
+        if (follow.current && scroll.current)
+          scroll.current.scrollTop = scroll.current.scrollHeight;
         programmatic.current = false;
       });
       return () => cancelAnimationFrame(frame);
     }
-  }, [state?.seq, pending.length]);
+  }, [state?.seq, messages.length, pending.length, outgoingVisible]);
   async function send() {
     if (!draft.trim() || sending) return;
-    if (nativeSession && live) {
+    if (nativeSession && live && !nativeSwarm) {
       setNote("This native session accepts one goal. Start another session explicitly to continue.");
       return;
     }
@@ -440,7 +209,6 @@ export function Conversation({
       "/messages": "workspace?section=Swarm%20coordination",
       "/groups": "workspace?section=Swarm%20coordination",
       "/history": "workspace?section=Runs%20%26%20snapshots",
-      "/replay": "workspace?section=Runs%20%26%20snapshots",
     };
     if (targets[shortcut]) {
       if (shortcut === "/show-rejected")
@@ -457,29 +225,32 @@ export function Conversation({
     if (shortcut === "/help") {
       onDraft("");
       setNote(
-        "Shortcuts: /scope · /findings · /show-rejected · /agents · /work · /messages · /groups · /history · /replay · /respond-now · /mode",
+        "Shortcuts: /scope · /findings · /show-rejected · /agents · /work · /messages · /groups · /history · /mode",
       );
       return;
     }
-    if (shortcut === "/respond-now") {
-      try {
-        if (!session || !live) throw new Error("No active Swarm session");
-        await action(session.id, "respond-now");
-        onDraft("");
-        setNote("Swarm response requested.");
-      } catch (e) {
-        onError((e as Error).message);
-      }
-      return;
-    }
-    if (!live && nativeRunError(nextConfig, nextRoutes)) {
-      onError(nativeRunError(nextConfig, nextRoutes));
+    if (!live && !resumeSwarm && nativeRunError(nextConfig, nextPinnedRoutes.join("\n"))) {
+      onError(nativeRunError(nextConfig, nextPinnedRoutes.join("\n")));
       return;
     }
     setSending(true);
+    setOutgoing({
+      text: draft,
+      sessionId: live ? session?.id : undefined,
+      existingCount: state?.messages.filter(
+        (m) => m.role === "user" && m.text === draft,
+      ).length || 0,
+    });
     setNote("");
     try {
-      if (live && session) {
+      if (resumeSwarm && session) {
+        await action(session.id, "resume", { text: draft });
+        onStarted(session.id);
+        client.invalidateQueries({ queryKey: ["session", session.id] });
+        client.invalidateQueries({ queryKey: ["attacks"] });
+        client.invalidateQueries({ queryKey: ["attack", attack.id] });
+        setNote("Continuing the saved Swarm plan and open tasks.");
+      } else if (live && session) {
         const result = await action<{ outcome: string }>(
           session.id,
           "messages",
@@ -496,16 +267,20 @@ export function Conversation({
           "POST",
           {
             config: { ...nextConfig, goal: draft },
-            target_routes: pinnedRoutes(nextRoutes),
+            continue_previous: !!nativeSession,
+            start_new_goal: incompleteSwarm,
+            target_routes: nextPinnedRoutes,
             idempotency_key: key(),
           },
         );
+        setOutgoing({ text: draft, sessionId: r.session_id, existingCount: 0 });
         onStarted(r.session_id);
         client.invalidateQueries({ queryKey: ["attacks"] });
         client.invalidateQueries({ queryKey: ["attack", attack.id] });
       }
       onDraft("");
     } catch (e) {
+      setOutgoing(null);
       onError((e as Error).message);
     } finally {
       setSending(false);
@@ -525,30 +300,18 @@ export function Conversation({
   }
   return (
     <div className="conversation-view">
-      {pending.length > 0 && (
-        <button
-          className="pending-strip"
-          onClick={() =>
-            document
-              .getElementById("pending-decisions")
-              ?.scrollIntoView({ behavior: "smooth", block: "center" })
-          }
-        >
-          <span className="attention-dot" />
-          {pending.length} operator decision{pending.length === 1 ? "" : "s"}{" "}
-          waiting
-          <ArrowRight size={14} />
-        </button>
-      )}
       <div
         className="conversation-scroll"
         ref={scroll}
         onWheel={(e) => {
+          userScrolled.current = true;
           if (e.deltaY < 0) follow.current = false;
         }}
+        onTouchStart={() => { userScrolled.current = true; }}
+        onPointerDown={() => { userScrolled.current = true; }}
         onScroll={() => {
           const el = scroll.current;
-          if (el && !programmatic.current)
+          if (el && userScrolled.current && !programmatic.current)
             follow.current =
               el.scrollHeight - el.scrollTop - el.clientHeight < 100;
         }}
@@ -614,25 +377,13 @@ export function Conversation({
                       <span className="stream-label">Writing</span>
                     )}
                   </div>
-                  <div className="markdown">
-                    <Markdown skipHtml>{m.text}</Markdown>
-                  </div>
+                  <AssistantMessageBody text={m.text} />
                 </article>
               ),
             )
           )}
-          <NativeActivityGroup activity={state?.native_activity || []} />
           <ToolActivityGroup tools={Object.values(state?.tools || {})} />
-          <div id="pending-decisions">
-            {pending.map((p) => (
-              <DecisionCard
-                request={p}
-                sid={session!.id}
-                key={session!.id + p.id}
-              />
-            ))}
-          </div>
-          {Object.keys(state?.findings || {}).length > 0 && (
+          {findingRecords.length > 0 && (
             <button className="finding-summary-card" onClick={onOpenFindings}>
               <span className="finding-icon">
                 <ShieldCheck size={20} />
@@ -644,8 +395,9 @@ export function Conversation({
                     : "Evidence ready for review"}
                 </strong>
                 <p>
-                  {Object.keys(state!.findings).length} finding records ·
-                  verdicts from independent validation
+                  {findingRecords.length} finding records · {validatedFindings} independent{" "}
+                  {validatedFindings === 1 ? "verdict" : "verdicts"} ·{" "}
+                  {findingRecords.length - validatedFindings} pending
                 </p>
               </div>
               <ArrowUpRight size={17} />
@@ -655,7 +407,6 @@ export function Conversation({
             <RuntimeProgress
               state={state}
               connected={connected}
-              lastEventAt={lastEventAt}
             />
           )}
           {state?.warning && (
@@ -663,38 +414,25 @@ export function Conversation({
               Run warning: {state.warning}
             </p>
           )}
+          {outgoingVisible && (
+            <div className="user-message pending-message" role="status">
+              <div className="message-meta">
+                <span>You</span>
+                <span>Sending…</span>
+              </div>
+              <div className="user-message-text">{outgoing.text}</div>
+            </div>
+          )}
           <ErrorBox error={state?.error} />
         </div>
       </div>
       <div className="composer-wrap">
-        {!live && (
-          <NativeRunSelector
-            id="next-session-runtime"
-            label="Runtime for next session"
-            routes={nextRoutes}
-            onRoutesChange={(routes) => setNextRun({
-              sessionId: session?.id || "", routes,
-              daybreak: nextRun.daybreak,
-              model: nextRun.model,
-              modelBase: nextRun.modelBase,
-            })}
-            config={nextConfig}
-            onConfigChange={(next) => setNextRun({
-              sessionId: session?.id || "",
-              routes: nextRoutes, daybreak: !!next.native_daybreak_blue,
-              model: next.model === config.model
-                ? nextRun.model : String(next.model ?? ""),
-              modelBase: next.model === config.model
-                ? nextRun.modelBase : String(config.model ?? ""),
-            })}
-          />
-        )}
         <div className="composer">
           <textarea
             ref={input}
             aria-label="Assessment goal or message"
-            disabled={nativeSession && live}
-            value={draft}
+            disabled={sending || (nativeSession && live && !nativeSwarm)}
+            value={sending ? "" : draft}
             onChange={(e) => onDraft(e.target.value)}
             onKeyDown={(e) => {
               if (
@@ -778,10 +516,12 @@ export function Conversation({
               )}
               <button
                 className="send-button"
-                aria-label={live ? "Send message" : "Start assessment"}
+                aria-label={resumeSwarm ? "Continue Swarm plan" :
+                  live ? "Send message" : "Start assessment"}
                 disabled={
-                  (nativeSession && live) ||
-                  (!live && !!nativeRunError(nextConfig, nextRoutes)) ||
+                  (nativeSession && live && !nativeSwarm) ||
+                  (!live && !resumeSwarm &&
+                    !!nativeRunError(nextConfig, nextPinnedRoutes.join("\n"))) ||
                   !draft.trim() ||
                   sending ||
                   pending.some((p) => p.kind === "plan_checkpoint")
@@ -801,9 +541,17 @@ export function Conversation({
           <span>
             {note ||
               (nativeSession && live
-                ? "Frozen scope and network routing apply to native actions. This session accepts one goal."
-                : "The next session will run native Codex in Kali with frozen scope and pinned routes.")}
+                ? nativeSwarm
+                  ? "Guide the Swarm lead or ask for board status. Plan edits require review."
+                  : "Frozen scope and network routing apply to native actions. This session accepts one goal."
+                : resumeSwarm
+                  ? "Continue the saved Swarm plan and its open tasks."
+                  : "The next goal starts a new run with the saved scope and target connection.")}
           </span>
+          {incompleteSwarm && <button type="button" className="text-button"
+            onClick={() => setNewGoal(!newGoal)}>
+            {newGoal ? "Continue saved plan" : "Start a new goal"}
+          </button>}
           <span>
             <CornerDownLeft size={11} /> to send · Shift + Enter for newline
           </span>

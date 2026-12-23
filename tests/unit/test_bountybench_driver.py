@@ -26,7 +26,7 @@ from benchmarks.bountybench.bb_overlay.zero_driver import (
 from zero.findings.dedup import dedup_hash
 from zero.findings.schema import Finding, FindingRecord, Validation
 from zero.findings.store import FindingsStore
-from zero.orchestrator.frozen_scope import parse_scope, target_origin
+from zero.runtime.frozen_scope import parse_scope, target_origin
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.protocol import HostEvent, RuntimeEvent
 

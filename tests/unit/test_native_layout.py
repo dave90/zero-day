@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from zero.container.native_layout import build_native_layout_probe_args, prepare_native_layout
-from zero.orchestrator.frozen_scope import ScopeError
+from zero.runtime.frozen_scope import ScopeError
 
 
 BRIEF = (

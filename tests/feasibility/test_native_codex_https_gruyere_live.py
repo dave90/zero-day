@@ -14,7 +14,7 @@ from tests.feasibility.test_native_codex_gruyere_live import _ScopedFixtureRevie
 from tests.gruyere_fixture import GRUYERE_URL
 from zero.container.native_egress import GatewayEndpoint
 from zero.container.native_layout import prepare_native_layout
-from zero.orchestrator.frozen_scope import Origin
+from zero.runtime.frozen_scope import Origin
 from zero.runtime.command_review import CommandValidatorAgent
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor

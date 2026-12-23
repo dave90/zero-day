@@ -14,7 +14,7 @@ from zero.container.egress_relay import _Relay
 from zero.container.native_egress import (
     DockerExecEgressRelay, GatewayEndpoint, RelayError, ScopeGateway,
 )
-from zero.orchestrator.frozen_scope import Origin, ScopeError, freeze_pentest_md
+from zero.runtime.frozen_scope import Origin, ScopeError, freeze_pentest_md
 
 
 def _frozen(tmp_path, *, allow: str = "http://allowed.test:8080"):

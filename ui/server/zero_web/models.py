@@ -8,7 +8,7 @@ import shutil
 import time
 from pathlib import Path
 
-from zero.llm.codex_cli import _codex_home, codex_configured_model
+from zero.runtime.codex_model import codex_configured_model, codex_home
 
 
 class DiscoveryUnavailable(Exception):
@@ -42,7 +42,7 @@ def normalize_models(rows: list) -> list[dict]:
 
 
 def cached_models() -> tuple[list[dict], str | None]:
-    path = _codex_home() / "models_cache.json"
+    path = codex_home() / "models_cache.json"
     try:
         if path.stat().st_size > 16_000_000:
             return [], None
@@ -173,7 +173,7 @@ class CodexCatalog:
 
     async def get(self, *, refresh=False):
         async with self.lock:
-            home = _codex_home()
+            home = codex_home()
             if (
                 not refresh
                 and self.value is not None

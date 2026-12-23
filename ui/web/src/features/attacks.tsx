@@ -15,8 +15,9 @@ import {
   FileText,
 } from "lucide-react";
 import { uploadFile, api, key } from "../api/client";
-import type { Attack, AttackTemplate, Config, Schema } from "../api/types";
+import type { Attack, AttackTemplate, Config, ModelCatalog, Schema } from "../api/types";
 import { currentConfig } from "../api/config";
+import { DAYBREAK_MODEL_OPTION, modelConfig } from "../components/ModelSelect";
 import {
   Dialog,
   ErrorBox,
@@ -49,6 +50,15 @@ function automaticGoalForTemplate(template?: AttackTemplate): boolean {
   return !goal.trim() || goal === defaultFirstGoal(template?.target);
 }
 
+function defaultModelConfig(config: Config, catalog: ModelCatalog | undefined,
+                            selected: string, modelTouched: boolean): Config {
+  const daybreakAvailable = catalog?.source === "codex_app_server" &&
+    catalog.models.some((model) => model.id === "gpt-6-sol");
+  return !selected && !modelTouched && daybreakAvailable &&
+    !config.model && !config.native_daybreak_blue
+    ? modelConfig(config, DAYBREAK_MODEL_OPTION) : config;
+}
+
 export function NewAttack({
   schema,
   initialTemplate,
@@ -60,6 +70,7 @@ export function NewAttack({
   onClose: () => void;
   onCreated: (a: Attack, creationError?: string) => void;
 }) {
+  const client = useQueryClient();
   const submitting = useRef(false);
   const scopeEditor = useRef<HTMLTextAreaElement>(null);
   const fillButton = useRef<HTMLButtonElement>(null);
@@ -67,6 +78,13 @@ export function NewAttack({
     queryKey: ["templates"],
     queryFn: () => api<AttackTemplate[]>("/templates"),
   });
+  const modelQuery = useQuery({
+    queryKey: ["models", "codex"],
+    queryFn: () => api<ModelCatalog>("/models?backend=codex"),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const modelTouched = useRef(false);
   const [selected, setSelected] = useState(initialTemplate?.id || ""),
     [managingTemplates, setManagingTemplates] = useState(false),
     [buildingContext, setBuildingContext] = useState(false),
@@ -90,10 +108,19 @@ export function NewAttack({
     [creatingAction, setCreatingAction] = useState<"save" | "run" | null>(null),
     [error, setError] = useState("");
   const busy = creatingAction !== null;
+  const runConfig = defaultModelConfig(config, modelQuery.data, selected,
+                                       modelTouched.current);
+  function updateConfig(next: Config) {
+    if (next.model !== runConfig.model ||
+        next.native_daybreak_blue !== runConfig.native_daybreak_blue)
+      modelTouched.current = true;
+    setConfig(next);
+  }
   function selectTemplate(tid: string) {
     applyTemplate(templates.find((t) => t.id === tid));
   }
   function applyTemplate(template?: AttackTemplate) {
+    modelTouched.current = false;
     setSelected(template?.id || "");
     setName(template ? `${template.name} copy` : "");
     setTarget(template?.target || "");
@@ -120,8 +147,8 @@ export function NewAttack({
       setError("Enter the first assessment goal before running.");
       return;
     }
-    if (run && nativeRunError(config, targetRoutes)) {
-      setError(nativeRunError(config, targetRoutes));
+    if (run && nativeRunError(runConfig, targetRoutes)) {
+      setError(nativeRunError(runConfig, targetRoutes));
       return;
     }
     submitting.current = true;
@@ -131,13 +158,24 @@ export function NewAttack({
     let creationError: string | undefined;
     let stage = "saving the attack";
     try {
+      const catalog = !selected && modelQuery.isPending
+        ? await client.ensureQueryData({
+            queryKey: ["models", "codex"],
+            queryFn: () => api<ModelCatalog>("/models?backend=codex"),
+            staleTime: 60_000,
+            retry: false,
+          }).catch(() => undefined)
+        : modelQuery.data;
+      const submittedConfig = defaultModelConfig(config, catalog, selected,
+                                                  modelTouched.current);
       const oversized = files.find((f) => f.size > 1_000_000);
       if (oversized) throw new Error(`${oversized.name} exceeds 1 MB`);
       attack = await api<Attack>("/engagements", "POST", {
         name,
         target,
         context: scope,
-        config: { ...config, goal: goal || null },
+        target_routes: pinnedRoutes(targetRoutes),
+        config: { ...submittedConfig, goal: goal || null },
         draft: goal,
         ...(selected ? { template_id: selected } : {}),
       });
@@ -340,20 +378,18 @@ export function NewAttack({
             rows={3}
           />
           <span className="block-label">Working style</span>
-          <ModeCards config={config} onChange={setConfig} />
+          <ModeCards config={runConfig} onChange={updateConfig} />
           <InitialRunSettings
             key={selected || "blank"}
-            config={config}
+            config={runConfig}
             schema={schema}
-            onChange={setConfig}
+            onChange={updateConfig}
           />
           <NativeRunSelector
             id="new-run-runtime"
-            label="Run with"
             routes={targetRoutes}
             onRoutesChange={setTargetRoutes}
-            config={config}
-            onConfigChange={setConfig}
+            config={runConfig}
           />
           <label
             className="drop-zone"
@@ -384,7 +420,7 @@ export function NewAttack({
           <span className="field-help">
             {buildingContext
               ? "Generate or cancel template fill to continue."
-              : "Pinned routes apply when you run now. Drafts do not save routes."}
+              : "Public targets resolve automatically when you run. Drafts do not save routes."}
           </span>
           <div className="spacer" />
           <button
@@ -409,7 +445,7 @@ export function NewAttack({
             className="button primary"
             disabled={
               busy || buildingContext || !goal.trim() ||
-              !!nativeRunError(config, targetRoutes)
+              !!nativeRunError(runConfig, targetRoutes)
             }
           >
             {creatingAction === "run"
@@ -852,7 +888,7 @@ export function AttackActions({
             <p className="intro">
               Save the current configuration and first goal as a reusable
               starting point. New attacks have no messages, findings, uploaded
-              files, agents, or run history. Ralph starts a new plan.
+              files, agents, or run history. A new assessment starts with its own goal.
             </p>
             <label className="block-label">
               Template name
