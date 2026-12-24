@@ -21,6 +21,8 @@ from zero.llm.codex_app_server import CodexAppServerSession, CodexStdioTransport
 from zero.runtime.candidate_submission import (
     SOCKET_PATH as FINDING_SOCKET, CandidateSubmissionError, CandidateSubmissionServer,
 )
+from zero.runtime.control_mcp import SOCKET_PATH as CONTROL_SOCKET
+from zero.runtime.control_submission import ControlSubmissionServer
 from zero.runtime.codex_review_setup import CodexReviewHookSettings, trust_installed_hook
 from zero.runtime.command_review import frozen_scope_from_snapshot
 from zero.runtime.protocol import HostCommand, RuntimeEvent, SCHEMA_VERSION
@@ -66,13 +68,16 @@ class NativeSessionWorker:
     def __init__(self, *, session_id: str, run_id: str, actor_id: str,
                  agent: AgentSession, first_sequence: int = 1,
                  reviewed_tools: bool = False,
-                 candidate_socket_path: Path | None = None) -> None:
+                 candidate_socket_path: Path | None = None,
+                 control_socket_path: Path | None = None) -> None:
         self.session_id = session_id
         self.run_id = run_id
         self.actor_id = actor_id
         self.agent = agent
         self.reviewed_tools = reviewed_tools
         self.candidate_socket_path = candidate_socket_path
+        self.control_socket_path = control_socket_path
+        self._control_waiters: dict[str, asyncio.Future[dict]] = {}
         self.sequence = first_sequence - 1
         self._acks: asyncio.Queue[dict] = asyncio.Queue()
         self._commands: asyncio.Queue[HostCommand | None] = asyncio.Queue()
@@ -89,6 +94,10 @@ class NativeSessionWorker:
                             if self.candidate_socket_path is not None else None)
         if candidate_server is not None:
             await candidate_server.start()
+        control_server = (ControlSubmissionServer(self.control_socket_path, self._control_call)
+                          if self.control_socket_path is not None else None)
+        if control_server is not None:
+            await control_server.start()
         reader = asyncio.create_task(self._read_stdin())
         try:
             await self._emit("actor_started", payload={"backend": type(self.agent).__name__})
@@ -153,6 +162,9 @@ class NativeSessionWorker:
                     await self._turn_task
                 except (asyncio.CancelledError, WorkerTransportError):
                     pass
+            for waiter in self._control_waiters.values():
+                if not waiter.done():
+                    waiter.set_exception(WorkerTransportError("native session closed"))
             await self.agent.aclose()
             reader.cancel()
             try:
@@ -161,6 +173,23 @@ class NativeSessionWorker:
                 pass
             if candidate_server is not None:
                 await candidate_server.aclose()
+            if control_server is not None:
+                await control_server.aclose()
+
+    async def _control_call(self, tool: str, arguments: dict) -> dict:
+        if (not self._accepting_candidates or self._current_turn_id is None
+                or self._turn_task is None or self._turn_task.done()):
+            raise WorkerTransportError("no active actor turn accepts control")
+        request_id = uuid.uuid4().hex
+        waiter = asyncio.get_running_loop().create_future()
+        self._control_waiters[request_id] = waiter
+        try:
+            await self._emit("control_request", turn_id=self._current_turn_id,
+                             payload={"tool": tool, "arguments": arguments,
+                                      "request_id": request_id})
+            return await waiter
+        finally:
+            self._control_waiters.pop(request_id, None)
 
     async def _submit_candidate(self, finding: Finding) -> RuntimeEvent:
         return await self._emit(
@@ -255,6 +284,15 @@ class NativeSessionWorker:
                     raise ValueError("host frame must be an object")
                 if message.get("type") == "ack":
                     await self._acks.put(message)
+                elif message.get("type") == "control_response":
+                    if (set(message) != {"type", "session_id", "run_id", "request_id", "result"}
+                            or message["session_id"] != self.session_id
+                            or message["run_id"] != self.run_id
+                            or not isinstance(message["result"], dict)):
+                        raise ValueError("invalid host control response")
+                    waiter = self._control_waiters.get(message["request_id"])
+                    if waiter is not None and not waiter.done():
+                        waiter.set_result(message["result"])
                 elif message.get("type") == "host_command":
                     command = HostCommand(**message["command"])
                     if command.session_id != self.session_id or command.run_id != self.run_id:
@@ -363,6 +401,8 @@ async def _main() -> None:
                                  first_sequence=args.first_sequence,
                                  reviewed_tools=args.backend == "codex",
                                  candidate_socket_path=FINDING_SOCKET if args.backend == "codex"
+                                 else None,
+                                 control_socket_path=CONTROL_SOCKET if args.backend == "codex"
                                  else None)
     await worker.run()
 

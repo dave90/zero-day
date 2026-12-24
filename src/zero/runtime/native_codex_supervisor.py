@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import uuid
 from pathlib import Path
 from typing import Literal, Mapping
@@ -28,6 +29,7 @@ from zero.runtime.command_review import (
     JournalReviewBinding, NATIVE_RELAY_PROXY_URL, OperatorReview, ReviewAudit,
 )
 from zero.runtime.journal import RuntimeJournal
+from zero.runtime.native_control import ControlHandler
 from zero.runtime.native_codex_auth import MAX_AUTH_BYTES, NativeCodexAuthState
 from zero.runtime.native_supervisor import NativeSessionError, NativeSessionSupervisor, _docker
 from zero.runtime.protocol import HostCommand, HostEvent
@@ -40,11 +42,16 @@ _TARGET_CA = "/tmp/zero-target-ca.pem"
 _TARGET_CA_BUNDLE = "/tmp/zero-target-ca-bundle.pem"
 
 
-def _playwright_config(actor_id: str) -> str:
+def _playwright_config(actor_id: str, role: str = "pentester") -> str:
     # Validate the ID before embedding it in trusted root-owned Codex config.
     browser_paths(actor_id)
     return (
-        "[mcp_servers.playwright]\n"
+        "[mcp_servers.zero_control]\n"
+        f"command = {json.dumps('/usr/bin/python3')}\n"
+        f"args = {json.dumps(['-m', 'zero.runtime.control_mcp'])}\n"
+        f"env = {{ PYTHONPATH = \"/opt/zero\", ZERO_CONTROL_ROLE = {json.dumps(role)} }}\n"
+        'default_tools_approval_mode = "approve"\n'
+        "\n[mcp_servers.playwright]\n"
         f"command = {json.dumps('/usr/bin/python3')}\n"
         f"args = {json.dumps(['-m', 'zero.container.browser', actor_id], ensure_ascii=False)}\n"
         "env = { PYTHONPATH = \"/opt/zero\", "
@@ -128,6 +135,9 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         input_dir: Path | None = None,
         codebase_dir: Path | None = None,
         prior_findings_dir: Path | None = None,
+        control_handler: ControlHandler | None = None,
+        role: str = "pentester",
+        custom_tools_dir: Path | None = None,
     ) -> None:
         super().__init__(journal, layout, image=image, session_id=session_id,
                          run_id=run_id, actor_id=actor_id)
@@ -143,6 +153,23 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             raise ValueError("Codex binary path is invalid")
         if cyber_access_program and (cyber_access_program != "daybreakBlue" or not model):
             raise ValueError("Daybreak requires an explicit supported Codex model")
+        self.custom_tools_dir = None
+        if custom_tools_dir is not None:
+            if custom_tools_dir.is_symlink() or not custom_tools_dir.is_dir():
+                raise ValueError("custom tools directory must be a real run-owned directory")
+            marker = custom_tools_dir / ".zero-run"
+            try:
+                fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as source:
+                    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                        raise ValueError("custom tools provenance must be a regular file")
+                    if source.read(1025) != run_id.encode():
+                        raise ValueError("custom tools directory provenance differs from run")
+            except OSError as exc:
+                raise ValueError("custom tools provenance is unavailable") from exc
+            self.custom_tools_dir = custom_tools_dir.resolve(strict=True)
+        self.control_handler = control_handler
+        self.role = role
         self.reviewer = reviewer
         self.auth_source = resolved_auth
         self.target_routes = dict(target_routes)
@@ -194,7 +221,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
         with os.fdopen(fd, "wb") as output:
             output.write(raw_auth)
         (agent_home / "config.toml").write_text(
-            _playwright_config(self.actor_id), encoding="utf-8",
+            _playwright_config(self.actor_id, self.role), encoding="utf-8",
         )
         return CodexReviewHookSettings(
             agent_home=agent_home, reviewer_home=reviewer_home,
@@ -225,6 +252,8 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             "--mount", f"type=bind,src={layout.evidence_dir},dst=/evidence",
             "--mount", f"type=bind,src={self._scope_mount},dst=/work/pentest.md,readonly",
         ]
+        if self.custom_tools_dir is not None:
+            args += ["--mount", f"type=bind,src={self.custom_tools_dir},dst=/work/.zero-custom-tools,readonly"]
         if self.input_dir is not None:
             args += ["--mount", f"type=bind,src={self.input_dir},dst=/inputs,readonly"]
         if self.codebase_dir is not None:
@@ -387,7 +416,8 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             assert self._process.stdin is not None and self._process.stdout is not None
             collector = RuntimeStdioCollector(
                 self.journal, session_id=self.session_id, run_id=self.run_id,
-                write_lock=self._write_lock,
+                write_lock=self._write_lock, actor_id=self.actor_id,
+                control_handler=self.control_handler, active_turn=lambda: self._active_turn,
             )
             self._collector_task = asyncio.create_task(
                 collector.collect(self._process.stdout, self._process.stdin),

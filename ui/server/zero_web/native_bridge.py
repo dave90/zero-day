@@ -107,6 +107,52 @@ class NativeJournalStudioBridge:
                 projected = projector.project([row])
                 entries = self._text_entries(projected, position, active_messages)
                 event = row["event"]
+                payload = event["payload"]
+                if row["origin"] == "native_control" and event["kind"] in {
+                    "memory_updated", "todo_updated",
+                }:
+                    if event["actor_id"] != self.actor_id or payload["actor_id"] != self.actor_id:
+                        raise ProjectionError("native state belongs to another actor")
+                    state = ({"memory": payload["content"], "memory_version": payload["version"]}
+                             if event["kind"] == "memory_updated" else
+                             {"todos": payload["items"], "todo_version": payload["version"]})
+                    entries.append(({
+                        "kind": "actor_snapshot", "actor_id": self.actor_id,
+                        "actors": [{"id": self.actor_id, **state}],
+                    }, ""))
+                if row["origin"] == "orchestrator" and event["kind"] == "orchestration_state":
+                    phase = payload["phase"]
+                    if (self.actor_id != "lead" or event["actor_id"] != "lead"
+                            or phase not in {"running", "idle"}):
+                        raise ProjectionError("invalid native orchestration state")
+                    entries.append(({
+                        "kind": "runtime_state", "lifecycle": "idle" if phase == "idle" else "active",
+                        "activity": "idle" if phase == "idle" else "running",
+                        "outcome": payload.get("outcome", ""),
+                    }, ""))
+                    entries.append(({
+                        "kind": "actor_snapshot", "actor_id": "lead",
+                        "actors": [{"id": "lead", "state": phase}],
+                    }, ""))
+                    if phase == "idle" and payload.get("outcome") == "incomplete":
+                        entries.append(({"kind": "runtime_warning", "warning":
+                                         payload.get("summary") or "Unfinished work remains"}, ""))
+                if row["origin"] == "orchestrator" and event["kind"] == "subagent_state":
+                    if self.actor_id != "lead" or event["actor_id"] != "lead":
+                        raise ProjectionError("subagent state is outside its lead stream")
+                    entries.append(({
+                        "kind": "actor_snapshot", "actor_id": payload["actor_id"],
+                        "actors": [{"id": payload["actor_id"], "parent_id": "lead",
+                                    "subkind": ("validator" if payload["role"] == "finding_validator"
+                                                else payload["role"]), "state": (
+                                        "done" if payload["status"] == "completed" else payload["status"]
+                                    ),
+                                    "idea": payload.get("goal", ""),
+                                    "status_text": payload.get("error", "")}],
+                    }, ""))
+                    if payload.get("error"):
+                        entries.append(({"kind": "runtime_warning", "warning":
+                                         f"{payload['actor_id']}: {payload['error']}"}, ""))
                 if (row["origin"] == "swarm_board"
                         and event.get("kind") == "board_snapshot"):
                     board_state = board_state_from_event(event["payload"], board_state)
@@ -125,6 +171,11 @@ class NativeJournalStudioBridge:
                         status = event["payload"].get("status")
                         if status in {"completed", "failed", "cancelled"}:
                             observed_turns[turn_id] = status
+                            entries.append(({
+                                "kind": "actor_snapshot", "actor_id": self.actor_id,
+                                "actors": [{"id": self.actor_id, "turn": len(observed_turns),
+                                            "state": "done" if status == "completed" else status}],
+                            }, ""))
                 if (row["origin"] == "supervisor" and event["kind"] == "actor_parent"
                         and event.get("actor_id") == self.actor_id):
                     parent_id = event["payload"].get("parent_id")

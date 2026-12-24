@@ -367,13 +367,17 @@ async def preflight(cfg: dict, scripted: bool):
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
-        await asyncio.wait_for(process.communicate(), 12)
+        _, stderr = await asyncio.wait_for(process.communicate(), 12)
     except TimeoutError:
         process.kill()
         await process.wait()
         raise ValueError("Docker readiness check timed out") from None
     if process.returncode:
-        raise ValueError("Sandbox image unavailable. Build docker/Dockerfile and start Docker.")
+        detail = stderr.decode(errors="replace").strip()[-1000:]
+        raise ValueError(
+            f"Docker could not inspect sandbox image {cfg['container_image']!r}: "
+            f"{detail or 'Docker returned no error details.'}"
+        )
 
 
 async def start_session(request):
@@ -459,14 +463,13 @@ async def begin_session(request, data):
             previous_index = next(index for index, item in enumerate(sessions)
                                   if item["id"] == previous["id"])
             sources = [item for item in sessions[previous_index:]
-                       if item["snapshot"].get("findings")
-                       and findings(store, eid, item["id"])]
+                       if findings(store, eid, item["id"])]
             findings_source_session_id = sources[0]["id"] if sources else None
             previous_journal = contained(
                 store.root, store.root / "native-runs" / f"{previous['id']}-host"
                 / f"{previous['run_id']}.sqlite3",
             )
-            findings_readout = bool(sources) and (
+            findings_readout = cfg.get("execution_mode") != "c" and bool(sources) and (
                 findings_readout_request(cfg["goal"])
             )
             continuation_context = summarize(
@@ -660,6 +663,7 @@ async def session_action(request):
                 run_id = (
                     identity()
                     if session["snapshot"]["lifecycle"] == "idle"
+                    and session.get("runtime") != "native_codex"
                     else session["snapshot"]["run_id"]
                 )
                 result = await worker.command(
@@ -704,7 +708,9 @@ async def decision(request):
             action = "answer"
         else:
             action = "plan"
-        result = await manager.worker(sid).command(action, {**data, "request_id": rid})
+        result = await manager.worker(sid).command(action, {
+            **data, "request_id": rid, "actor_id": interaction["actor_id"],
+        })
         # The ACK can arrive before the worker's queued resolution event. Retire
         # the request now so another tab cannot send a second reply in that gap.
         if rid in store.session(sid)["snapshot"]["interactions"]:
@@ -815,10 +821,16 @@ def create_app(data_root: Path | None = None, *, scripted=False, dev_origin=None
     @asynccontextmanager
     async def lifespan(app):
         await manager.reconcile_native()
-        yield
-        await manager.close()
-        store.db.close()
-        ownership.__exit__(None, None, None)
+        recovery_stop = asyncio.Event()
+        recovery = asyncio.create_task(manager.retry_native_recovery(recovery_stop))
+        try:
+            yield
+        finally:
+            recovery_stop.set()
+            await recovery
+            await manager.close()
+            store.db.close()
+            ownership.__exit__(None, None, None)
 
     routes = [
         Route(API + "/health", health),
@@ -877,6 +889,7 @@ def main():
         host="127.0.0.1",
         port=args.port,
         log_level="warning",
+        timeout_graceful_shutdown=5,
     )
 
 

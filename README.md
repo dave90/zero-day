@@ -43,7 +43,7 @@ uv run --project /path/to/zero-day zero run \
   --target-route 'https://app.example:443=203.0.113.10:443'
 ```
 
-`zero run` uses orchestrated mode by default. `--execution-mode a` selects one investigator with independent validators. `--execution-mode swarm` starts an operator-approved plan and concurrent task board; the CLI pauses for plan review. `zero resume --journal PATH` continues an interrupted Swarm run from its saved board and frozen scope. In Studio, a message after an incomplete Swarm run continues its approved plan and open tasks in the same session, with a fresh bounded attempt window. Add `--interactive` to enter another goal after a completed run; each goal starts a new native run with bounded journal context. Saved findings are available through read-only list and read tools, so their full contents are not inserted into the prompt. `--daybreak-blue --model gpt-6-sol` requests Daybreak Blue on each Codex turn and checks access before starting an actor. See [CLI.md](CLI.md) for budgets and other flags.
+`zero run` uses orchestrated mode by default. `--execution-mode a` selects one investigator with independent validators. `--execution-mode swarm` starts an operator-approved plan and concurrent task board; the CLI pauses for plan review. `zero resume --journal PATH` continues an interrupted Swarm run from its saved board and frozen scope. In Studio, a message after an incomplete Swarm run continues its approved plan and open tasks in the same session, with a fresh bounded attempt window. In orchestrated mode, Studio and CLI `--interactive` retain the same lead conversation after a goal finishes. Send guidance while children work, or enter another goal when the lead is idle. Explicitly end the session to close its actors. Single-agent and Swarm CLI follow-ups start a new native run with bounded journal context. Saved findings are available through read-only list and read tools, so their full contents are not inserted into the prompt. `--daybreak-blue --model gpt-6-sol` requests Daybreak Blue on each Codex turn and checks access before starting an actor. See [CLI.md](CLI.md) for budgets and other flags.
 
 ## Runtime and evidence
 
@@ -90,4 +90,7 @@ Previously saved observations can be compared without rerunning either suite.
 See [benchmarks/capability_compare.md](benchmarks/capability_compare.md) and
 [benchmarks/bountybench/README.md](benchmarks/bountybench/README.md).
 
-[architecture.md](architecture.md) describes the native boundaries. [ui/README.md](ui/README.md) covers Studio operation and tests.
+[architecture.md](architecture.md) describes the native boundaries.
+[Native control tools](docs/native-control-tools.md) documents actor permissions,
+durable state, and conversational orchestration. [ui/README.md](ui/README.md)
+covers Studio operation and tests.

@@ -25,6 +25,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from zero.container.browser import browser_paths
+from zero.runtime.command_review import ActionProposal, assess_scope
+from zero.runtime.frozen_scope import freeze_pentest_md
 
 
 IMAGE = os.environ.get("ZERO_NATIVE_IMAGE", "zero-sandbox:latest")
@@ -35,6 +37,9 @@ _HTML = ("<!doctype html><title>Browser fixture</title>"
          "<a id='script' href='javascript:window.__proof=1'>Proof script</a>"
          "<form action='/saveprofile' method='post'><button>Update profile</button></form>"
          "<form action='javascript:window.__proof=2'><button>Script form</button></form>"
+         "<form action='/saveprofile' method='get'>"
+         "<input type='hidden' name='action' value='new'>"
+         "<input type='submit' value='Create account'></form>"
          "<button id='dynamic' onclick=\"location.href='/dynamic'\">Dynamic action</button>"
          "<script>document.querySelector('#state').textContent='JavaScript ready'</script>")
 _SERVER = "\n".join([
@@ -136,6 +141,34 @@ def test_candidate_image_has_codex_and_browser_user():
     assert "codex-cli 0.173.0" in result.stdout
 
 
+async def test_signup_form_with_action_field_can_be_reviewed_and_clicked(browser_fixture, tmp_path):
+    network, evidence = browser_fixture
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        '```zero-scope\n{"version":1,"allow":["http://browser-fixture:8765"],'
+        '"exclude":[]}\n```\n', encoding="utf-8",
+    )
+    scope = freeze_pentest_md(engagement, tmp_path / "scope")
+    async with _actor("signup-form", network, evidence) as session:
+        _text(await session.call_tool("browser_navigate", {"url": FIXTURE_URL}))
+        inspected = json.loads(_text(await session.call_tool("browser_inspect_click", {
+            "element": "Create account", "target": "e27",
+        })))
+        assert inspected["status"] == "resolved", inspected
+        assert inspected["destination_url"] == FIXTURE_URL + "saveprofile"
+        arguments = {"element": "Create account", "target": inspected["target_selector"],
+                     "destination_url": inspected["destination_url"]}
+        proposal = ActionProposal("signup-form", "signup-click", "codex",
+                                  "mcp__playwright__browser_click", arguments,
+                                  "/work", scope.digest)
+        assert assess_scope(proposal, scope).decision == "allow"
+        _text(await session.call_tool("browser_click", arguments))
+        assert FIXTURE_URL + "saveprofile?action=new" in _text(
+            await session.call_tool("browser_snapshot", {}),
+        )
+
+
 async def test_mcp_javascript_screenshot_download_and_trace(browser_fixture):
     network, evidence = browser_fixture
     async with _actor("browser-evidence", network, evidence) as session:
@@ -146,6 +179,7 @@ async def test_mcp_javascript_screenshot_download_and_trace(browser_fixture):
                 "browser_inspect_click"} <= tools
         click = next(tool for tool in listing if tool.name == "browser_click")
         assert "destination_url" in click.inputSchema["properties"]
+        assert "page_url" in click.inputSchema["properties"]
         assert "First call browser_inspect_click" in click.description
         _text(await session.call_tool("browser_start_tracing", {}))
         _text(await session.call_tool("browser_navigate", {"url": FIXTURE_URL}))
@@ -171,8 +205,10 @@ async def test_mcp_javascript_screenshot_download_and_trace(browser_fixture):
         script_target = _text(await session.call_tool("browser_inspect_click", {
             "element": "Proof script", "target": "a[href='javascript:window.__proof=1']",
         }))
-        assert json.loads(script_target)["status"] == "ambiguous"
-        assert json.loads(script_target)["reason"] == "JavaScript link has no HTTP destination"
+        script_context = json.loads(script_target)
+        assert script_context["status"] == "scripted"
+        assert script_context["page_url"] == FIXTURE_URL
+        assert script_context["target_selector"] == "#script"
         form = _text(await session.call_tool("browser_inspect_click", {
             "element": "Update profile button", "target": "e28",
         }))
@@ -187,7 +223,37 @@ async def test_mcp_javascript_screenshot_download_and_trace(browser_fixture):
         dynamic = _text(await session.call_tool("browser_inspect_click", {
             "element": "Dynamic action", "target": "#dynamic",
         }))
-        assert '"status":"ambiguous"' in dynamic
+        assert json.loads(dynamic)["status"] == "scripted"
+        bad_script = await session.call_tool("browser_click", {
+            "element": "Proof script", "target": "#script",
+            "page_url": "http://browser-fixture:8765/other",
+        })
+        assert bad_script.isError
+        opaque_script = await session.call_tool("browser_click", {
+            "element": "Proof script", "target": "e27",
+            "page_url": FIXTURE_URL,
+        })
+        assert opaque_script.isError
+        plain_link = await session.call_tool("browser_click", {
+            "element": "Download proof", "target": "#download",
+            "page_url": FIXTURE_URL,
+        })
+        assert plain_link.isError
+        _text(await session.call_tool("browser_evaluate", {
+            "function": "() => document.querySelector('#dynamic').removeAttribute('onclick')",
+        }))
+        changed_control = await session.call_tool("browser_click", {
+            "element": "Dynamic action", "target": "#dynamic",
+            "page_url": FIXTURE_URL,
+        })
+        assert changed_control.isError
+        _text(await session.call_tool("browser_click", {
+            "element": "Proof script", "target": script_context["target_selector"],
+            "page_url": script_context["page_url"],
+        }))
+        assert "1" in _text(await session.call_tool("browser_evaluate", {
+            "function": "() => window.__proof",
+        }))
         mismatch = await session.call_tool("browser_click", {
             "element": "Download proof", "target": "#download",
             "destination_url": "http://browser-fixture:8765/other",

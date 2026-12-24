@@ -48,9 +48,11 @@ def parse_candidate_request(raw: bytes) -> Finding:
 
 
 class CandidateSubmissionServer:
-    def __init__(self, path: Path, submit: SubmitCandidate) -> None:
+    def __init__(self, path: Path, submit: SubmitCandidate, *,
+                 max_request_bytes: int = MAX_SUBMISSION_BYTES) -> None:
         self.path = path
         self.submit = submit
+        self.max_request_bytes = max_request_bytes
         self._server: asyncio.AbstractServer | None = None
 
     async def start(self) -> None:
@@ -65,7 +67,7 @@ class CandidateSubmissionServer:
         if self.path.exists() or self.path.is_symlink():
             raise CandidateSubmissionError("candidate socket path is already occupied")
         self._server = await asyncio.start_unix_server(
-            self._handle, path=str(self.path), limit=MAX_SUBMISSION_BYTES + 1,
+            self._handle, path=str(self.path), limit=self.max_request_bytes + 1,
         )
         try:
             os.chmod(self.path, 0o666)

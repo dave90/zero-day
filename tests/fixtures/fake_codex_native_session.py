@@ -121,6 +121,57 @@ def submit_candidate() -> None:
     })
 
 
+
+def exercise_control() -> None:
+    turn_id = "fake-control-turn"
+    notification("turn/started", {
+        "threadId": "fake-thread", "turn": {"id": turn_id, "status": "inProgress"},
+    })
+    operations = [
+        ("memory_write", {"content": "durable Kali observation", "expected_version": 0}),
+        ("memory_read", {}),
+        ("todo_write", {"items": [{"id": "inspect", "text": "inspect local fixture",
+                                  "status": "completed"}]}),
+        ("custom_tool_create", {"name": "fixture", "content": "#!/bin/sh\necho native-one\n"}),
+        ("custom_tool_modify", {"name": "fixture", "content": "#!/bin/sh\necho native-two\n",
+                                "expected_version": 1}),
+        ("custom_tool_list", {}),
+    ]
+    results = []
+    for index, (name, arguments) in enumerate(operations):
+        hook = subprocess.run(
+            ["python3", "-m", "zero.runtime.codex_review_hook"],
+            input=json.dumps({"hook_event_name": "PreToolUse",
+                              "tool_name": "mcp__zero_control__" + name,
+                              "tool_use_id": f"control-{index}", "tool_input": arguments}),
+            capture_output=True, text=True, timeout=15, env=os.environ.copy(),
+        )
+        assert json.loads(hook.stdout)["hookSpecificOutput"]["permissionDecision"] == "allow"
+        messages = [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": name, "arguments": arguments}}]
+        mcp = subprocess.run(["python3", "-m", "zero.runtime.control_mcp"],
+                             input="".join(json.dumps(item) + "\n" for item in messages),
+                             capture_output=True, text=True, timeout=30, env=os.environ.copy())
+        assert mcp.returncode == 0, mcp.stderr
+        replies = [json.loads(line) for line in mcp.stdout.splitlines()]
+        catalog = {item["name"] for item in replies[0]["result"]["tools"]}
+        assert "custom_tool_modify" in catalog and "web_search" not in catalog
+        assert "dispatch_pentester" not in catalog
+        result = json.loads(replies[1]["result"]["content"][0]["text"])
+        assert "error" not in result, result
+        results.append(result)
+    # These are ordinary actor shell executions of immutable published scripts.
+    for version, expected in ((1, "native-one"), (2, "native-two")):
+        path = f"/work/.zero-custom-tools/fixture/v{version}"
+        result = subprocess.run(["/bin/sh", path], capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0 and result.stdout.strip() == expected
+    Path("/work/control-results.json").write_text(json.dumps(results), encoding="utf-8")
+    notification("turn/completed", {
+        "threadId": "fake-thread", "turn": {"id": turn_id, "status": "completed"},
+    })
+
+
 pending_cancel = False
 for line in sys.stdin:
     message = json.loads(line)
@@ -145,6 +196,9 @@ for line in sys.stdin:
             notification("turn/started", {"threadId": "fake-thread",
                                            "turn": {"id": "fake-wait-turn"}})
             Path("/work/waiting-marker.txt").write_text("waiting", encoding="utf-8")
+        elif prompt == "exercise control":
+            send({"id": request_id, "result": {"turn": {"id": "fake-control-turn"}}})
+            exercise_control()
         elif prompt == "submit candidate":
             send({"id": request_id, "result": {"turn": {"id": "fake-candidate-turn"}}})
             submit_candidate()

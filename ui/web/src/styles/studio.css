@@ -2066,6 +2066,18 @@ kbd {
   background: var(--amber-tint);
   border-color: #ebd8bf;
 }
+.run-warning {
+  align-items: flex-start;
+}
+.run-warning > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.run-warning > button {
+  flex-shrink: 0;
+  color: inherit;
+}
 .agent-list {
   border: 1px solid var(--border);
   border-radius: 10px;

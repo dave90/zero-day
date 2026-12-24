@@ -1,6 +1,6 @@
 # Zero CLI
 
-The terminal entry point is `zero run`. It starts a native Codex assessment in Kali and exits when the run finishes. Add `--interactive` to prompt for another goal after each completed run. Each answer starts a new run with bounded prior journal context. The new actor can list and read copies of saved finding files through read-only tools as needed. There is no separate legacy or replay execution command.
+The terminal entry point is `zero run`. It starts a native Codex assessment in Kali and exits when the run finishes. In mode `c`, add `--interactive` to keep the same lead conversation available during work and after each completed goal. Type a message or follow-up goal, or `/exit` to close the session. In single-agent and Swarm modes, each follow-up starts a new run with bounded prior journal context. The new actor can list and read copies of saved finding files through read-only tools as needed. There is no separate legacy or replay execution command.
 
 ## Prepare an engagement
 
@@ -42,7 +42,7 @@ The right side must be a literal IP and port reachable from the host gateway. Re
 | `--image TAG` | Kali image. Default `zero-sandbox:latest`. |
 | `--run-root PATH` | Fresh private host path for this run. Generated automatically when omitted. |
 | `--auth-source FILE` | Existing Codex login file. Defaults to `~/.codex/auth.json`. |
-| `--interactive` | After a run completes, prompt for another goal. Enter `/exit` to finish. Each goal gets a new native run and frozen scope. |
+| `--interactive` | Mode `c` keeps the same lead available for messages and later goals under the frozen scope. Enter `/exit` to close it. Other modes prompt for a new native run after completion. |
 
 Studio exposes one run-wide specialist budget (default 500) and divides it between pentesters and Finding Validators in mode `c`. The CLI exposes the two limits separately through `--max-pentesters` and `--max-validations`.
 

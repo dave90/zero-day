@@ -1,4 +1,4 @@
-"""One-shot Codex native worker using Studio's versioned child-process IPC."""
+"""Codex native worker using Studio's versioned child-process IPC."""
 from __future__ import annotations
 
 import asyncio
@@ -48,10 +48,24 @@ async def main() -> int:
     actor_sessions: dict[str, str] = {}
     acknowledged = False
     operator_questions: dict[str, tuple[str, asyncio.Future[bool]]] = {}
+    agent_questions: dict[str, tuple[str, list[str], asyncio.Future[dict]]] = {}
     plan_questions: dict[str, tuple[int, asyncio.Future[dict[str, str]]]] = {}
     operator_messages: asyncio.Queue[str] = asyncio.Queue(maxsize=20)
+    reply_position = 0
 
     async def operator_reply(text: str) -> None:
+        nonlocal reply_position
+        # Provider answers are already streamed from the durable lead journal.
+        # A host-only finalize summary still needs an explicit conversation entry.
+        if plan.execution_mode == "c" and journal_path is not None:
+            with RuntimeJournal(journal_path) as journal:
+                rows = journal.events_after(actor_sessions["lead"], reply_position)
+                if rows:
+                    reply_position = rows[-1]["position"]
+                if any(row["origin"] == "runtime" and
+                       row["event"]["kind"] == "agent_text_end" and
+                       row["event"]["payload"].get("text") == text for row in rows):
+                    return
         message_id = uuid.uuid4().hex
         send({"type": "event", "run_id": run_id, "message_id": message_id,
               "payload": {"kind": "agent_text_delta", "actor_id": "lead", "text": text}})
@@ -115,7 +129,30 @@ async def main() -> int:
                 "kind": "interaction_resolved", "request_id": request_id,
             }})
 
+    async def ask_agent_question(actor_id: str, arguments: dict) -> dict:
+        if cancel.is_set():
+            return {"cancelled": True}
+        request_id = uuid.uuid4().hex
+        options = arguments.get("options", [])
+        reply = asyncio.get_running_loop().create_future()
+        agent_questions[request_id] = (actor_id, options, reply)
+        send({"type": "event", "run_id": run_id, "payload": {
+            "kind": "ask_user", "ask_id": request_id, "actor_id": actor_id,
+            "question": arguments["question"], "options": options,
+            "free_form": not options, "blocking": True,
+        }})
+        try:
+            return await reply
+        finally:
+            agent_questions.pop(request_id, None)
+            send({"type": "event", "run_id": run_id, "payload": {
+                "kind": "interaction_resolved", "request_id": request_id,
+            }})
+
     def deny_pending_questions() -> None:
+        for _actor_id, _options, reply in agent_questions.values():
+            if not reply.done():
+                reply.set_result({"cancelled": True})
         for _call_id, reply in operator_questions.values():
             if not reply.done():
                 reply.set_result(False)
@@ -149,6 +186,18 @@ async def main() -> int:
                         if not isinstance(body, dict):
                             raise ValueError("Native operator answer is malformed")
                         request_id = body.get("request_id")
+                        agent_question = agent_questions.get(request_id)
+                        if agent_question is not None:
+                            actor_id, options, reply = agent_question
+                            answer = body.get("answer")
+                            if (reply.done() or body.get("actor_id") != actor_id
+                                    or not isinstance(answer, str) or not answer.strip()
+                                    or len(answer) > 8000 or options and answer not in options):
+                                raise ValueError("Native agent question answer is invalid")
+                            reply.set_result({"answer": answer})
+                            send({"type": "ack", "command_id": req["command_id"],
+                                  "result": {"answered": True}})
+                            continue
                         pending = operator_questions.get(request_id)
                         if (pending is None or pending[1].done()
                                 or body.get("call_id") != pending[0]
@@ -177,14 +226,14 @@ async def main() -> int:
                         result = {"answered": True}
                     elif action == "message":
                         body = req.get("body")
-                        if (plan.execution_mode != "swarm" or cancel.is_set()
+                        if (plan.execution_mode not in {"c", "swarm"} or cancel.is_set()
                                 or not isinstance(body, dict) or body.get("run_id") != run_id
                                 or not isinstance(body.get("text"), str)
                                 or not body["text"].strip() or len(body["text"]) > 8000
                                 or not isinstance(body.get("message_id"), str)
                                 or re.fullmatch(r"[0-9a-f]{32}", body["message_id"]) is None
                                 or operator_messages.full()):
-                            raise ValueError("Native Swarm message is invalid or the run ended")
+                            raise ValueError("Native message is invalid or the run ended")
                         operator_messages.put_nowait(body["text"].strip())
                         send({"type": "event", "run_id": run_id,
                               "message_id": body["message_id"], "payload": {
@@ -241,8 +290,11 @@ async def main() -> int:
         run_id=run_id, on_ready=on_ready, cancel_event=cancel,
         resume_journal_path=(Path(first["resume_journal_path"])
                              if first.get("resume_journal_path") else None),
-        operator_messages=operator_messages if plan.execution_mode == "swarm" else None,
-        operator_reply=operator_reply if plan.execution_mode == "swarm" else None,
+        operator_messages=operator_messages if plan.execution_mode in {"c", "swarm"} else None,
+        operator_reply=operator_reply if plan.execution_mode in {"c", "swarm"} else None,
+        persistent_orchestrator=plan.execution_mode == "c",
+        operator_question=ask_agent_question,
+        reviewer_recovery_question=ask_agent_question,
     )
     owner = WorkspaceOwnership(run_root.parent / f"{run_root.name}-owner")
     owner.__enter__()
@@ -337,10 +389,12 @@ async def main() -> int:
                 f"Native lead ended with {report.result.lead_status}",
             }})
         elif report.result.outcome == "incomplete":
+            warning = (report.result.board.get("incomplete_reason") or
+                       "Swarm finished with open tasks") if plan.execution_mode == "swarm" else (
+                           report.result.error or "Orchestrated run has unfinished checks"
+                       )
             send({"type": "event", "run_id": run_id, "payload": {
-                "kind": "runtime_warning",
-                "warning": report.result.board.get("incomplete_reason") or
-                "Swarm finished with open tasks",
+                "kind": "runtime_warning", "warning": warning,
             }})
         elif report.result.outcome in {"candidates", "no_candidates"} and report.result.error:
             send({"type": "event", "run_id": run_id, "payload": {

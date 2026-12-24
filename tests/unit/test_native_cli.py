@@ -15,6 +15,7 @@ from zero.container.native_egress import GatewayEndpoint
 from zero.runtime.frozen_scope import Origin, freeze_pentest_md, parse_scope
 from zero.runtime.native_cli import (
     NativeCLIError, NativeRunReport, NativeRunSettings, parse_target_routes,
+    _cleanup_swarm_orphans,
     read_swarm_manifest, resolve_codex_provider_routes, resolve_public_target_routes,
     run_native_codex,
 )
@@ -23,8 +24,45 @@ from zero.runtime.native_single_flow import NativeSingleFlowResult
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_swarm_board import NativeSwarmBoard
 from zero.runtime.native_swarm_flow import NativeSwarmResult
+from zero.llm.agent_session import AgentEvent
+from zero.runtime.command_review import ActionProposal, assess_scope
 
 from tests.unit.test_native_swarm_board import plan
+
+
+@pytest.mark.parametrize("container", ["zero-native-012345abcdef", "unrelated-container"])
+async def test_resume_cleans_labeled_native_names_with_docker_formatting(monkeypatch, container):
+    containers = {container}
+    removed = []
+
+    class Process:
+        returncode = 0
+
+        def __init__(self, output):
+            self.output = output
+
+        async def communicate(self):
+            return self.output.encode(), b""
+
+    async def spawn(command, *args, **_kwargs):
+        assert command == "docker"
+        if args[0] == "ps":
+            assert "label=zero.native.run_id=run-id" in args
+            quiet = any("q" in arg for arg in args[1:] if arg.startswith("-"))
+            return Process("012345abcdef" if quiet and containers else "\n".join(containers))
+        assert args == ("rm", "-f", container)
+        removed.append(container)
+        containers.remove(container)
+        return Process(container)
+
+    monkeypatch.setattr("zero.runtime.native_cli.asyncio.create_subprocess_exec", spawn)
+    if container == "unrelated-container":
+        with pytest.raises(NativeCLIError, match="unexpected Docker container"):
+            await _cleanup_swarm_orphans("run-id")
+        assert not removed and containers == {container}
+    else:
+        await _cleanup_swarm_orphans("run-id")
+        assert removed == [container] and not containers
 
 
 @pytest.fixture(autouse=True)
@@ -295,6 +333,125 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
     assert b"selected-secret-marker" not in report.journal_path.read_bytes()
 
 
+@pytest.mark.parametrize("restart,attach_recovery,reply", [
+    (False, True, True), (True, True, True), (False, False, False), (False, True, False),
+])
+async def test_native_reviewer_restart_requires_operator_choice_and_closes_sessions(
+    tmp_path, monkeypatch, restart, attach_recovery, reply,
+):
+    sessions = []
+    transports = []
+    closed = []
+    asked = asyncio.Event()
+    answer_ready = asyncio.Event()
+    answered = asyncio.Event()
+    resolved = asyncio.Event()
+
+    class Transport:
+        @classmethod
+        async def start(cls, cwd, *, env):
+            transports.append((cwd, dict(env)))
+            return object()
+
+    class Session:
+        def __init__(self, transport, **kwargs):
+            self.actor_id = kwargs["actor_id"]
+            self.number = len(sessions)
+            self.config = kwargs
+            self.prompts = []
+            sessions.append(self)
+
+        async def stream_turn(self, prompt, *, turn_id):
+            self.prompts.append(prompt)
+            if self.number == 0:
+                yield AgentEvent("turn_failed", self.actor_id, turn_id, "provider", "thread")
+                return
+            yield AgentEvent("text_completed", self.actor_id, turn_id, "provider", "thread",
+                             payload={"item": {"text": '{"decision":"approve","reason":"scoped"}'}})
+            yield AgentEvent("turn_completed", self.actor_id, turn_id, "provider", "thread")
+
+        async def aclose(self):
+            closed.append(f"reviewer-{self.number}")
+
+    async def question(actor_id, arguments):
+        assert actor_id == "lead"
+        assert arguments["options"] == ["Keep review stopped", "Restart Command Validator"]
+        assert "does not approve or retry" in arguments["question"]
+        asked.set()
+        try:
+            await answer_ready.wait()
+            answered.set()
+            return {"answer": arguments["options"][int(restart)]}
+        finally:
+            resolved.set()
+
+    class Manager:
+        def __init__(self, journal, engagement, run_root, **kwargs):
+            self.reviewer = kwargs["reviewer"]
+
+        def planned_session_id(self, actor_id):
+            return "fixture-" + actor_id
+
+        async def close(self):
+            closed.append("manager")
+
+    class Flow:
+        def __init__(self, manager, **kwargs):
+            self.manager = manager
+
+        async def run(self, goal):
+            reviewer = self.manager.reviewer
+            action = ActionProposal("lead", "call-1", "codex", "Bash", {"command": "pwd"},
+                                    "/work", reviewer.scope.digest)
+            assert (await reviewer.review(action, assess_scope(action, reviewer.scope))).decision == "reject"
+            if not attach_recovery:
+                await asyncio.sleep(0.01)
+                assert not asked.is_set()
+                return NativeSingleFlowResult("no_candidates", "completed")
+            await asyncio.wait_for(asked.wait(), 0.2)
+            assert len(sessions) == 1
+            if not reply:
+                return NativeSingleFlowResult("no_candidates", "completed")
+            answer_ready.set()
+            await asyncio.wait_for(answered.wait(), 0.2)
+            if restart:
+                async with asyncio.timeout(1):
+                    while reviewer.failure is not None:
+                        await asyncio.sleep(0)
+                action = replace(action, call_id="call-2")
+                assert (await reviewer.review(action, assess_scope(action, reviewer.scope))).decision == "approve"
+            else:
+                assert reviewer.failure is not None
+            return NativeSingleFlowResult("no_candidates", "completed")
+
+    monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport", Transport)
+    monkeypatch.setattr("zero.runtime.native_cli.CodexAppServerSession", Session)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeActorManager", Manager)
+    monkeypatch.setattr("zero.runtime.native_cli.NativeSingleAgentFlow", Flow)
+    monkeypatch.setattr("zero.runtime.native_cli.shutil.which", lambda name: "/fixture/bin")
+    settings = replace(_settings(tmp_path), operator_question=question)
+    if attach_recovery:
+        settings = replace(settings, reviewer_recovery_question=question)
+    report = await run_native_codex(settings)
+    with RuntimeJournal(report.journal_path) as journal:
+        choices = [row for row in journal.events_for_run(report.run_id)
+                   if row["event"]["kind"] == "reviewer_recovery"]
+    assert len(choices) == int(attach_recovery and reply)
+    assert resolved.is_set() == attach_recovery
+    if choices:
+        assert choices[0]["origin"] == "operator"
+        assert choices[0]["event"]["payload"]["choice"] == ("restart" if restart else "keep_stopped")
+        assert choices[0]["event"]["payload"]["scope_digest"] == report.scope_digest
+    assert len(sessions) == 1 + int(restart)
+    assert len(sessions[0].prompts) == 1
+    if restart:
+        assert sessions[1].config == sessions[0].config
+        assert transports[0] == transports[1]
+        assert closed == ["reviewer-0", "manager", "reviewer-1"]
+    else:
+        assert closed == ["manager", "reviewer-0"]
+
+
 async def test_orchestrated_command_wires_bounded_actors_and_studio_readiness(
     tmp_path, monkeypatch,
 ):
@@ -358,7 +515,10 @@ async def test_orchestrated_command_wires_bounded_actors_and_studio_readiness(
     assert captured["manager"]["max_total_actors"] == 4
     assert captured["flow"]["max_pentesters"] == 2
     assert captured["flow"]["max_validations"] == 1
-    assert "operator_messages" not in captured["flow"]
+    assert captured["flow"]["operator_messages"] is settings.operator_messages
+    assert captured["flow"]["operator_reply"] is settings.operator_reply
+    assert captured["flow"]["operator_question"] is settings.operator_question
+    assert captured["flow"]["keep_alive"] is settings.persistent_orchestrator
     assert captured["ready"] == (
         "studio-orchestrated-01",
         {"lead": "native-fixture-lead"},
@@ -766,3 +926,10 @@ async def test_daybreak_selection_reaches_reviewer_and_actor_manager(tmp_path, m
     for location in ("reviewer", "manager"):
         assert captured[location]["model"] == "gpt-6-sol"
         assert captured[location]["cyber_access_program"] == "daybreakBlue"
+
+
+async def test_mode_c_cannot_replace_original_lead_with_findings_readout(tmp_path):
+    settings = replace(_settings(tmp_path), execution_mode="c", findings_readout=True,
+                       continuation_context="Previous scoped investigation")
+    with pytest.raises(NativeCLIError, match="original orchestrator"):
+        await run_native_codex(settings)

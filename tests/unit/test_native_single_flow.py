@@ -47,6 +47,7 @@ class _Plan:
     turn_candidates: tuple[int, ...] = ()
     turn_statuses: tuple[str, ...] = ()
     status: str = "completed"
+    runtime_error: str = ""
     wait_gate: asyncio.Event | None = None
 
 
@@ -70,7 +71,11 @@ class _Supervisor:
     instances: list[_Supervisor] = []
 
     def __init__(self, journal, layout, *, image, session_id, run_id, actor_id,
-                 reviewer, auth_source, target_routes, provider_routes, codex_binary):
+                 reviewer, auth_source, target_routes, provider_routes, codex_binary,
+                 control_handler=None, role="pentester", custom_tools_dir=None):
+        self.control_handler = control_handler
+        self.custom_tools_dir = custom_tools_dir
+        self.role = role
         self.journal = journal
         self.layout = layout
         self.session_id = session_id
@@ -122,6 +127,13 @@ class _Supervisor:
             texts = (self.plan.turn_texts[turn_index]
                      if turn_index < len(self.plan.turn_texts)
                      else self.plan.texts)
+            if not texts and self.actor_id.startswith("pentester-"):
+                texts = (json.dumps({"coverage": "complete", "summary": "Assigned checks done",
+                                     "remaining": []}),)
+            if not texts and self.actor_id == "lead-final":
+                texts = ("Final lead report",)
+            if not texts and self.actor_id.startswith("lead-review-"):
+                texts = (json.dumps({"pentester_goals": []}),)
             for index in range(candidates):
                 number = index + self.plan.candidate_offset
                 finding = Finding(
@@ -136,6 +148,8 @@ class _Supervisor:
                 self._emit("agent_text_end", turn_id, {"text": text}, index)
         status = (self.plan.turn_statuses[turn_index]
                   if turn_index < len(self.plan.turn_statuses) else self.plan.status)
+        if status == "failed" and self.plan.runtime_error:
+            self._emit("runtime_error", turn_id, {"error": self.plan.runtime_error}, 0)
         terminal = self._emit(
             "actor_finished", turn_id,
             {"status": "cancelled" if self.cancelled else status,

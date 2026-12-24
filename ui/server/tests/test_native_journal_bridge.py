@@ -51,6 +51,34 @@ def bridge(journal, store, sid, run_id, *, native_sid=NATIVE_SID, actor_id=ACTOR
     )
 
 
+def test_persistent_lead_projects_saved_state_and_idle_without_closing(tmp_path):
+    store, sid, run_id = studio(tmp_path)
+    with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
+        journal.append_host(host(run_id, "memory", "memory_updated", "native_control",
+                                 actor_id="lead", payload={"actor_id": "lead", "version": 1,
+                                                           "content": "Review remaining routes"}))
+        journal.append_host(host(run_id, "todos", "todo_updated", "native_control",
+                                 actor_id="lead", payload={"actor_id": "lead", "version": 2,
+                                                           "items": [{"id": "one", "text": "Review routes",
+                                                                      "status": "in_progress"}]}))
+        journal.append_host(host(run_id, "idle", "orchestration_state", "orchestrator",
+                                 actor_id="lead", payload={"phase": "idle", "outcome": "incomplete",
+                                                           "summary": "Review remains"}))
+        projected = bridge(journal, store, sid, run_id, actor_id="lead")
+        projected.poll()
+        snapshot = store.session(sid)["snapshot"]
+        assert snapshot["lifecycle"] == "idle"
+        assert snapshot["warning"] == "Review remains"
+        assert snapshot["actors"]["lead"]["memory"] == "Review remaining routes"
+        assert snapshot["actors"]["lead"]["todo_version"] == 2
+        assert snapshot["actors"]["lead"]["todos"][0]["status"] == "in_progress"
+        assert projected.poll() == []
+        journal.append_host(host(run_id, "active", "orchestration_state", "orchestrator",
+                                 actor_id="lead", payload={"phase": "running"}))
+        projected.poll()
+        assert store.session(sid)["snapshot"]["lifecycle"] == "active"
+
+
 def test_committed_native_rows_reach_studio_with_actor_and_review_authority(tmp_path):
     store, sid, run_id = studio(tmp_path)
     with RuntimeJournal(tmp_path / "native.sqlite3") as journal:

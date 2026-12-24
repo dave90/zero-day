@@ -12,7 +12,7 @@ import shutil
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Literal, Mapping
+from typing import Awaitable, Callable, Literal, Mapping
 
 from zero.container.native_egress import GatewayEndpoint
 from zero.container.native_layout import NativeLayout, _validate_layout
@@ -25,6 +25,8 @@ from zero.runtime.command_review import CommandValidatorAgent, OperatorReview
 from zero.runtime.finding_projector import FindingProjection, NativeFindingProjector
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
+from zero.runtime.native_control import ControlHandler, NativeControlStore
+from zero.runtime.native_wait_clock import NativeWaitClock
 from zero.runtime.native_supervisor import NativeSessionError, NativeSessionTimeout
 from zero.runtime.protocol import HostCommand, HostEvent, ProtocolError, _identifier
 
@@ -58,12 +60,14 @@ class _ActorState:
     handle: NativeActorHandle
     supervisor: NativeCodexSessionSupervisor
     status: Literal["starting", "running", "failed", "closed"] = "starting"
+    wait_clock: NativeWaitClock | None = None
     turns_started: int = 0
     active_turn: str | None = None
     cancelled_turns: set[str] = field(default_factory=set)
     timed_out_turns: dict[str, int] = field(default_factory=dict)
     turn_commands: dict[str, str] = field(default_factory=dict)
     completed_turns: set[str] = field(default_factory=set)
+    renewed_operator_events: set[str] = field(default_factory=set)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     wait_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -95,6 +99,7 @@ class NativeActorManager:
         codebase_dir: Path | None = None,
         prior_findings_dir: Path | None = None,
         frozen_scope: FrozenScope | None = None,
+        operator_question: Callable[[str, dict], Awaitable[dict]] | None = None,
     ) -> None:
         try:
             _identifier(run_id, "run_id")
@@ -170,12 +175,54 @@ class NativeActorManager:
         self._actors: dict[str, _ActorState] = {}
         self._total_actors = prior_actors
         self._closing = False
+        self._control_store = NativeControlStore(journal, run_id=run_id,
+                                                artifact_root=run_root / "custom-tools")
+        self.reviewer.custom_artifact_resolver = self._control_store.artifacts.referenced
+        self._operator_question = operator_question
+        self._control_handler: ControlHandler = self._default_control
+        self._dedicated_lead = False
         self._lock = asyncio.Lock()
         (run_root / "actors").mkdir(mode=0o700)
 
     @property
     def active_count(self) -> int:
         return sum(actor.status != "closed" for actor in self._actors.values())
+
+    @property
+    def control_store(self) -> NativeControlStore:
+        return self._control_store
+
+    async def _default_control(self, actor_id: str, tool: str, arguments: dict,
+                               request_id: str, *, turn_id: str | None = None) -> dict:
+        actor = self.actor(actor_id)
+        if tool == "ask_user":
+            if self._operator_question is None:
+                return {"status": "unavailable", "reason": "operator questions unavailable"}
+            return await self._operator_question(actor_id, arguments)
+        if tool == "submit_worker_report" and (
+            turn_id is None or turn_id != self.active_turn_id(actor_id)
+        ):
+            return {"error": "worker report requires its current host-bound turn"}
+        return await self._control_store.call(actor_id, actor.role, tool, arguments,
+                                              turn_id=turn_id)
+
+    def active_turn_id(self, actor_id: str) -> str | None:
+        state = self._state(actor_id)
+        if state.status != "running" or state.active_turn in state.cancelled_turns:
+            return None
+        return state.active_turn
+
+    def set_control_handler(self, handler: ControlHandler) -> None:
+        """Install the host control boundary before any actor can issue requests."""
+        if self._actors:
+            raise NativeActorManagerError("control handler must be set before actors start")
+        self._control_handler = handler
+
+    def reserve_lead_capacity(self) -> None:
+        """Keep one persistent lead outside the checked child concurrency limit."""
+        if self._actors:
+            raise NativeActorManagerError("lead capacity must be reserved before actors start")
+        self._dedicated_lead = True
 
     def actor(self, actor_id: str) -> NativeActorHandle:
         return self._state(actor_id).handle
@@ -246,7 +293,14 @@ class NativeActorManager:
                 raise NativeActorManagerError("native actor manager is closing")
             if actor_id in self._actors:
                 raise NativeActorManagerError("actor ID was already used")
-            if self.active_count >= self.max_concurrent:
+            if self._dedicated_lead:
+                active = [state for state in self._actors.values() if state.status != "closed"]
+                if role == "lead":
+                    if any(state.handle.role == "lead" for state in active):
+                        raise NativeActorManagerError("persistent lead capacity limit reached")
+                elif sum(state.handle.role != "lead" for state in active) >= self.max_concurrent:
+                    raise NativeActorManagerError("native child concurrency limit reached")
+            elif self.active_count >= self.max_concurrent:
                 raise NativeActorManagerError("native actor concurrency limit reached")
             if self.max_total_actors and self._total_actors >= self.max_total_actors:
                 raise NativeActorManagerError("native actor total limit reached")
@@ -258,7 +312,11 @@ class NativeActorManager:
                     "run_id": self.run_id, "actor_id": actor_id, "reviewer": self.reviewer,
                     "auth_source": self.auth_source, "target_routes": self.target_routes,
                     "provider_routes": self.provider_routes, "codex_binary": self.codex_binary,
+                    "custom_tools_dir": self._control_store.artifact_root,
                 }
+                if self._control_handler is not None:
+                    options["control_handler"] = self._control_handler
+                    options["role"] = role
                 if self.operator is not None:
                     options["operator"] = self.operator
                 if self.model is not None:
@@ -307,6 +365,60 @@ class NativeActorManager:
             raise NativeActorManagerError("manager closed during actor startup")
         return handle
 
+    def renew_lead_turn_budget(self, actor_id: str, *, completed_turn_id: str,
+                               operator_message_event_id: str) -> None:
+        """Renew only a completed persistent goal after a new host operator event.
+
+        This host API is not a native control tool. Specialist and total actor
+        budgets remain cumulative, and previously used turn IDs stay registered.
+        """
+        state = self._state(actor_id)
+        if (not self._dedicated_lead or self._closing or state.handle.role != "lead"
+                or state.status != "running" or state.active_turn is not None
+                or completed_turn_id not in state.completed_turns or state.turns_started < 1
+                or operator_message_event_id in state.renewed_operator_events):
+            raise NativeActorManagerError("lead budget renewal needs a completed idle goal")
+        rows = self.journal.events_after(state.handle.session_id)
+        terminal = next((row for row in rows if row["origin"] == "runtime"
+                         and row["event"]["kind"] == "actor_finished"
+                         and row["event"]["actor_id"] == actor_id
+                         and row["event"]["turn_id"] == completed_turn_id
+                         and row["event"]["payload"].get("status") == "completed"
+                         and row["event"]["payload"].get("command_id")
+                             == state.turn_commands.get(completed_turn_id)), None)
+        operator_message = next((row for row in rows if row["origin"] == "orchestrator"
+                                 and row["event"]["kind"] == "operator_message"
+                                 and row["event"]["actor_id"] == actor_id
+                                 and row["event"]["event_id"] == operator_message_event_id), None)
+        prior_terminals = [row["position"] for row in rows if row["origin"] == "runtime"
+                           and row["event"]["kind"] == "actor_finished"
+                           and row["event"]["actor_id"] == actor_id and terminal is not None
+                           and row["position"] < terminal["position"]]
+        idle = any(row["origin"] == "orchestrator"
+                   and row["event"]["kind"] == "orchestration_state"
+                   and row["event"]["actor_id"] == actor_id
+                   and row["event"]["payload"].get("phase") == "idle"
+                   and terminal is not None
+                   and max(prior_terminals, default=0) < row["position"] < terminal["position"]
+                   for row in rows)
+        latest_terminal = max((row["position"] for row in rows if row["origin"] == "runtime"
+                               and row["event"]["kind"] == "actor_finished"
+                               and row["event"]["actor_id"] == actor_id), default=0)
+        if (terminal is None or operator_message is None or not idle
+                or terminal["position"] != latest_terminal
+                or operator_message["position"] <= terminal["position"]):
+            raise NativeActorManagerError("lead budget renewal needs a new operator message after idle")
+        self.journal.append_host(HostEvent(
+            session_id=state.handle.session_id, run_id=self.run_id,
+            event_id=f"lead-budget-{operator_message_event_id}", origin="supervisor",
+            actor_id=actor_id, turn_id=completed_turn_id, kind="actor_budget_renewed",
+            payload={"operator_message_event_id": operator_message_event_id,
+                     "previous_turns_started": state.turns_started,
+                     "turn_limit": self.turn_budgets["lead"], "reason": "operator_followup"},
+        ))
+        state.turns_started = 0
+        state.renewed_operator_events.add(operator_message_event_id)
+
     async def start_turn(self, actor_id: str, prompt: str, *, turn_id: str) -> HostCommand:
         try:
             _identifier(turn_id, "turn_id")
@@ -327,6 +439,13 @@ class NativeActorManager:
                     raise NativeActorManagerError("native actor turn budget exhausted")
                 state.turns_started += 1
                 state.active_turn = turn_id
+                if self._dedicated_lead and state.handle.role == "lead":
+                    clock = NativeWaitClock(actor_id, turn_id)
+                    state.wait_clock = clock
+                    state.supervisor.turn_wait_credit = lambda bound_turn, captured=clock: (
+                        captured.credited() if state.active_turn == captured.turn_id == bound_turn
+                        and state.status == "running" else 0.0
+                    )
                 reserved = True
                 command = await state.supervisor.start_turn(prompt, turn_id=turn_id)
                 if (not isinstance(command, HostCommand) or command.kind != "start_turn"
@@ -341,6 +460,16 @@ class NativeActorManager:
                 state.active_turn = None
                 await self.close_actor(actor_id)
             raise
+
+    def lead_wait_clock(self, actor_id: str) -> NativeWaitClock:
+        """Capture a trusted active original-lead turn; never follow later turns."""
+        state = self._state(actor_id)
+        clock = state.wait_clock
+        if (not self._dedicated_lead or state.handle.role != "lead"
+                or state.status != "running" or state.active_turn is None
+                or clock is None or clock.turn_id != state.active_turn):
+            raise NativeActorManagerError("child wait credit requires an active reserved lead turn")
+        return clock
 
     async def wait_turn(self, actor_id: str, turn_id: str, *, timeout: float = 30) -> dict:
         state = self._state(actor_id)
@@ -436,6 +565,108 @@ class NativeActorManager:
             ))
         return records
 
+    def seal_failed_handoff(self, actor_id: str, turn_id: str, *,
+                            max_candidates: int) -> tuple[FindingRecord, ...]:
+        """Hand off acknowledged pre-terminal claims from a failed investigator."""
+        if type(max_candidates) is not int or not 1 <= max_candidates <= 100:
+            raise NativeActorManagerError("invalid failed handoff candidate limit")
+        state = self._state(actor_id)
+        if (state.handle.role not in _INVESTIGATORS or state.status != "closed"
+                or turn_id not in state.turn_commands
+                or turn_id in state.completed_turns or turn_id in state.cancelled_turns):
+            raise NativeActorManagerError("failed handoff needs a closed failed turn")
+        rows = self.journal.events_after(state.handle.session_id)
+        terminals = [row for row in rows if row["origin"] == "runtime"
+                     and row["event"]["kind"] == "actor_finished"
+                     and row["event"]["run_id"] == self.run_id
+                     and row["event"]["actor_id"] == actor_id
+                     and row["event"]["turn_id"] == turn_id]
+        if (len(terminals) != 1
+                or terminals[0]["event"]["payload"].get("status") != "failed"
+                or terminals[0]["event"]["payload"].get("command_id")
+                   != state.turn_commands[turn_id]):
+            raise NativeActorManagerError("failed handoff has no matching terminal")
+        cutoff = terminals[0]["position"]
+        candidate_positions = {
+            row["event"]["event_id"]: row["position"] for row in rows
+            if row["origin"] == "runtime"
+            and row["event"]["kind"] == "candidate_finding"
+            and row["event"]["run_id"] == self.run_id
+            and row["event"]["actor_id"] == actor_id
+            and row["event"]["turn_id"] == turn_id
+        }
+        records = tuple(record for record in self.project_candidate_findings(actor_id).records
+                        if record.submitted_by == actor_id
+                        and record.source_turn_id == turn_id
+                        and candidate_positions.get(record.source_event_id, cutoff) < cutoff
+                        )[:max_candidates]
+        if records:
+            event_id = "candidate-handoff:" + hashlib.sha256(
+                f"{self.run_id}:{actor_id}:{turn_id}".encode(),
+            ).hexdigest()
+            self.journal.append_host(HostEvent(
+                session_id=state.handle.session_id, run_id=self.run_id,
+                event_id=event_id, origin="supervisor", actor_id=actor_id,
+                kind="candidate_handoff", turn_id=turn_id,
+                payload={
+                    "candidate_event_ids": [record.source_event_id for record in records],
+                    "source_command_id": state.turn_commands[turn_id],
+                    "failure_cutoff_position": cutoff,
+                    "reason": f"{state.handle.role}_failed",
+                },
+            ))
+        return records
+
+    def seal_candidate_handoff(self, actor_id: str, candidate_event_id: str) -> None:
+        """Bind an acknowledged active-turn claim before dispatching a validator.
+
+        A persistent lead may await its own candidate's independent verdict while
+        its turn is active. The host seals only an exact already committed claim;
+        model text cannot expand the seal or substitute a later candidate.
+        """
+        state = self._state(actor_id)
+        if state.handle.role not in _INVESTIGATORS:
+            raise NativeActorManagerError("candidate source must be an investigator")
+        rows = self.journal.events_after(state.handle.session_id)
+        candidates = [row for row in rows if row["origin"] == "runtime"
+                      and row["event"]["kind"] == "candidate_finding"
+                      and row["event"]["run_id"] == self.run_id
+                      and row["event"]["actor_id"] == actor_id
+                      and row["event"]["event_id"] == candidate_event_id]
+        if len(candidates) != 1:
+            raise NativeActorManagerError("unknown acknowledged candidate")
+        candidate = candidates[0]
+        turn_id = candidate["event"]["turn_id"]
+        if any(row["origin"] == "supervisor"
+               and row["event"]["kind"] == "candidate_handoff"
+               and candidate_event_id in row["event"]["payload"].get("candidate_event_ids", [])
+               and row["event"]["turn_id"] == turn_id
+               for row in rows):
+            return
+        if turn_id in state.completed_turns:
+            # The normal completed-turn provenance check remains authoritative.
+            return
+        if (state.status != "running" or state.active_turn != turn_id
+                or turn_id not in state.turn_commands
+                or turn_id in state.cancelled_turns or turn_id in state.timed_out_turns
+                or any(row["origin"] == "runtime"
+                       and row["event"]["kind"] == "actor_finished"
+                       and row["event"]["turn_id"] == turn_id for row in rows)):
+            raise NativeActorManagerError("candidate has no active turn or sealed handoff")
+        cutoff = rows[-1]["position"]
+        digest = hashlib.sha256(
+            f"{self.run_id}:{actor_id}:{candidate_event_id}".encode(),
+        ).hexdigest()
+        self.journal.append_host(HostEvent(
+            session_id=state.handle.session_id, run_id=self.run_id,
+            event_id=f"candidate-submission:{digest}", origin="supervisor",
+            actor_id=actor_id, kind="candidate_handoff", turn_id=turn_id,
+            payload={"candidate_event_ids": [candidate_event_id],
+                     "source_command_id": state.turn_commands[turn_id],
+                     "submission_cutoff_position": cutoff,
+                     "reason": f"{state.handle.role}_submitted"},
+        ))
+
     def commit_finding_verdict(self, *, candidate_actor_id: str,
                                candidate_event_id: str, validator_actor_id: str,
                                validator_turn_id: str,
@@ -486,30 +717,53 @@ class NativeActorManager:
                 == candidate_state.turn_commands.get(candidate_turn)
             for row in rows
         )
-        handoff = next((row for row in rows
-                        if row["origin"] == "supervisor"
-                        and row["position"] > candidate["position"]
-                        and row["event"]["kind"] == "candidate_handoff"
-                        and row["event"]["run_id"] == self.run_id
-                        and row["event"]["actor_id"] == candidate_actor_id
-                        and row["event"]["turn_id"] == candidate_turn
-                        and row["event"]["payload"].get("reason")
-                            == f"{candidate_state.handle.role}_timeout"
-                        and row["event"]["payload"].get("source_command_id")
-                            == candidate_state.turn_commands.get(candidate_turn)
-                        and row["event"]["payload"].get("timeout_cutoff_position", -1)
-                            >= candidate["position"]
-                        and row["event"]["payload"].get("timeout_cutoff_position", -1)
-                            < row["position"]
-                        and candidate_event_id in row["event"]["payload"].get(
-                            "candidate_event_ids", [])), None)
+        def valid_handoff(row: dict) -> bool:
+            event = row["event"]
+            payload = event["payload"]
+            if (row["origin"] != "supervisor" or row["position"] <= candidate["position"]
+                    or event["kind"] != "candidate_handoff" or event["run_id"] != self.run_id
+                    or event["actor_id"] != candidate_actor_id
+                    or event["turn_id"] != candidate_turn
+                    or payload.get("source_command_id")
+                       != candidate_state.turn_commands.get(candidate_turn)
+                    or candidate_event_id not in payload.get("candidate_event_ids", [])):
+                return False
+            reason = payload.get("reason")
+            if reason == f"{candidate_state.handle.role}_submitted":
+                cutoff = payload.get("submission_cutoff_position", -1)
+                return (candidate["position"] <= cutoff < row["position"]
+                        and payload.get("candidate_event_ids") == [candidate_event_id]
+                        and not any(terminal["origin"] == "runtime"
+                                    and terminal["position"] <= cutoff
+                                    and terminal["event"]["kind"] == "actor_finished"
+                                    and terminal["event"]["turn_id"] == candidate_turn
+                                    for terminal in rows))
+            if reason == f"{candidate_state.handle.role}_timeout":
+                cutoff = payload.get("timeout_cutoff_position", -1)
+                return candidate["position"] <= cutoff < row["position"]
+            if reason == f"{candidate_state.handle.role}_failed":
+                cutoff = payload.get("failure_cutoff_position", -1)
+                return (candidate["position"] < cutoff < row["position"]
+                        and any(terminal["origin"] == "runtime"
+                                and terminal["position"] == cutoff
+                                and terminal["event"]["kind"] == "actor_finished"
+                                and terminal["event"]["run_id"] == self.run_id
+                                and terminal["event"]["actor_id"] == candidate_actor_id
+                                and terminal["event"]["turn_id"] == candidate_turn
+                                and terminal["event"]["payload"].get("status") == "failed"
+                                and terminal["event"]["payload"].get("command_id")
+                                    == candidate_state.turn_commands.get(candidate_turn)
+                                for terminal in rows))
+            return False
+
+        handoff = next((row for row in rows if valid_handoff(row)), None)
         if handoff is None and candidate_turn not in candidate_state.completed_turns:
             raise NativeActorManagerError(
-                "candidate is not from a completed manager actor turn or timeout handoff"
+                "candidate is not from a completed turn or sealed handoff"
             )
         if not completed and handoff is None:
             raise NativeActorManagerError(
-                "candidate has no completed journal turn or timeout handoff"
+                "candidate has no completed journal turn or sealed handoff"
             )
         if validator_turn_id not in validator_state.completed_turns:
             raise NativeActorManagerError("finding validator turn has not completed")
@@ -523,7 +777,7 @@ class NativeActorManager:
             and row["event"]["payload"].get("status") == "completed"
             for row in self.journal.events_after(validator_state.handle.session_id)
         ):
-            raise NativeActorManagerError("validator turn did not follow timeout handoff")
+            raise NativeActorManagerError("validator turn did not follow sealed handoff")
         projector = self._finding_projector(candidate_state)
         event = projector.commit_validator_verdict(
             candidate_event_id, validator_actor_id, validation,

@@ -14,6 +14,7 @@ import {
   CornerDownLeft,
   Layers,
   FileText,
+  X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { uploadFile, action, api, key } from "../api/client";
@@ -24,7 +25,7 @@ import type {
   Tool,
   Message,
 } from "../api/types";
-import { saveViewState } from "../api/view-state";
+import { saveViewState, useViewState } from "../api/view-state";
 import { RuntimeProgress } from "../components/RuntimeProgress";
 import { nativeRunError } from "../components/NativeRunSelector";
 import { runtimeStatus } from "../api/runtime-status";
@@ -126,6 +127,10 @@ export function Conversation({
   onError: (s: string) => void;
 }) {
   const navigate = useNavigate();
+  const [dismissedWarning, setDismissedWarning] = useViewState<{
+    sessionId?: string;
+    warning: string;
+  } | null>(`${attack.id}.dismissed-warning`, null);
   const client = useQueryClient(),
     [sending, setSending] = useState(false),
     [outgoing, setOutgoing] = useState<{
@@ -143,6 +148,7 @@ export function Conversation({
   const state = session?.snapshot,
     nativeSession = session?.runtime === "native_codex",
     nativeSwarm = nativeSession && session?.config.execution_mode === "swarm",
+    nativeConversational = nativeSession && ["c", "swarm"].includes(String(session?.config.execution_mode)),
     nextPinnedRoutes = attack.target_routes ?? session?.target_routes ?? [],
     nextConfig: Config = config,
     pending = Object.values(state?.interactions || {}),
@@ -159,7 +165,7 @@ export function Conversation({
           "analyzer_validator",
           "swarm_summarizer",
         ].includes(m.actor) || m.role === "user" ||
-        (nativeSession && /^(pentester-[1-3]|finding-validator-[1-6])$/.test(m.actor)),
+        nativeSession,
     );
   const outgoingVisible = outgoing && (
     outgoing.sessionId !== session?.id ||
@@ -167,6 +173,8 @@ export function Conversation({
       .length || 0) <= outgoing.existingCount
   );
   const live = active(state?.lifecycle),
+    stopping = state?.lifecycle === "stopping",
+    interruptedNative = nativeSession && state?.lifecycle === "interrupted",
     incompleteSwarm = nativeSwarm && !live &&
       session?.id === attack.session_id &&
       !!state?.swarm_board && state.swarm_board.approved_revision !== null &&
@@ -193,8 +201,8 @@ export function Conversation({
     }
   }, [state?.seq, messages.length, pending.length, outgoingVisible]);
   async function send() {
-    if (!draft.trim() || sending) return;
-    if (nativeSession && live && !nativeSwarm) {
+    if (!draft.trim() || sending || stopping) return;
+    if (nativeSession && live && !nativeConversational) {
       setNote("This native session accepts one goal. Start another session explicitly to continue.");
       return;
     }
@@ -233,6 +241,7 @@ export function Conversation({
       onError(nativeRunError(nextConfig, nextPinnedRoutes.join("\n")));
       return;
     }
+    onError("");
     setSending(true);
     setOutgoing({
       text: draft,
@@ -409,10 +418,22 @@ export function Conversation({
               connected={connected}
             />
           )}
-          {state?.warning && (
-            <p className="notice amber" role="status">
-              Run warning: {state.warning}
-            </p>
+          {state?.warning && !(dismissedWarning?.sessionId === session?.id &&
+            dismissedWarning?.warning === state.warning) && (
+            <div className="notice amber run-warning" role="status">
+              <span>Run warning: {state.warning}</span>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Dismiss run warning"
+                onClick={() => setDismissedWarning({
+                  sessionId: session?.id,
+                  warning: state.warning,
+                })}
+              >
+                <X size={16} />
+              </button>
+            </div>
           )}
           {outgoingVisible && (
             <div className="user-message pending-message" role="status">
@@ -431,7 +452,7 @@ export function Conversation({
           <textarea
             ref={input}
             aria-label="Assessment goal or message"
-            disabled={sending || (nativeSession && live && !nativeSwarm)}
+            disabled={sending || stopping || (nativeSession && live && !nativeConversational)}
             value={sending ? "" : draft}
             onChange={(e) => onDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -517,13 +538,16 @@ export function Conversation({
               <button
                 className="send-button"
                 aria-label={resumeSwarm ? "Continue Swarm plan" :
+                  stopping ? "Recovering session" :
+                  interruptedNative ? "Continue conversation" :
                   live ? "Send message" : "Start assessment"}
                 disabled={
-                  (nativeSession && live && !nativeSwarm) ||
+                  (nativeSession && live && !nativeConversational) ||
                   (!live && !resumeSwarm &&
                     !!nativeRunError(nextConfig, nextPinnedRoutes.join("\n"))) ||
                   !draft.trim() ||
                   sending ||
+                  stopping ||
                   pending.some((p) => p.kind === "plan_checkpoint")
                 }
                 onClick={send}
@@ -540,9 +564,15 @@ export function Conversation({
         <div className="composer-note">
           <span>
             {note ||
-              (nativeSession && live
+              (stopping
+                ? "Finishing session cleanup. Your draft is saved; you can send it when cleanup finishes."
+                : interruptedNative && !resumeSwarm
+                  ? "Your conversation and evidence are saved. Send a message to continue with a new runtime."
+                : nativeSession && live
                 ? nativeSwarm
                   ? "Guide the Swarm lead or ask for board status. Plan edits require review."
+                  : nativeConversational
+                    ? "Send a goal or question to the lead. In-flight work continues."
                   : "Frozen scope and network routing apply to native actions. This session accepts one goal."
                 : resumeSwarm
                   ? "Continue the saved Swarm plan and its open tasks."

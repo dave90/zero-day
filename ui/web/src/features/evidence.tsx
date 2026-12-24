@@ -954,6 +954,14 @@ function parseDispatchGoals(text: string): string[] | null {
 }
 
 function NativeAgentMemory({ session, actor }: { session: Session; actor: Actor }) {
+  if (actor.memory !== undefined) return (
+    <section className="agent-artifact agent-native-records" aria-label="Agent memory">
+      <div className="agent-record-heading">
+        <h3>Working memory</h3><Badge>Version {actor.memory_version}</Badge>
+      </div>
+      <div className="markdown"><Markdown skipHtml>{actor.memory || "No saved memory."}</Markdown></div>
+    </section>
+  );
   const updates = session.snapshot.messages.filter(
     (message) => message.role === "assistant" && message.actor === actor.id &&
       message.text.trim(),
@@ -994,6 +1002,19 @@ function NativeAgentMemory({ session, actor }: { session: Session; actor: Actor 
 }
 
 function NativeAgentTodos({ session, actor }: { session: Session; actor: Actor }) {
+  if (actor.todos !== undefined) return (
+    <section className="agent-artifact agent-native-records" aria-label="Agent todos">
+      <div className="agent-record-heading">
+        <h3>Saved todos</h3><Badge>Version {actor.todo_version}</Badge>
+      </div>
+      {actor.todos.length ? <ul className="agent-todos">
+        {actor.todos.map((item) => <li key={item.id} className={item.status}>
+          <span className="todo-step">{item.text}</span>
+          <span className="todo-status">{item.status.replaceAll("_", " ")}</span>
+        </li>)}
+      </ul> : <p>No saved todos.</p>}
+    </section>
+  );
   const board = session.snapshot.swarm_board;
   const boardTasks = Object.values(board?.tasks || {}).filter(
     (task) => actor.id === "lead" || task.assigned_worker === actor.id,

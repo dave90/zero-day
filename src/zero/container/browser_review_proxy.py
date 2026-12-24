@@ -31,7 +31,6 @@ _INSPECT = r"""() => {
   const page_url = location.href;
   if (nodes.length !== 1) return {page_url, status:'ambiguous'};
   const node = nodes[0];
-  if (node.closest('[onclick]')) return {page_url, status:'ambiguous'};
   const parts = [];
   for (let current = node; current; current = current.parentElement) {
     const siblings = current.parentElement
@@ -42,6 +41,9 @@ _INSPECT = r"""() => {
   const target_selector = node.id ? '#' + CSS.escape(node.id) : parts.join(' > ');
   if (document.querySelectorAll(target_selector).length !== 1)
     return {page_url, status:'ambiguous'};
+  if (node.closest('[onclick]') ||
+      (node instanceof HTMLAnchorElement && /^javascript:/i.test(node.href)))
+    return {page_url, status:'scripted', target_selector, matched_by_selector};
   if (node instanceof HTMLAnchorElement) {
     if (!/^https?:\/\//i.test(node.href))
       return {page_url, status:'ambiguous', reason:/^javascript:/i.test(node.href)
@@ -51,22 +53,27 @@ _INSPECT = r"""() => {
   }
   const form = node.form;
   const type = (node.getAttribute('type') || 'submit').toLowerCase();
-  if (!form || type !== 'submit' || form.hasAttribute('onsubmit'))
+  if (!form || type !== 'submit' || Element.prototype.hasAttribute.call(form, 'onsubmit'))
     return {page_url, status:'ambiguous'};
-  const destination_url = node.hasAttribute('formaction') ? node.formAction : (form.action || page_url);
+  // Named controls (e.g. <input name="action">) shadow form properties.
+  // Native getters retain the browser's URL resolution and method defaults.
+  const form_value = name => Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, name)
+    .get.call(form);
+  const destination_url = node.hasAttribute('formaction') ? node.formAction : form_value('action');
   if (!/^https?:\/\//i.test(destination_url))
     return {page_url, status:'ambiguous', reason:'Form has no HTTP destination'};
   return {page_url, status:'resolved', destination_url,
-    method:(node.hasAttribute('formmethod') ? node.formMethod : (form.method || 'get')).toUpperCase(),
+    method:(node.hasAttribute('formmethod') ? node.formMethod : form_value('method')).toUpperCase(),
     target_selector, matched_by_selector};
 }"""
 _INSPECT_TOOL = {
     "name": "browser_inspect_click",
     "description": ("Read the current page's exact link or native form destination for "
                     "a named click target. Call this before browser_click, then pass "
-                    "destination_url and use target_selector as browser_click's target. "
-                    "Script-driven, non-HTTP, or nonunique controls remain subject to "
-                    "operator review."),
+                    "destination_url for a native link or form, or page_url for a "
+                    "scripted control. Use target_selector as browser_click's target. "
+                    "Nonunique controls and controls without either verified context "
+                    "remain subject to operator review."),
     "inputSchema": {"type": "object", "properties": {
         "element": {"type": "string"}, "target": {"type": "string"},
     }, "required": ["element", "target"], "additionalProperties": False},
@@ -95,7 +102,8 @@ def _inspection_result(result: dict) -> dict | None:
         value, _ = json.JSONDecoder().raw_decode(body[len("### Result\n"):])
     except (ValueError, TypeError):
         return None
-    if (not isinstance(value, dict) or value.get("status") not in {"resolved", "ambiguous"}
+    if (not isinstance(value, dict) or value.get("status") not in {
+            "resolved", "scripted", "ambiguous"}
             or not isinstance(value.get("page_url"), str)):
         return None
     return value
@@ -165,22 +173,25 @@ class BrowserReviewProxy:
                     }}
                     await self._output(result)
                     return
-                if name == "browser_click" and "destination_url" in arguments:
-                    declared = arguments.get("destination_url")
+                if name == "browser_click" and (
+                        "destination_url" in arguments or "page_url" in arguments):
+                    native = "destination_url" in arguments and "page_url" not in arguments
+                    declared = arguments.get("destination_url" if native else "page_url")
                     context = await self._inspect(arguments)
                     if (not isinstance(declared, str) or context is None
-                            or context.get("status") != "resolved"
+                            or context.get("status") != ("resolved" if native else "scripted")
                             or context.get("matched_by_selector") is not True
-                            or context.get("destination_url") != declared):
+                            or context.get("destination_url" if native else "page_url") != declared
+                            or ("destination_url" in arguments and "page_url" in arguments)):
                         await self._output(_click_error(
                             request_id,
-                            "Click destination could not be verified against this selector. "
-                            "Use target_selector from browser_inspect_click, or retry without "
-                            "destination_url to request operator review.",
+                            "Click context could not be verified against this selector. "
+                            "Use the context and target_selector from browser_inspect_click, "
+                            "or retry without either URL to request operator review.",
                         ))
                         return
                     arguments = {key: value for key, value in arguments.items()
-                                 if key != "destination_url"}
+                                 if key not in {"destination_url", "page_url"}}
                 result = await self._call(name, arguments)
                 result["id"] = request_id
                 await self._output(result)
@@ -208,15 +219,22 @@ class BrowserReviewProxy:
                         if isinstance(tool, dict) and tool.get("name") == "browser_click":
                             tool["description"] = (
                                 "First call browser_inspect_click for this element and target. "
-                                "Pass its exact destination_url and use target_selector as target. "
-                                "Omit destination_url for operator review if ambiguous.\n" +
+                                "Pass its exact destination_url for a native link/form or "
+                                "page_url for a scripted control, and use target_selector "
+                                "as target. Omit both URLs for operator review if ambiguous.\n" +
                                 str(tool.get("description", ""))
                             )
                             schema = tool.get("inputSchema", {})
                             schema.setdefault("properties", {})["destination_url"] = {
                                 "type": "string", "description": (
                                     "Exact destination_url returned by browser_inspect_click. "
-                                    "Omit for operator review when ambiguous."
+                                    "Use only for a resolved native link or form."
+                                ),
+                            }
+                            schema["properties"]["page_url"] = {
+                                "type": "string", "description": (
+                                    "Exact page_url returned for a scripted control by "
+                                    "browser_inspect_click. Use instead of destination_url."
                                 ),
                             }
                     tools.append(_INSPECT_TOOL)

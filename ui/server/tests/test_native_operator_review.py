@@ -40,6 +40,8 @@ async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call
     })())
 
     async def run(settings, *, operator):
+        assert settings.reviewer_recovery_question is settings.operator_question
+        assert settings.reviewer_recovery_question is not None
         home = settings.run_root.parent / f"{settings.run_root.name}-host"
         home.mkdir(mode=0o700)
         path = home / f"{settings.run_id}.sqlite3"
@@ -157,3 +159,90 @@ async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call
                     and row.get("payload", {}).get("kind") == "interaction_resolved"]
     assert resolved_ids == [first_question["ask_id"], second_question["ask_id"],
                             third_question["ask_id"]]
+
+
+async def test_persistent_native_lead_accepts_interjection_question_and_idle_followup(
+    tmp_path, monkeypatch,
+):
+    first = {
+        "version": 1, "action": "init", "command_id": "init", "run_id": "run-1",
+        "native_run_root": str(tmp_path / "native"), "target_routes": ["route"],
+        "config": {"container_image": "unused", "goal": "Inspect fixture",
+                   "execution_mode": "c", "llm_timeout": 10, "max_total_subagents": 3},
+    }
+    lines: asyncio.Queue[str] = asyncio.Queue()
+    lines.put_nowait(json.dumps(first))
+    emitted: list[dict] = []
+    received = []
+    idle = asyncio.Event()
+
+    class Reader:
+        async def readline(self):
+            return await lines.get()
+
+    monkeypatch.setattr(native_worker, "send", emitted.append)
+    monkeypatch.setattr(native_worker, "CommandReader", lambda _fd: Reader())
+    monkeypatch.setattr(native_worker.sys, "stdin", type("Input", (), {
+        "fileno": lambda _self: 0,
+    })())
+
+    async def run(settings, *, operator):
+        assert settings.persistent_orchestrator is True
+        path = tmp_path / "host.sqlite3"
+        with RuntimeJournal(path) as journal:
+            journal.append_host(HostEvent(
+                session_id="native-lead", run_id=settings.run_id, event_id="start",
+                origin="supervisor", actor_id="lead", kind="session_started", payload={},
+            ))
+            await settings.on_ready(settings.run_id, path, {"lead": "native-lead"})
+            received.append(await settings.operator_messages.get())
+            received.append(await settings.operator_question("pentester-12", {
+                "question": "Which fixture account should I use?",
+            }))
+            await settings.operator_reply("The first goal is complete.")
+            idle.set()
+            received.append(await settings.operator_messages.get())
+            await settings.operator_reply("The same lead handled the follow-up.")
+            await settings.cancel_event.wait()
+        return NativeRunReport(settings.run_id, path, "a" * 64,
+                               NativeSingleFlowResult("cancelled", "cancelled"))
+
+    monkeypatch.setattr(native_worker, "run_native_codex", run)
+
+    async def until(predicate):
+        for _ in range(200):
+            if value := predicate():
+                return value
+            await asyncio.sleep(0.01)
+        raise AssertionError("native conversation did not reach expected state")
+
+    async def command(action, cid, body=None):
+        await lines.put(json.dumps({"version": 1, "action": action,
+                                    "command_id": cid, "body": body or {}}))
+        return await until(lambda: next((row for row in emitted
+                                        if row.get("command_id") == cid), None))
+
+    task = asyncio.create_task(native_worker.main())
+    await until(lambda: next((row for row in emitted if row.get("command_id") == "init"), None))
+    await command("message", "interjection", {"run_id": "run-1", "message_id": "a" * 32,
+                                                "text": "Prioritize the account settings"})
+    question = (await until(lambda: next((row for row in emitted
+                if row.get("payload", {}).get("kind") == "ask_user"), None)))["payload"]
+    assert "tool" not in question
+    assert question["free_form"] is True
+    assert "error" in await command("answer", "wrong-actor", {
+        "request_id": question["ask_id"], "actor_id": "lead", "answer": "Reader account",
+    })
+    assert (await command("answer", "answer", {
+        "request_id": question["ask_id"], "actor_id": "pentester-12", "answer": "Reader account",
+    }))["result"] == {"answered": True}
+    await asyncio.wait_for(idle.wait(), 2)
+    assert not task.done()
+    await command("message", "followup", {"run_id": "run-1", "message_id": "b" * 32,
+                                           "text": "Summarize the remaining work"})
+    await until(lambda: next((row for row in emitted
+                if row.get("payload", {}).get("text") == "The same lead handled the follow-up."), None))
+    await command("close", "close")
+    assert await asyncio.wait_for(task, 2) == 0
+    assert received == ["Prioritize the account settings", {"answer": "Reader account"},
+                        "Summarize the remaining work"]

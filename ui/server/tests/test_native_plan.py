@@ -44,3 +44,16 @@ def test_swarm_studio_plan_is_opt_in_and_bounded():
     plan = native_studio_plan({"execution_mode": "swarm"})
     assert (plan.max_workers, plan.max_children_per_task, plan.max_task_attempts) == (20, 10, 5)
     assert plan.actor_ids == ("lead",)
+
+
+def test_orchestrated_plan_accepts_final_lead_within_bounded_actors():
+    plan = native_studio_plan({"execution_mode": "c", "max_total_subagents": 6})
+    assert plan.max_pentesters == 3
+    assert plan.allows_actor_id("lead-final")
+    assert plan.allows_actor_id("lead-review-1")
+    assert plan.allows_actor_id("lead-review-2")
+    assert not plan.allows_actor_id("lead-review-3")
+    assert plan.allows_actor_id("pentester-3")
+    assert not plan.allows_actor_id("pentester-4")
+    assert not plan.allows_actor_id("pentester-09")
+    assert not plan.allows_actor_id("lead-review")

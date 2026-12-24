@@ -1,4 +1,4 @@
-"""Native lead dispatch and independent validation with journaled fake actors."""
+"""Persistent native control requests with real host journals and scripted actors."""
 from __future__ import annotations
 
 import asyncio
@@ -7,1103 +7,1128 @@ from pathlib import Path
 
 import pytest
 
-from zero.findings.schema import Finding, Validation
+from zero.findings.schema import Finding
 from zero.findings.store import FindingsStore
 from zero.runtime.native_actor_manager import NativeActorManagerError
 from zero.runtime.native_orchestrated_flow import (
-    NativeDispatchPlanError,
-    NativeOrchestratedFlow,
-    parse_native_dispatch_plan,
+    NativeOrchestratedFlow, parse_native_pentester_report,
 )
-from zero.runtime.native_validation_flow import CONTINUE_MARKER
 from zero.runtime.native_supervisor import NativeSessionTimeout
-
+from zero.runtime.native_validation_flow import CONTINUE_MARKER
 from tests.unit.test_native_single_flow import VALIDATION, _manager, _Plan, _Supervisor
 
 
-def _plan(*goals: str) -> str:
-    return json.dumps({"pentester_goals": list(goals)})
+class _ControlSupervisor(_Supervisor):
+    scripts: dict = {}
+
+    async def control(self, tool, args=None, *, request_id=None):
+        self.control_count = getattr(self, "control_count", 0) + 1
+        context = ({"turn_id": self.command.turn_id}
+                   if tool == "submit_worker_report" and self.command is not None else {})
+        return await self.control_handler(self.actor_id, tool, args or {},
+                                          request_id or f"{self.actor_id}-{self.control_count}",
+                                          **context)
+
+    async def wait_turn(self, turn_id, *, timeout=30):
+        script = self.scripts.get(self.actor_id)
+        if script is not None:
+            await script(self, turn_id, self.wait_count)
+        return await super().wait_turn(turn_id, timeout=timeout)
 
 
-async def test_final_empty_dispatch_after_earlier_message_has_no_candidates(tmp_path: Path):
+def _setup(tmp_path, script, plans=None, *, max_concurrent=1, max_total_actors=0,
+           lead_turns=3):
     manager, journal, engagement = _manager(
-        tmp_path, {"lead": _Plan(texts=("I checked the scoped app", _plan()))},
+        tmp_path, {"lead": _Plan(texts=("Lead answer",)), **(plans or {})},
+        max_concurrent=max_concurrent, max_total_actors=max_total_actors,
+        turn_budgets={"lead": lead_turns, "pentester": 2, "finding_validator": 2},
     )
+    _ControlSupervisor.scripts = {"lead": script}
+    manager.supervisor_factory = _ControlSupervisor
+    return manager, journal, engagement
+
+
+async def _settle(lead, *actor_ids):
+    while True:
+        view = await lead.control("list_subagents")
+        pending = [item["actor_id"] for item in view["subagents"]
+                   if item["actor_id"] in actor_ids and item["status"] in {"queued", "running"}]
+        if not pending:
+            return view
+        await lead.control("await_subagents", {"actor_ids": pending, "timeout": 1})
+
+
+def _candidate(lead, turn_id, *, index=0):
+    finding = Finding(title=f"Observed access {index}", summary="Observed response",
+                      endpoint=f"GET /orders/{index}", evidence="Paired request responses",
+                      payload_shape=f"order-{index}")
+    return lead._emit("candidate_finding", turn_id,
+                      {"finding": finding.model_dump(mode="json")}, index).event_id
+
+
+@pytest.mark.parametrize("text", [
+    "no report", "{}", '{"coverage": [], "summary":"done", "remaining":[]}',
+    '{"coverage":"complete","summary":"done","remaining":["left"]}',
+    '{"coverage":"blocked","summary":"done","remaining":[]}',
+])
+def test_pentester_report_rejects_inconsistent_coverage(text):
+    with pytest.raises(ValueError):
+        parse_native_pentester_report(text)
+
+
+def test_pentester_report_ignores_auxiliary_metadata_but_rejects_duplicate_keys():
+    report = parse_native_pentester_report(json.dumps({
+        "coverage": "complete", "summary": "Assigned checks completed", "remaining": [],
+        "candidates": [{"id": "untrusted-report-only-claim"}],
+        "validation": {"verdict": "confirmed"},
+    }))
+    assert report.coverage == "complete"
+    assert report.summary == "Assigned checks completed"
+    assert report.remaining == ()
+    with pytest.raises(ValueError, match="exact JSON"):
+        parse_native_pentester_report(
+            '{"coverage":"complete","summary":"done","remaining":[],"extra":1,"extra":2}'
+        )
+
+
+async def test_auxiliary_pentester_report_fields_have_no_finding_authority(tmp_path: Path):
+    text = json.dumps({
+        "coverage": "complete", "summary": "Assigned checks completed", "remaining": [],
+        "candidates": [{"title": "Report-only claim", "validation": {"verdict": "confirmed"}}],
+        "validation": {"verdict": "confirmed"},
+    })
+
+    async def script(lead, _turn, _index):
+        dispatched = await lead.control("dispatch_pentester", {"goal": "Check assigned routes"})
+        await _settle(lead, dispatched["actor_id"])
+        view = await lead.control("list_subagents")
+        assert view["subagents"][0]["error"] == ""
+        await lead.control("finalize", {"summary": "Assigned checks completed"})
+
+    manager, journal, _ = _setup(tmp_path, script, {"pentester-1": _Plan(texts=(text,))})
     try:
-        result = await NativeOrchestratedFlow(manager).run("Check the scoped app")
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
         assert result.outcome == "no_candidates"
-        assert result.lead_status == "completed"
-        assert result.pentesters == result.records == result.attempts == ()
-        assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
-        assert manager.scope.digest in _Supervisor.instances[0].prompts[0]
-        assert FindingsStore(engagement / ".pentest" / "findings").all_records() == []
+        assert result.pentesters[0].coverage == "complete"
+        assert result.records == ()
+        assert not any(row["event"]["kind"] in {"candidate_finding", "finding_verdict"}
+                       for row in journal.events_for_run(manager.run_id))
+    finally:
+        journal.close()
+
+
+async def test_worker_corrects_report_data_in_existing_turn(tmp_path: Path):
+    async def worker_script(worker, _turn, _index):
+        invalid = await worker.control("submit_worker_report", {
+            "coverage": "complete", "summary": {"work": "Read fixture"}, "remaining": [],
+        })
+        assert invalid["status"] == "invalid"
+        assert invalid["errors"][0]["path"] == "summary"
+        accepted = await worker.control("submit_worker_report", {
+            "coverage": "complete", "summary": "Read fixture", "remaining": [],
+            "validation": {"verdict": "confirmed"},
+        })
+        assert accepted["status"] == "accepted"
+
+    async def lead_script(lead, _turn, _index):
+        worker = await lead.control("dispatch_pentester", {"goal": "Read fixture"})
+        await _settle(lead, worker["actor_id"])
+        await lead.control("finalize", {"summary": "Fixture report saved"})
+
+    manager, journal, _ = _setup(tmp_path, lead_script, {
+        "pentester-1": _Plan(texts=("The typed report is saved.",)),
+    })
+    _ControlSupervisor.scripts["pentester-1"] = worker_script
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Read fixture")
+        assert result.outcome == "no_candidates", result.error
+        assert result.pentesters[0].summary == "Read fixture"
+        assert result.pentesters[0].coverage == "complete"
+        assert result.records == ()
+        worker = next(actor for actor in _Supervisor.instances if actor.actor_id == "pentester-1")
+        assert len(worker.prompts) == 1
+        rows = journal.events_for_run(manager.run_id)
+        assert sum(row["event"]["kind"] == "worker_report_submitted" for row in rows) == 1
+        assert not any(row["event"]["kind"] in {"candidate_finding", "finding_verdict"} for row in rows)
+    finally:
+        journal.close()
+
+
+@pytest.mark.parametrize("terminal", ["failed", "cancelled"])
+async def test_accepted_report_cannot_hide_unsuccessful_worker_terminal(tmp_path: Path, terminal):
+    async def worker_script(worker, _turn, _index):
+        assert (await worker.control("submit_worker_report", {
+            "coverage": "complete", "summary": "Read fixture", "remaining": [],
+        }))["status"] == "accepted"
+
+    async def lead_script(lead, _turn, _index):
+        worker = await lead.control("dispatch_pentester", {"goal": "Read fixture"})
+        await _settle(lead, worker["actor_id"])
+        await lead.control("finalize", {"summary": "Fixture work incomplete"})
+
+    manager, journal, _ = _setup(tmp_path, lead_script, {
+        "pentester-1": _Plan(texts=("Report saved",), status=terminal),
+    })
+    _ControlSupervisor.scripts["pentester-1"] = worker_script
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Read fixture")
+        assert result.outcome == "incomplete"
+        assert manager.control_store.report_for("pentester-1", "pentester-1-turn") is not None
+        assert result.pentesters[0].status == terminal
+        assert result.pentesters[0].coverage == "unfinished"
+    finally:
+        journal.close()
+
+
+async def test_report_from_prior_turn_cannot_replace_current_turn_report(tmp_path: Path):
+    async def worker_script(worker, _turn, index):
+        if index == 0:
+            assert (await worker.control("submit_worker_report", {
+                "coverage": "complete", "summary": "Earlier turn", "remaining": [],
+            }))["status"] == "accepted"
+
+    async def lead_script(lead, _turn, _index):
+        worker = await lead.control("dispatch_pentester", {"goal": "Read fixture"})
+        await _settle(lead, worker["actor_id"])
+        await lead.control("finalize", {"summary": "Current report unavailable"})
+
+    manager, journal, _ = _setup(tmp_path, lead_script, {
+        "pentester-1": _Plan(turn_texts=((CONTINUE_MARKER,), ("Malformed current report",))),
+    })
+    _ControlSupervisor.scripts["pentester-1"] = worker_script
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Read fixture")
+        assert result.outcome == "incomplete"
+        assert result.pentesters[0].coverage == "unfinished"
+        assert "coverage report unavailable" in result.error
+        worker = next(actor for actor in _Supervisor.instances if actor.actor_id == "pentester-1")
+        assert len(worker.prompts) == 2
+    finally:
+        journal.close()
+
+
+async def test_report_committed_after_terminal_cannot_complete_worker_coverage(tmp_path: Path):
+    async def lead_script(lead, _turn, _index):
+        worker = await lead.control("dispatch_pentester", {"goal": "Read fixture"})
+        await _settle(lead, worker["actor_id"])
+        await lead.control("finalize", {"summary": "Late report rejected"})
+
+    manager, journal, _ = _setup(tmp_path, lead_script, {
+        "pentester-1": _Plan(texts=("No final report",)),
+    })
+    original_wait = manager.wait_turn
+
+    async def wait_with_late_report(actor_id, turn_id, *, timeout=30):
+        terminal = await original_wait(actor_id, turn_id, timeout=timeout)
+        if actor_id == "pentester-1":
+            assert (await manager.control_store.call(actor_id, "pentester", "submit_worker_report", {
+                "coverage": "complete", "summary": "Too late", "remaining": [],
+            }, turn_id=turn_id))["status"] == "accepted"
+        return terminal
+
+    manager.wait_turn = wait_with_late_report
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Read fixture")
+        assert result.outcome == "incomplete"
+        assert "completed-turn provenance" in result.error
+        assert result.pentesters[0].coverage == "unfinished"
+    finally:
+        journal.close()
+
+
+async def test_live_dispatch_wait_and_finalize_use_original_lead(tmp_path: Path):
+    async def script(lead, _turn, _index):
+        dispatched = await lead.control("dispatch_pentester", {"goal": "Check orders"})
+        await _settle(lead, dispatched["actor_id"])
+        result = await lead.control("read_subagent_result", {"actor_id": dispatched["actor_id"]})
+        assert '"coverage": "complete"' in result["text"]
+        finalized = await lead.control("finalize", {"summary": "Assessment complete"})
+        assert finalized == {"status": "idle", "outcome": "no_candidates", "pending": []}
+
+    manager, journal, _ = _setup(tmp_path, script)
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "no_candidates", result
+        assert [actor.actor_id for actor in _Supervisor.instances] == ["lead", "pentester-1"]
+        assert result.pentesters[0].coverage == "complete"
+        assert all(actor.closed for actor in _Supervisor.instances)
         assert manager.active_count == 0
     finally:
         journal.close()
 
 
-async def test_orchestrated_lead_defers_plan_and_pentester_continues_in_same_actor(
-    tmp_path: Path,
-):
-    manager, journal, _engagement = _manager(tmp_path, {
-        "lead": _Plan(turn_texts=((CONTINUE_MARKER,), (_plan("Check orders"),))),
-        "pentester-1": _Plan(
-            turn_texts=((CONTINUE_MARKER,), ("Finished order investigation",)),
-            turn_candidates=(0, 1),
-        ),
+async def test_same_lead_container_and_thread_handle_idle_followup(tmp_path: Path):
+    messages = asyncio.Queue()
+    idle = asyncio.Event()
+    followup = asyncio.Event()
+    replies = []
+
+    async def script(lead, _turn, index):
+        if index == 0:
+            await lead.control("memory_write", {"content": "Remember scoped work"})
+        else:
+            assert "Explain the results" in lead.prompts[-1]
+            assert (await lead.control("memory_read"))["content"] == "Remember scoped work"
+            followup.set()
+        await lead.control("finalize", {"summary": f"Goal {index} done"})
+        idle.set()
+
+    manager, journal, _ = _setup(tmp_path, script)
+    flow = NativeOrchestratedFlow(manager, keep_alive=True, operator_messages=messages,
+                                  operator_reply=lambda text: _append(replies, text))
+    task = asyncio.create_task(flow.run("Investigate"))
+    try:
+        await asyncio.wait_for(idle.wait(), 1)
+        await messages.put("Explain the results")
+        await asyncio.wait_for(followup.wait(), 1)
+        while len(replies) < 2:
+            await asyncio.sleep(0)
+        assert len(_Supervisor.instances) == 1
+        lead = _Supervisor.instances[0]
+        assert len(lead.prompts) == 2 and not lead.closed
+        flow.request_cancel()
+        result = await asyncio.wait_for(task, 1)
+        assert result.outcome == "cancelled"
+        assert lead.closed
+        states = [row["event"]["payload"]["phase"] for row in journal.events_for_run(manager.run_id)
+                  if row["event"]["kind"] == "orchestration_state"]
+        assert states == ["running", "idle", "running", "idle"]
+    finally:
+        flow.request_cancel()
+        await task
+        journal.close()
+
+
+async def _append(items, value):
+    items.append(value)
+
+
+async def test_operator_message_wakes_await_without_cancelling_children(tmp_path: Path):
+    messages = asyncio.Queue()
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def script(lead, _turn, _index):
+        child = await lead.control("dispatch_pentester", {"goal": "Check access"})
+        entered.set()
+        response = await lead.control("await_subagents", {"actor_ids": [child["actor_id"]],
+                                                           "timeout": 10})
+        assert response["status"] == "operator_message"
+        assert response["message"] == "Report progress"
+        worker = next(actor for actor in _Supervisor.instances if actor.actor_id == child["actor_id"])
+        assert not worker.cancelled and not worker.closed
+        gate.set()
+        await _settle(lead, child["actor_id"])
+        await lead.control("finalize", {"summary": "Done"})
+
+    manager, journal, _ = _setup(tmp_path, script, {"pentester-1": _Plan(wait_gate=gate)})
+    try:
+        flow = NativeOrchestratedFlow(manager, operator_messages=messages)
+        task = asyncio.create_task(flow.run("Investigate"))
+        await asyncio.wait_for(entered.wait(), 1)
+        await messages.put("Report progress")
+        result = await asyncio.wait_for(task, 1)
+        assert result.outcome == "no_candidates", result
+    finally:
+        journal.close()
+
+
+async def test_live_lead_candidate_independent_validator_and_dedup_dispatch(tmp_path: Path):
+    async def script(lead, turn_id, _index):
+        candidate_id = _candidate(lead, turn_id)
+        first = await lead.control("dispatch_validator", {"candidate_id": candidate_id})
+        duplicate = await lead.control("dispatch_validator", {"candidate_id": candidate_id})
+        assert first["actor_id"] == duplicate["actor_id"]
+        await _settle(lead, first["actor_id"])
+        records = await lead.control("list_findings")
+        record = records["findings"][0]
+        assert record["validation"]["verdict"] == "confirmed"
+        assert (await lead.control("read_finding", {"finding_id": record["id"]}))["id"] == record["id"]
+        await lead.control("finalize", {"summary": "One independently confirmed finding"})
+
+    manager, journal, engagement = _setup(tmp_path, script, {
         "finding-validator-1": _Plan(texts=(VALIDATION,)),
-    }, turn_budgets={"lead": 2, "pentester": 2, "finding_validator": 1})
+    })
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "candidates", result
+        assert result.records[0].validated_by == "finding-validator-1"
+        rows = journal.events_for_run(manager.run_id)
+        seal = next(row for row in rows if row["event"]["kind"] == "candidate_handoff")
+        verdict = next(row for row in rows if row["event"]["kind"] == "finding_verdict")
+        terminal = next(row for row in rows if row["event"]["kind"] == "actor_finished"
+                        and row["event"]["actor_id"] == "lead")
+        assert seal["position"] < verdict["position"] < terminal["position"]
+        assert seal["event"]["payload"]["reason"] == "lead_submitted"
+        assert len(FindingsStore(engagement / ".pentest" / "findings").all_records("confirmed")) == 1
+    finally:
+        journal.close()
+
+
+async def test_completed_pentester_candidate_can_be_validated_by_reference(tmp_path: Path):
+    async def script(lead, _turn, _index):
+        child = await lead.control("dispatch_pentester", {"goal": "Check orders"})
+        await _settle(lead, child["actor_id"])
+        report = await lead.control("read_subagent_result", {"actor_id": child["actor_id"]})
+        validator = await lead.control("dispatch_validator", {"candidate_id": report["candidate_ids"][0]})
+        await _settle(lead, validator["actor_id"])
+        await lead.control("finalize", {"summary": "Done"})
+
+    manager, journal, _ = _setup(tmp_path, script, {
+        "pentester-1": _Plan(candidates=1), "finding-validator-1": _Plan(texts=(VALIDATION,)),
+    })
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "candidates", result
+        assert result.records[0].submitted_by == "pentester-1"
+    finally:
+        journal.close()
+
+
+async def test_child_capacity_remains_available_with_persistent_lead(tmp_path: Path):
+    async def script(lead, _turn, _index):
+        children = [await lead.control("dispatch_pentester", {"goal": f"Task {index}"})
+                    for index in range(3)]
+        while len(_Supervisor.instances) < 2:
+            await asyncio.sleep(0)
+        assert manager.active_count == 2  # one lead, one checked child slot
+        await _settle(lead, *(child["actor_id"] for child in children))
+        await lead.control("finalize", {"summary": "Done"})
+
+    manager, journal, _ = _setup(tmp_path, script, max_concurrent=1)
+    try:
+        result = await NativeOrchestratedFlow(manager, max_pentesters=3).run("Investigate")
+        assert result.outcome == "no_candidates", result
+        assert len(result.pentesters) == 3
+    finally:
+        journal.close()
+
+
+async def test_finalize_pending_claim_and_explicit_remaining_stays_incomplete(tmp_path: Path):
+    async def script(lead, turn_id, _index):
+        _candidate(lead, turn_id)
+        response = await lead.control("finalize", {"summary": "Unfinished", "remaining": ["Check profile"]})
+        assert response["outcome"] == "incomplete"
+        assert "Check profile" in response["pending"]
+
+    manager, journal, _ = _setup(tmp_path, script)
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "incomplete"
+        assert any("no completed independent verdict" in goal for goal in result.remaining_goals)
+        assert result.records[0].validation is None
+    finally:
+        journal.close()
+
+
+async def test_finalize_with_active_children_reports_pending_work(tmp_path: Path):
+    async def script(lead, _turn, _index):
+        await lead.control("dispatch_pentester", {"goal": "Check access"})
+        response = await lead.control("finalize", {"summary": "Work remains"})
+        assert response["outcome"] == "incomplete"
+
+    manager, journal, _ = _setup(tmp_path, script)
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "incomplete"
+        assert any("still queued" in goal for goal in result.remaining_goals)
+        assert result.pentesters[0].coverage == "complete"
+    finally:
+        journal.close()
+
+
+async def test_empty_await_and_dispatch_budgets_are_bounded(tmp_path: Path):
+    async def script(lead, _turn, _index):
+        assert (await lead.control("await_subagents", {"actor_ids": []}))["status"] == "ready"
+        child = await lead.control("dispatch_pentester", {"goal": "Check access"}, request_id="dispatch-once")
+        repeat = await lead.control("dispatch_pentester", {"goal": "Check access"}, request_id="dispatch-once")
+        assert child == repeat
+        with pytest.raises(ValueError, match="reused"):
+            await lead.control("dispatch_pentester", {"goal": "Different"}, request_id="dispatch-once")
+        assert (await lead.control("dispatch_pentester", {"goal": "No budget"}))["status"] == "budget_exhausted"
+        await _settle(lead, child["actor_id"])
+        await lead.control("finalize", {"summary": "Done"})
+
+    manager, journal, _ = _setup(tmp_path, script)
     try:
         result = await NativeOrchestratedFlow(manager, max_pentesters=1).run("Investigate")
-        assert result.outcome == "candidates"
-        assert result.lead_status == "completed"
-        assert result.pentesters[0].status == "completed"
-        assert result.records[0].submitted_by == "pentester-1"
-        assert result.records[0].source_turn_id == "pentest-1-2"
-        assert result.records[0].validation is not None
-        assert [len(actor.prompts) for actor in _Supervisor.instances] == [2, 2, 1]
-        lead = _Supervisor.instances[0]
-        assert "Delegate early" in lead.prompts[0]
-        assert "blocking prerequisite" in lead.prompts[0]
-        assert "dispatch JSON now" in lead.prompts[1]
-        assert "lead turn 2 of 2" in lead.prompts[1]
-        assert CONTINUE_MARKER not in lead.prompts[1]
-        pentester = _Supervisor.instances[1]
-        assert "Complete the delegated test promptly" in pentester.prompts[0]
-        assert "concrete unfinished test" in pentester.prompts[0]
-        assert "pentester turn 2 of 2" in pentester.prompts[1]
-        assert CONTINUE_MARKER not in pentester.prompts[1]
-        assert all(actor.closed for actor in _Supervisor.instances)
+        assert result.outcome == "no_candidates", result
+        assert len(result.pentesters) == 1
     finally:
         journal.close()
 
 
-async def test_exhausted_lead_budget_does_not_parse_marker_as_dispatch_plan(tmp_path: Path):
-    manager, journal, _engagement = _manager(tmp_path, {
-        "lead": _Plan(turn_texts=((CONTINUE_MARKER,), (CONTINUE_MARKER,)),
-                      turn_candidates=(1, 0)),
-    }, turn_budgets={"lead": 2, "pentester": 1, "finding_validator": 1})
+async def test_roles_cannot_dispatch_or_forge_candidate_identifiers(tmp_path: Path):
+    async def worker_script(worker, _turn, _index):
+        assert worker.role == "pentester"
+        with pytest.raises(ValueError, match="original lead"):
+            await worker.control("dispatch_pentester", {"goal": "Unauthorized"})
+        assert "error" in await worker.control("custom_tool_delete", {"name": "tool"})
+        assert (await worker.control("memory_write", {"content": "Worker memory"}))["actor_id"] == worker.actor_id
+
+    async def script(lead, _turn, _index):
+        with pytest.raises(ValueError, match="unknown journaled"):
+            await lead.control("dispatch_validator", {"candidate_id": "forged"})
+        with pytest.raises(ValueError, match="unknown orchestration"):
+            await lead.control("dispatch_pentester", {"goal": "Check", "actor_id": "lead"})
+        child = await lead.control("dispatch_pentester", {"goal": "Check access"})
+        await _settle(lead, child["actor_id"])
+        assert (await lead.control("read_subagent_memory", {"actor_id": child["actor_id"]}))["content"] == "Worker memory"
+        await lead.control("finalize", {"summary": "Done"})
+
+    manager, journal, _ = _setup(tmp_path, script)
+    _ControlSupervisor.scripts["pentester-1"] = worker_script
     try:
         result = await NativeOrchestratedFlow(manager).run("Investigate")
-        assert result.outcome == "failed"
-        assert result.lead_status == "budget_exhausted"
-        assert len(result.records) == 1 and result.records[0].validation is None
-        assert len(_Supervisor.instances[0].prompts) == 2
+        assert result.outcome == "no_candidates", result
     finally:
         journal.close()
 
 
-async def test_lead_candidate_with_empty_dispatch_still_gets_finding_validator(tmp_path: Path):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(candidates=1, texts=(_plan(),)),
-        "finding-validator-1": _Plan(texts=(VALIDATION,)),
-    })
+async def test_all_roles_can_ask_operator_through_host_callback(tmp_path: Path):
+    questions = []
+
+    async def question(actor_id, args):
+        questions.append((actor_id, args))
+        return {"answer": "Use staging account"}
+
+    async def worker_script(worker, _turn, _index):
+        result = await worker.control("ask_user", {"question": "Which test account?"})
+        assert result["answer"] == "Use staging account"
+
+    async def script(lead, _turn, _index):
+        child = await lead.control("dispatch_pentester", {"goal": "Check access"})
+        await _settle(lead, child["actor_id"])
+        await lead.control("finalize", {"summary": "Done"})
+
+    manager, journal, _ = _setup(tmp_path, script)
+    _ControlSupervisor.scripts["pentester-1"] = worker_script
+    try:
+        result = await NativeOrchestratedFlow(manager, operator_question=question).run("Investigate")
+        assert result.outcome == "no_candidates", result
+        assert questions == [("pentester-1", {"question": "Which test account?"})]
+    finally:
+        journal.close()
+
+
+async def test_full_worker_result_pages_are_retained_even_invalid_report(tmp_path: Path):
+    text = "Full unstructured result " + "evidence " * 5_000
+
+    async def script(lead, _turn, _index):
+        child = await lead.control("dispatch_pentester", {"goal": "Check access"})
+        await _settle(lead, child["actor_id"])
+        pages = []
+        offset = 0
+        while offset is not None:
+            result = await lead.control("read_subagent_result", {"actor_id": child["actor_id"],
+                                                                 "offset": offset, "limit": 1_000})
+            pages.append(result["text"])
+            offset = result["next_offset"]
+        assert "".join(pages) == text
+        await lead.control("finalize", {"summary": "Incomplete coverage"})
+
+    manager, journal, _ = _setup(tmp_path, script, {"pentester-1": _Plan(texts=(text,))})
     try:
         result = await NativeOrchestratedFlow(manager).run("Investigate")
-        assert result.outcome == "candidates" and result.pentesters == ()
-        assert len(result.records) == len(result.attempts) == 1
-        assert result.records[0].submitted_by == "lead"
-        assert result.records[0].validation is not None
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("confirmed")) == 1
+        assert result.outcome == "incomplete"
+        assert "coverage report unavailable" in result.error
     finally:
         journal.close()
 
 
-async def test_lead_and_pentesters_submit_candidates_then_distinct_validators_commit(
-    tmp_path: Path,
-):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(candidates=1, texts=(_plan("Check order access", "Check profile"),)),
-        "pentester-1": _Plan(candidates=1, candidate_offset=1),
-        "pentester-2": _Plan(),
-        "finding-validator-1": _Plan(texts=(VALIDATION,)),
-        "finding-validator-2": _Plan(texts=(VALIDATION,)),
-    }, max_concurrent=2)
-    try:
-        result = await NativeOrchestratedFlow(manager, max_pentesters=2).run(
-            "Investigate order isolation"
-        )
-        assert result.outcome == "candidates" and result.lead_status == "completed"
-        assert [(turn.actor_id, turn.status) for turn in result.pentesters] == [
-            ("pentester-1", "completed"), ("pentester-2", "completed"),
-        ]
-        assert len(result.records) == len(result.attempts) == 2
-        assert {record.submitted_by for record in result.records} == {"lead", "pentester-1"}
-        assert all(record.validation is not None
-                   and record.validation.verdict == "confirmed" for record in result.records)
-        assert {attempt.outcome for attempt in result.attempts} == {"confirmed"}
-        assert all(record.validator_session_id != record.source_session_id
-                   for record in result.records)
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("confirmed")) == 2
-        assert all(actor.closed for actor in _Supervisor.instances)
-        assert manager.active_count == 0
-        assert "Delegated goal: Check order access" in next(
-            actor for actor in _Supervisor.instances if actor.actor_id == "pentester-1"
-        ).prompts[0]
-    finally:
-        journal.close()
+async def test_cancellation_joins_active_and_queued_children(tmp_path: Path):
+    gate = asyncio.Event()
+    entered = asyncio.Event()
 
+    async def script(lead, _turn, _index):
+        await lead.control("dispatch_pentester", {"goal": "First"})
+        await lead.control("dispatch_pentester", {"goal": "Queued"})
+        entered.set()
+        await lead.control("await_subagents", {"timeout": 10})
 
-async def _wait_until(predicate) -> None:
-    async def poll() -> None:
-        while not predicate():
-            await asyncio.sleep(0)
-
-    await asyncio.wait_for(poll(), 2)
-
-
-async def test_completed_lead_turn_validates_while_lead_continues(
-    tmp_path: Path, monkeypatch,
-):
-    next_turn_gate = asyncio.Event()
-    validator_gate = asyncio.Event()
-    manager, journal, _engagement = _manager(tmp_path, {
-        "lead": _Plan(turn_candidates=(1, 0),
-                      turn_texts=((CONTINUE_MARKER,), (_plan(),))),
-        "finding-validator-1": _Plan(texts=(VALIDATION,), wait_gate=validator_gate),
-    }, max_concurrent=2, turn_budgets={
-        "lead": 2, "pentester": 1, "finding_validator": 1,
-    })
-    original_wait = _Supervisor.wait_turn
-
-    async def pause_second_lead_turn(self, turn_id, *, timeout=30):
-        if self.actor_id == "lead" and turn_id == "lead-1-2":
-            await next_turn_gate.wait()
-        return await original_wait(self, turn_id, timeout=timeout)
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", pause_second_lead_turn)
-    task = asyncio.create_task(NativeOrchestratedFlow(manager).run("Investigate"))
-    try:
-        await _wait_until(lambda: any(
-            actor.actor_id == "finding-validator-1" and actor.wait_entered.is_set()
-            for actor in _Supervisor.instances
-        ))
-        assert len(next(actor for actor in _Supervisor.instances
-                        if actor.actor_id == "lead").prompts) == 2
-        assert manager.active_count == 2
-        validator_gate.set()
-        await _wait_until(lambda: any(
-            actor.actor_id == "finding-validator-1" and actor.closed
-            for actor in _Supervisor.instances
-        ))
-        next_turn_gate.set()
-        result = await asyncio.wait_for(task, 2)
-        assert result.outcome == "candidates"
-        assert result.attempts[0].outcome == "confirmed"
-        assert result.records[0].source_turn_id == "lead-1"
-        rows = journal.events_for_run(manager.run_id)
-        source_terminal = next(row["position"] for row in rows
-                               if row["event"]["kind"] == "actor_finished"
-                               and row["event"]["actor_id"] == "lead"
-                               and row["event"]["turn_id"] == "lead-1")
-        validator_terminal = next(row["position"] for row in rows
-                                  if row["event"]["kind"] == "actor_finished"
-                                  and row["event"]["actor_id"] == "finding-validator-1")
-        next_terminal = next(row["position"] for row in rows
-                             if row["event"]["kind"] == "actor_finished"
-                             and row["event"]["actor_id"] == "lead"
-                             and row["event"]["turn_id"] == "lead-1-2")
-        assert source_terminal < validator_terminal < next_terminal
-    finally:
-        next_turn_gate.set()
-        validator_gate.set()
-        await asyncio.wait_for(task, 2)
-        journal.close()
-
-
-async def test_completed_pentester_validates_while_peer_investigates(tmp_path: Path):
-    peer_gate = asyncio.Event()
-    validator_gate = asyncio.Event()
-    manager, journal, _engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
-        "pentester-1": _Plan(candidates=1),
-        "pentester-2": _Plan(wait_gate=peer_gate),
-        "finding-validator-1": _Plan(texts=(VALIDATION,), wait_gate=validator_gate),
-    }, max_concurrent=2)
-    task = asyncio.create_task(NativeOrchestratedFlow(manager, max_pentesters=2).run(
-        "Investigate",
-    ))
-    try:
-        await _wait_until(lambda: any(
-            actor.actor_id == "finding-validator-1" and actor.wait_entered.is_set()
-            for actor in _Supervisor.instances
-        ))
-        peer = next(actor for actor in _Supervisor.instances
-                    if actor.actor_id == "pentester-2")
-        assert peer.wait_entered.is_set() and not peer.closed
-        assert manager.active_count == 2
-        validator_gate.set()
-        await _wait_until(lambda: any(
-            actor.actor_id == "finding-validator-1" and actor.closed
-            for actor in _Supervisor.instances
-        ))
-        peer_gate.set()
-        result = await asyncio.wait_for(task, 2)
-        assert result.outcome == "candidates"
-        assert result.attempts[0].outcome == "confirmed"
-        rows = journal.events_for_run(manager.run_id)
-        validator_terminal = next(row["position"] for row in rows
-                                  if row["event"]["kind"] == "actor_finished"
-                                  and row["event"]["actor_id"] == "finding-validator-1")
-        peer_terminal = next(row["position"] for row in rows
-                             if row["event"]["kind"] == "actor_finished"
-                             and row["event"]["actor_id"] == "pentester-2")
-        assert validator_terminal < peer_terminal
-    finally:
-        peer_gate.set()
-        validator_gate.set()
-        await asyncio.wait_for(task, 2)
-        journal.close()
-
-
-async def test_queued_validators_do_not_start_after_cancel(
-    tmp_path: Path, monkeypatch,
-):
-    next_turn_gate = asyncio.Event()
-    validator_gate = asyncio.Event()
-    manager, journal, _engagement = _manager(tmp_path, {
-        "lead": _Plan(turn_candidates=(2, 0),
-                      turn_texts=((CONTINUE_MARKER,), (_plan(),))),
-        "finding-validator-1": _Plan(texts=(VALIDATION,), wait_gate=validator_gate),
-        "finding-validator-2": _Plan(texts=(VALIDATION,)),
-    }, max_concurrent=2, turn_budgets={
-        "lead": 2, "pentester": 1, "finding_validator": 1,
-    })
-    original_wait = _Supervisor.wait_turn
-
-    async def pause_second_lead_turn(self, turn_id, *, timeout=30):
-        if self.actor_id == "lead" and turn_id == "lead-1-2":
-            await next_turn_gate.wait()
-        return await original_wait(self, turn_id, timeout=timeout)
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", pause_second_lead_turn)
+    manager, journal, _ = _setup(tmp_path, script, {"pentester-1": _Plan(wait_gate=gate)})
     flow = NativeOrchestratedFlow(manager)
     task = asyncio.create_task(flow.run("Investigate"))
     try:
-        await _wait_until(lambda: any(
-            actor.actor_id == "finding-validator-1" and actor.wait_entered.is_set()
-            for actor in _Supervisor.instances
-        ))
-        assert not any(actor.actor_id == "finding-validator-2"
-                       for actor in _Supervisor.instances)
-        flow.request_cancel()
-        next_turn_gate.set()
-        result = await asyncio.wait_for(task, 2)
-        assert result.outcome == "cancelled"
-        assert not any(actor.actor_id == "finding-validator-2"
-                       for actor in _Supervisor.instances)
-        assert not any(row["event"]["kind"] == "finding_verdict"
-                       for row in journal.events_for_run(manager.run_id))
-        assert manager.active_count == 0
-    finally:
-        next_turn_gate.set()
-        validator_gate.set()
-        await asyncio.wait_for(task, 2)
-        journal.close()
-
-
-async def test_repeated_task_cancel_still_joins_validators_and_closes_actors(
-    tmp_path: Path, monkeypatch,
-):
-    next_turn_gate = asyncio.Event()
-    validator_gate = asyncio.Event()
-    close_started = asyncio.Event()
-    close_gate = asyncio.Event()
-    manager, journal, _engagement = _manager(tmp_path, {
-        "lead": _Plan(turn_candidates=(2, 0),
-                      turn_texts=((CONTINUE_MARKER,), (_plan(),))),
-        "finding-validator-1": _Plan(texts=(VALIDATION,), wait_gate=validator_gate),
-        "finding-validator-2": _Plan(texts=(VALIDATION,)),
-    }, max_concurrent=2, turn_budgets={
-        "lead": 2, "pentester": 1, "finding_validator": 1,
-    })
-    original_wait = _Supervisor.wait_turn
-    original_close = manager.close
-
-    async def pause_second_lead_turn(self, turn_id, *, timeout=30):
-        if self.actor_id == "lead" and turn_id == "lead-1-2":
-            await next_turn_gate.wait()
-        return await original_wait(self, turn_id, timeout=timeout)
-
-    async def pause_cleanup():
-        close_started.set()
-        await close_gate.wait()
-        await original_close()
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", pause_second_lead_turn)
-    monkeypatch.setattr(manager, "close", pause_cleanup)
-    task = asyncio.create_task(NativeOrchestratedFlow(manager).run("Investigate"))
-    try:
-        await _wait_until(lambda: any(
-            actor.actor_id == "finding-validator-1" and actor.wait_entered.is_set()
-            for actor in _Supervisor.instances
-        ))
-        task.cancel()
-        await asyncio.wait_for(close_started.wait(), 2)
-        task.cancel()
-        close_gate.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 2)
-        assert manager.active_count == 0
-        assert all(actor.closed for actor in _Supervisor.instances)
-        assert not any(actor.actor_id == "finding-validator-2"
-                       for actor in _Supervisor.instances)
-    finally:
-        next_turn_gate.set()
-        validator_gate.set()
-        close_gate.set()
-        if not task.done():
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        journal.close()
-
-
-async def test_failed_peer_does_not_cancel_earlier_completed_turn_validation(tmp_path: Path):
-    peer_gate = asyncio.Event()
-    validator_gate = asyncio.Event()
-    manager, journal, _engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
-        "pentester-1": _Plan(candidates=1),
-        "pentester-2": _Plan(status="failed", wait_gate=peer_gate),
-        "finding-validator-1": _Plan(texts=(VALIDATION,), wait_gate=validator_gate),
-    }, max_concurrent=2)
-    task = asyncio.create_task(NativeOrchestratedFlow(manager, max_pentesters=2).run(
-        "Investigate",
-    ))
-    try:
-        await _wait_until(lambda: any(
-            actor.actor_id == "finding-validator-1" and actor.wait_entered.is_set()
-            for actor in _Supervisor.instances
-        ))
-        peer_gate.set()
-        await _wait_until(lambda: any(
-            actor.actor_id == "pentester-2" and actor.closed
-            for actor in _Supervisor.instances
-        ))
-        validator_gate.set()
-        result = await asyncio.wait_for(task, 2)
-        assert result.outcome == "failed" and "pentester-2: failed" in result.error
-        assert len(result.attempts) == 1 and result.attempts[0].outcome == "confirmed"
-        assert result.records[0].validation is not None
-        assert manager.active_count == 0
-        assert all(actor.closed for actor in _Supervisor.instances)
-    finally:
-        peer_gate.set()
-        validator_gate.set()
-        await asyncio.wait_for(task, 2)
-        journal.close()
-
-
-async def test_peer_wait_timeout_seals_xss_and_rejects_post_cutoff_claim(
-    tmp_path: Path, monkeypatch,
-):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
-        "pentester-1": _Plan(),
-        "pentester-2": _Plan(),
-        "finding-validator-1": _Plan(texts=(VALIDATION,)),
-        "finding-validator-2": _Plan(texts=(VALIDATION,)),
-    }, max_concurrent=2)
-    original_wait = _Supervisor.wait_turn
-    original_close = _Supervisor.close
-
-    async def timeout_after_unfinished_claim(self, turn_id, *, timeout=30):
-        if self.actor_id == "pentester-1":
-            finding = Finding(
-                title="Login SQL injection", summary="Quoted input changed login query",
-                endpoint="/login", method="POST", cwe="CWE-89",
-                payload_shape="quote in username", evidence="Response changed with quote",
-            )
-            self._emit("candidate_finding", turn_id,
-                       {"finding": finding.model_dump(mode="json")}, 0)
-        if self.actor_id == "pentester-2":
-            finding = Finding(
-                title="Reflected search XSS", summary="Search reflected a marker",
-                endpoint="/search", method="GET", cwe="CWE-79",
-                payload_shape="search marker", evidence="Marker reflected in HTML",
-            )
-            self._emit("candidate_finding", turn_id,
-                       {"finding": finding.model_dump(mode="json")}, 0)
-            raise NativeSessionTimeout("pentester wait timed out")
-        return await original_wait(self, turn_id, timeout=timeout)
-
-    async def teardown_after_timeout(self):
-        if self.actor_id == "pentester-2":
-            late = Finding(
-                title="Late forged search claim", summary="Arrived during teardown",
-                endpoint="/late-search", method="GET", cwe="CWE-79",
-                payload_shape="late marker", evidence="After the timeout cutoff",
-            )
-            self._emit("candidate_finding", "pentest-2",
-                       {"finding": late.model_dump(mode="json")}, 99)
-            self._emit("actor_finished", "pentest-2",
-                       {"status": "cancelled", "command_id": self.command.command_id}, 1)
-        await original_close(self)
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", timeout_after_unfinished_claim)
-    monkeypatch.setattr(_Supervisor, "close", teardown_after_timeout)
-    try:
-        result = await NativeOrchestratedFlow(manager, max_pentesters=2).run("Investigate")
-        assert result.outcome == "candidates" and result.lead_status == "completed"
-        assert [(turn.actor_id, turn.status) for turn in result.pentesters] == [
-            ("pentester-1", "completed"), ("pentester-2", "timed_out"),
-        ]
-        assert "pentester-2: NativeTurnTimeout" in result.error
-        assert "timed out during wait" in result.error
-        assert len(result.records) == 3 and len(result.attempts) == 2
-        sql = next(record for record in result.records if record.finding.cwe == "CWE-89")
-        xss = next(record for record in result.records
-                   if record.finding.title == "Reflected search XSS")
-        late = next(record for record in result.records
-                    if record.finding.title == "Late forged search claim")
-        assert sql.validation is not None and xss.validation is not None
-        assert {attempt.outcome for attempt in result.attempts} == {"confirmed"}
-        assert late.validation is None
-        rows = journal.events_for_run(manager.run_id)
-        handoff = next(row for row in rows if row["event"]["kind"] == "candidate_handoff")
-        assert handoff["event"]["payload"]["reason"] == "pentester_timeout"
-        assert handoff["event"]["payload"]["candidate_event_ids"] == [xss.source_event_id]
-        late_position = next(row["position"] for row in rows
-                             if row["event"]["kind"] == "candidate_finding"
-                             and row["event"]["event_id"] == late.source_event_id)
-        assert handoff["event"]["payload"]["timeout_cutoff_position"] < late_position
-        validator_terminal = next(row["position"] for row in rows
-                                  if row["event"]["kind"] == "actor_finished"
-                                  and row["event"]["actor_id"] == xss.validated_by)
-        assert handoff["position"] < validator_terminal
-        with pytest.raises(NativeActorManagerError, match="completed manager actor turn"):
-            manager.commit_finding_verdict(
-                candidate_actor_id="pentester-2", candidate_event_id=late.source_event_id,
-                validator_actor_id=xss.validated_by,
-                validator_turn_id=xss.validator_turn_id,
-                validation=Validation.model_validate(json.loads(VALIDATION)["validation"]),
-            )
-        store = FindingsStore(engagement / ".pentest" / "findings")
-        assert len(store.all_records("confirmed")) == 2
-        assert len(store.all_records("pending")) == 1
-        assert manager.active_count == 0
-    finally:
-        journal.close()
-
-
-@pytest.mark.parametrize("unsafe_case", [
-    "operator_cancel", "pre_cutoff_terminal", "teardown_failure",
-])
-async def test_pentester_timeout_handoff_requires_safe_teardown_and_cutoff(
-    tmp_path: Path, monkeypatch, unsafe_case: str,
-):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
-        "pentester-1": _Plan(),
-        "pentester-2": _Plan(),
-    }, max_concurrent=2)
-    original_wait = _Supervisor.wait_turn
-    original_close = _Supervisor.close
-    flow = NativeOrchestratedFlow(manager, max_pentesters=2)
-
-    async def unsafe_wait(self, turn_id, *, timeout=30):
-        if self.actor_id != "pentester-2":
-            return await original_wait(self, turn_id, timeout=timeout)
-        finding = Finding(
-            title="Unfinished timeout claim", summary="Observed before timeout",
-            endpoint="/unfinished", method="GET", cwe="CWE-79",
-            payload_shape="marker", evidence="Response captured before timeout",
-        )
-        self._emit("candidate_finding", turn_id,
-                   {"finding": finding.model_dump(mode="json")}, 0)
-        if unsafe_case == "operator_cancel":
-            flow.request_cancel()
-        if unsafe_case == "pre_cutoff_terminal":
-            self._emit("actor_finished", turn_id,
-                       {"status": "completed", "command_id": self.command.command_id}, 0)
-        raise NativeSessionTimeout("pentester wait timed out")
-
-    async def unsafe_close(self):
-        if self.actor_id == "pentester-2" and unsafe_case == "teardown_failure":
-            raise RuntimeError("container removal failed")
-        await original_close(self)
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", unsafe_wait)
-    monkeypatch.setattr(_Supervisor, "close", unsafe_close)
-    try:
-        result = await flow.run("Investigate")
-        assert result.outcome == ("cancelled" if unsafe_case == "operator_cancel" else "failed")
-        assert len(result.records) == 1 and result.records[0].validation is None
-        assert result.attempts == ()
-        assert not any(row["event"]["kind"] == "candidate_handoff"
-                       for row in journal.events_for_run(manager.run_id))
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 1
-        if unsafe_case == "pre_cutoff_terminal":
-            assert "timeout handoff failed" in result.error
-        if unsafe_case == "teardown_failure":
-            assert "container removal failed" in result.error
-    finally:
-        journal.close()
-
-
-async def test_pentester_timeout_seals_later_category_before_validation_cap(
-    tmp_path: Path, monkeypatch,
-):
-    plans = {
-        "lead": _Plan(texts=(_plan("Check order", "Check search"),)),
-        "pentester-1": _Plan(),
-        "pentester-2": _Plan(),
-        **{f"finding-validator-{index}": _Plan(texts=(VALIDATION,))
-           for index in range(1, 7)},
-    }
-    manager, journal, _engagement = _manager(tmp_path, plans, max_concurrent=3)
-    original_wait = _Supervisor.wait_turn
-
-    async def timeout_after_eight_claims(self, turn_id, *, timeout=30):
-        if self.actor_id != "pentester-2":
-            return await original_wait(self, turn_id, timeout=timeout)
-        for index in range(8):
-            finding = Finding(
-                title=f"Candidate {index}", summary="Observed response difference",
-                endpoint=f"/route/{index}", method="GET",
-                cwe="CWE-79" if index == 7 else "CWE-89",
-                payload_shape=f"shape-{index}", evidence="Captured request and response",
-            )
-            self._emit("candidate_finding", turn_id,
-                       {"finding": finding.model_dump(mode="json")}, index)
-        raise NativeSessionTimeout("pentester wait timed out")
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", timeout_after_eight_claims)
-    try:
-        result = await NativeOrchestratedFlow(
-            manager, max_pentesters=2, max_validations=6,
-        ).run("Investigate")
-        assert result.outcome == "candidates"
-        assert result.pentesters[1].status == "timed_out"
-        assert len(result.records) == 8 and len(result.attempts) == 6
-        xss = next(record for record in result.records if record.finding.cwe == "CWE-79")
-        assert xss.validation is not None
-        handoff = next(row["event"] for row in journal.events_for_run(manager.run_id)
-                       if row["event"]["kind"] == "candidate_handoff")
-        assert len(handoff["payload"]["candidate_event_ids"]) == 8
-        assert xss.source_event_id in handoff["payload"]["candidate_event_ids"]
-    finally:
-        journal.close()
-
-
-async def test_peer_wait_timeout_without_completed_pentester_still_fails(
-    tmp_path: Path, monkeypatch,
-):
-    manager, journal, _engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("Check order"),)),
-        "pentester-1": _Plan(),
-    })
-    original_wait = _Supervisor.wait_turn
-
-    async def timeout_pentester(self, turn_id, *, timeout=30):
-        if self.actor_id == "pentester-1":
-            raise NativeSessionTimeout("pentester wait timed out")
-        return await original_wait(self, turn_id, timeout=timeout)
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", timeout_pentester)
-    try:
-        result = await NativeOrchestratedFlow(manager, max_pentesters=1).run("Investigate")
-        assert result.outcome == "failed"
-        assert result.pentesters[0].status == "timed_out"
-        assert "pentester-1: NativeTurnTimeout" in result.error
-    finally:
-        journal.close()
-
-
-async def test_peer_start_timeout_remains_a_hard_failure(tmp_path: Path, monkeypatch):
-    manager, journal, _engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("Check order", "Check profile"),)),
-        "pentester-1": _Plan(candidates=1),
-        "pentester-2": _Plan(),
-        "finding-validator-1": _Plan(texts=(VALIDATION,)),
-    }, max_concurrent=2)
-    original_start_turn = _Supervisor.start_turn
-
-    async def timeout_start(self, prompt, *, turn_id):
-        if self.actor_id == "pentester-2":
-            raise TimeoutError("turn start timed out")
-        return await original_start_turn(self, prompt, turn_id=turn_id)
-
-    monkeypatch.setattr(_Supervisor, "start_turn", timeout_start)
-    try:
-        result = await NativeOrchestratedFlow(manager, max_pentesters=2).run("Investigate")
-        assert result.outcome == "failed"
-        assert result.pentesters[1].status == "failed"
-        assert "pentester-2: NativeTurnTimeout" in result.error
-        assert "timed out during start" in result.error
-    finally:
-        journal.close()
-
-
-async def test_later_completed_turn_gets_reserved_validator_for_new_cwe(
-    tmp_path: Path, monkeypatch,
-):
-    plans = {
-        "lead": _Plan(turn_candidates=(6, 0),
-                      turn_texts=((CONTINUE_MARKER,), (_plan(),))),
-        **{f"finding-validator-{index}": _Plan(texts=(VALIDATION,))
-           for index in range(1, 7)},
-    }
-    manager, journal, _engagement = _manager(tmp_path, plans, max_concurrent=3,
-        turn_budgets={"lead": 2, "pentester": 1, "finding_validator": 1})
-    original_wait = _Supervisor.wait_turn
-
-    async def add_later_category(self, turn_id, *, timeout=30):
-        if self.actor_id == "lead" and turn_id == "lead-1-2":
-            finding = Finding(
-                title="Reflected search input", summary="Search response reflected a marker",
-                endpoint="/search", method="GET", cwe="CWE-79",
-                payload_shape="search marker", evidence="Marker reflected in HTML response",
-            )
-            self._emit("candidate_finding", turn_id,
-                       {"finding": finding.model_dump(mode="json")}, 0)
-        return await original_wait(self, turn_id, timeout=timeout)
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", add_later_category)
-    try:
-        result = await NativeOrchestratedFlow(manager, max_validations=6).run("Investigate")
-        assert result.outcome == "candidates"
-        assert len(result.records) == 7 and len(result.attempts) == 6
-        xss = next(record for record in result.records if record.finding.cwe == "CWE-79")
-        assert xss.source_turn_id == "lead-1-2"
-        assert xss.validation is not None
-        assert len([record for record in result.records if record.validation is None]) == 1
-    finally:
-        journal.close()
-
-
-async def test_failed_later_turn_drains_reserved_validations_from_completed_turn(
-    tmp_path: Path,
-):
-    plans = {
-        "lead": _Plan(turn_candidates=(6, 0),
-                      turn_texts=((CONTINUE_MARKER,), ()),
-                      turn_statuses=("completed", "failed")),
-        **{f"finding-validator-{index}": _Plan(texts=(VALIDATION,))
-           for index in range(1, 7)},
-    }
-    manager, journal, _engagement = _manager(tmp_path, plans, max_concurrent=3,
-        turn_budgets={"lead": 2, "pentester": 1, "finding_validator": 1})
-    try:
-        result = await NativeOrchestratedFlow(manager, max_validations=6).run("Investigate")
-        assert result.outcome == "failed" and result.lead_status == "failed"
-        assert len(result.records) == len(result.attempts) == 6
-        assert all(record.validation is not None for record in result.records)
-        assert manager.active_count == 0
-    finally:
-        journal.close()
-
-
-async def test_duplicate_across_lead_and_pentester_receives_one_validation(tmp_path: Path):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(candidates=1, texts=(_plan("Recheck this order"),)),
-        "pentester-1": _Plan(candidates=1),
-        "finding-validator-1": _Plan(texts=(VALIDATION,)),
-    })
-    try:
-        result = await NativeOrchestratedFlow(manager).run("Investigate")
-        assert result.outcome == "candidates"
-        assert len(result.records) == len(result.attempts) == 1
-        assert result.records[0].submitted_by == "lead"
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("confirmed")) == 1
-    finally:
-        journal.close()
-
-
-async def test_pentesters_run_with_bounded_concurrency_and_cancel_together(tmp_path: Path):
-    gates = (asyncio.Event(), asyncio.Event())
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("One", "Two"),)),
-        "pentester-1": _Plan(candidates=1, wait_gate=gates[0]),
-        "pentester-2": _Plan(candidates=1, candidate_offset=1, wait_gate=gates[1]),
-    }, max_concurrent=2)
-    try:
-        flow = NativeOrchestratedFlow(manager, max_pentesters=2)
-        task = asyncio.create_task(flow.run("Investigate"))
-        while len(_Supervisor.instances) < 3:
+        await asyncio.wait_for(entered.wait(), 1)
+        while len(_Supervisor.instances) < 2:
             await asyncio.sleep(0)
-        pentesters = [actor for actor in _Supervisor.instances
-                      if actor.actor_id.startswith("pentester-")]
-        await asyncio.gather(*(actor.wait_entered.wait() for actor in pentesters))
-        assert manager.active_count == 2
         flow.request_cancel()
-        result = await asyncio.wait_for(task, 2)
+        result = await asyncio.wait_for(task, 1)
         assert result.outcome == "cancelled"
-        assert all(actor.cancelled and actor.closed for actor in pentesters)
-        assert result.records == ()
-        assert FindingsStore(engagement / ".pentest" / "findings").all_records() == []
+        assert all(actor.closed for actor in _Supervisor.instances)
+        assert not any(actor.actor_id == "pentester-2" for actor in _Supervisor.instances)
         assert manager.active_count == 0
     finally:
+        flow.request_cancel()
+        await task
         journal.close()
 
 
-async def test_invalid_lead_dispatch_plan_preserves_pending_candidate(tmp_path: Path):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(candidates=1, texts=(_plan(), "I found a vulnerability")),
+async def test_failed_worker_claim_is_sealed_and_validator_can_use_it(tmp_path: Path):
+    async def script(lead, _turn, _index):
+        child = await lead.control("dispatch_pentester", {"goal": "Check access"})
+        await _settle(lead, child["actor_id"])
+        report = await lead.control("read_subagent_result", {"actor_id": child["actor_id"]})
+        validator = await lead.control("dispatch_validator", {"candidate_id": report["candidate_ids"][0]})
+        await _settle(lead, validator["actor_id"])
+        await lead.control("finalize", {"summary": "Partial work with confirmed finding"})
+
+    manager, journal, _ = _setup(tmp_path, script, {
+        "pentester-1": _Plan(candidates=1, status="failed", runtime_error="Provider failed"),
+        "finding-validator-1": _Plan(texts=(VALIDATION,)),
     })
     try:
         result = await NativeOrchestratedFlow(manager).run("Investigate")
-        assert result.outcome == "failed" and "dispatch plan" in result.error
-        assert len(result.records) == 1 and result.records[0].validation is None
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 1
-        assert len(result.attempts) == 1 and result.attempts[0].outcome == "unvalidated"
-        assert [actor.actor_id for actor in _Supervisor.instances] == [
-            "lead", "finding-validator-1",
-        ]
+        assert result.outcome == "incomplete", result
+        assert result.records[0].validation.verdict == "confirmed"
+        assert "Provider failed" in result.error
+        assert any(row["event"]["kind"] == "candidate_handoff"
+                   and row["event"]["payload"]["reason"] == "pentester_failed"
+                   for row in journal.events_for_run(manager.run_id))
     finally:
         journal.close()
 
 
-async def test_lead_timeout_seals_acknowledged_candidate_after_teardown_then_validates(
-    tmp_path: Path, monkeypatch,
-):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(), "finding-validator-1": _Plan(texts=(VALIDATION,)),
+async def test_timed_out_worker_seals_only_pre_cutoff_claim(tmp_path: Path):
+    async def stalled(worker, turn_id, _index):
+        _candidate(worker, turn_id)
+        raise NativeSessionTimeout("Worker stalled")
+
+    async def script(lead, _turn, _index):
+        child = await lead.control("dispatch_pentester", {"goal": "Check access"})
+        await _settle(lead, child["actor_id"])
+        record = (await lead.control("list_findings"))["findings"][0]
+        validator = await lead.control("dispatch_validator", {"candidate_id": record["id"]})
+        await _settle(lead, validator["actor_id"])
+        await lead.control("finalize", {"summary": "Partial work"})
+
+    manager, journal, _ = _setup(tmp_path, script, {"finding-validator-1": _Plan(texts=(VALIDATION,))})
+    _ControlSupervisor.scripts["pentester-1"] = stalled
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "incomplete", result
+        assert result.pentesters[0].status == "timed_out"
+        assert result.records[0].validation.verdict == "confirmed"
+        assert any(row["event"]["kind"] == "candidate_handoff"
+                   and row["event"]["payload"]["reason"] == "pentester_timeout"
+                   for row in journal.events_for_run(manager.run_id))
+    finally:
+        journal.close()
+
+
+async def test_lead_explicitly_retries_unvalidated_and_pending_verdicts(tmp_path: Path):
+    pending = json.dumps({"validation": {"verdict": "pending", "rationale": "Need another account",
+                                          "reproducer": "Compare accounts"}})
+
+    async def script(lead, turn_id, _index):
+        candidate = _candidate(lead, turn_id)
+        for index in range(3):
+            child = await lead.control("dispatch_validator", {"candidate_id": candidate})
+            assert child["actor_id"] == f"finding-validator-{index + 1}"
+            await _settle(lead, child["actor_id"])
+        await lead.control("finalize", {"summary": "Confirmed after independent retry"})
+
+    manager, journal, _ = _setup(tmp_path, script, {
+        "finding-validator-1": _Plan(texts=("No verdict",)),
+        "finding-validator-2": _Plan(texts=(pending,)),
+        "finding-validator-3": _Plan(texts=(VALIDATION,)),
     })
-    original_wait = _Supervisor.wait_turn
-    original_start = _Supervisor.start
-    original_close = _Supervisor.close
+    try:
+        result = await NativeOrchestratedFlow(manager, max_validations=3).run("Investigate")
+        assert result.records[0].validation.verdict == "confirmed", result
+        assert [attempt.outcome for attempt in result.attempts] == ["unvalidated", "pending", "confirmed"]
+        verdicts = [row for row in journal.events_for_run(manager.run_id)
+                    if row["event"]["kind"] == "finding_verdict"]
+        assert len(verdicts) == 1
+        assert verdicts[0]["event"]["payload"]["validator_actor_id"] == "finding-validator-3"
+    finally:
+        journal.close()
 
-    async def validator_starts_after_lead_closes(self, *, timeout=30):
-        if self.actor_id == "finding-validator-1":
-            assert _Supervisor.instances[0].closed
-        await original_start(self, timeout=timeout)
 
-    async def stall_after_candidate(self, turn_id, *, timeout=30):
-        if self.actor_id != "lead":
-            return await original_wait(self, turn_id, timeout=timeout)
-        for index in range(2):
-            finding = Finding(title=f"Pending evidence {index}",
-                              summary="Observed before stall",
-                              endpoint=f"GET /orders/{1041 + index}",
-                              payload_shape=f"order-{index}", evidence="Read response")
-            self._emit("candidate_finding", turn_id,
-                       {"finding": finding.model_dump(mode="json")}, index)
-        unrelated = Finding(title="Wrong turn", summary="Unbound candidate",
-                            endpoint="GET /orders/unrelated", payload_shape="wrong-turn",
-                            evidence="Should stay pending")
-        self._emit("candidate_finding", "unrelated-turn",
-                   {"finding": unrelated.model_dump(mode="json")}, 0)
-        raise NativeSessionTimeout("timed out waiting for actor_finished")
+async def test_pending_validator_is_committed_once_at_finalize(tmp_path: Path):
+    pending = json.dumps({"validation": {"verdict": "pending", "rationale": "No second account",
+                                          "reproducer": "Compare accounts"}})
 
-    async def teardown_after_timeout(self):
-        if self.actor_id == "lead":
-            late = Finding(title="Late candidate", summary="Arrived during teardown",
-                           endpoint="GET /orders/late", payload_shape="late",
-                           evidence="Untrusted after timeout")
-            self._emit("candidate_finding", "lead-1",
-                       {"finding": late.model_dump(mode="json")}, 99)
-            self._emit("actor_finished", "lead-1",
-                       {"status": "cancelled", "command_id": self.command.command_id}, 1)
-        await original_close(self)
+    async def script(lead, turn_id, _index):
+        child = await lead.control("dispatch_validator", {"candidate_id": _candidate(lead, turn_id)})
+        await _settle(lead, child["actor_id"])
+        assert (await lead.control("dispatch_validator", {"candidate_id": child["goal"]}))["status"] == "budget_exhausted"
+        response = await lead.control("finalize", {"summary": "Unable to validate"})
+        assert response["outcome"] == "incomplete"
 
-    monkeypatch.setattr(_Supervisor, "wait_turn", stall_after_candidate)
-    monkeypatch.setattr(_Supervisor, "start", validator_starts_after_lead_closes)
-    monkeypatch.setattr(_Supervisor, "close", teardown_after_timeout)
+    manager, journal, _ = _setup(tmp_path, script, {"finding-validator-1": _Plan(texts=(pending,))})
     try:
         result = await NativeOrchestratedFlow(manager, max_validations=1).run("Investigate")
-        assert result.outcome == "failed" and "TimeoutError" in result.error
-        assert result.lead_status == "timed_out"
-        assert len(result.records) == 4 and len(result.attempts) == 1
-        assert result.records[0].validation is not None
-        assert all(record.validation is None for record in result.records[1:])
-        assert result.attempts[0].outcome == "confirmed"
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("confirmed")) == 1
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 3
-        rows = journal.events_for_run(manager.run_id)
-        positions = {row["event"]["kind"]: row["position"] for row in rows
-                     if row["event"]["kind"] in {
-                         "candidate_finding", "candidate_handoff", "finding_verdict",
-                     }}
-        validator_terminal = next(row["position"] for row in rows
-                                  if row["event"]["kind"] == "actor_finished"
-                                  and row["event"]["actor_id"] == "finding-validator-1")
-        assert (positions["candidate_finding"] < positions["candidate_handoff"]
-                < validator_terminal < positions["finding_verdict"])
-        handoff = next(row["event"] for row in rows
-                       if row["event"]["kind"] == "candidate_handoff")
-        assert handoff["origin"] == "supervisor"
-        assert handoff["payload"]["candidate_event_ids"] == [
-            record.source_event_id for record in result.records[:2]
-        ]
-        late_position = next(row["position"] for row in rows
-                             if row["event"]["kind"] == "candidate_finding"
-                             and row["event"]["event_id"]
-                                 == result.records[-1].source_event_id)
-        assert handoff["payload"]["timeout_cutoff_position"] < late_position
-        assert _Supervisor.instances[0].closed and manager.active_count == 0
+        assert result.outcome == "incomplete", result
+        assert result.records[0].validation.verdict == "pending"
+        assert any("No second account" in item for item in result.remaining_goals)
     finally:
         journal.close()
 
 
-async def test_timeout_handoff_keeps_later_candidate_category_for_selection(
-    tmp_path: Path, monkeypatch,
-):
-    plans = {
-        "lead": _Plan(),
-        **{f"finding-validator-{index}": _Plan(texts=(VALIDATION,))
-           for index in range(1, 7)},
-    }
-    manager, journal, _engagement = _manager(tmp_path, plans, max_concurrent=3)
-    original_wait = _Supervisor.wait_turn
+async def test_failed_child_start_surfaces_error_and_preserves_lead_session(tmp_path: Path):
+    async def script(lead, _turn, _index):
+        child = await lead.control("dispatch_pentester", {"goal": "Check access"})
+        await _settle(lead, child["actor_id"])
+        report = await lead.control("read_subagent_result", {"actor_id": child["actor_id"]})
+        assert "total limit" in report["error"]
+        await lead.control("finalize", {"summary": "Budget prevented investigation"})
 
-    async def timeout_after_eight_candidates(self, turn_id, *, timeout=30):
-        if self.actor_id != "lead":
-            return await original_wait(self, turn_id, timeout=timeout)
-        for index in range(8):
-            finding = Finding(
-                title=f"Candidate {index}", summary="Observed response difference",
-                endpoint=f"/route/{index}", method="GET",
-                cwe="CWE-79" if index == 7 else "CWE-639",
-                payload_shape=f"shape-{index}", evidence="Captured request and response",
-            )
-            self._emit("candidate_finding", turn_id,
-                       {"finding": finding.model_dump(mode="json")}, index)
-        raise NativeSessionTimeout("lead timed out after candidate submissions")
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", timeout_after_eight_candidates)
+    manager, journal, _ = _setup(tmp_path, script, max_total_actors=1)
     try:
-        result = await NativeOrchestratedFlow(manager, max_validations=6).run("Investigate")
-        assert result.outcome == "failed" and result.lead_status == "timed_out"
-        assert len(result.records) == 8 and len(result.attempts) == 6
-        xss = next(record for record in result.records if record.finding.cwe == "CWE-79")
-        assert xss.validation is not None
-        handoff = next(row["event"] for row in journal.events_for_run(manager.run_id)
-                       if row["event"]["kind"] == "candidate_handoff")
-        assert len(handoff["payload"]["candidate_event_ids"]) == 8
-        assert xss.source_event_id in handoff["payload"]["candidate_event_ids"]
-        assert manager.active_count == 0
-    finally:
-        journal.close()
-
-
-async def test_lead_timeout_after_operator_cancel_does_not_handoff_or_validate(
-    tmp_path: Path, monkeypatch,
-):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(), "finding-validator-1": _Plan(texts=(VALIDATION,)),
-    })
-    flow = NativeOrchestratedFlow(manager)
-
-    async def cancel_and_stall(self, turn_id, *, timeout=30):
-        finding = Finding(title="Pending evidence", summary="Observed before cancel",
-                          endpoint="GET /orders/1041", evidence="Read response")
-        self._emit("candidate_finding", turn_id,
-                   {"finding": finding.model_dump(mode="json")}, 0)
-        flow.request_cancel()
-        raise TimeoutError("operator cancelled while lead was stalled")
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", cancel_and_stall)
-    try:
-        result = await flow.run("Investigate")
-        assert result.outcome == "cancelled" and result.attempts == ()
-        assert len(result.records) == 1 and result.records[0].validation is None
-        assert not any(row["event"]["kind"] == "candidate_handoff"
-                       for row in journal.events_for_run(manager.run_id))
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "incomplete", result
+        assert "total limit" in result.error
         assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 1
+        assert any(row["event"]["kind"] == "subagent_state"
+                   and row["event"]["payload"]["status"] == "failed"
+                   for row in journal.events_for_run(manager.run_id))
     finally:
         journal.close()
 
 
-async def test_failed_lead_turn_keeps_candidate_pending_without_timeout_handoff(
-    tmp_path: Path,
-):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(candidates=1, status="failed"),
-        "finding-validator-1": _Plan(texts=(VALIDATION,)),
-    })
-    try:
-        result = await NativeOrchestratedFlow(manager).run("Investigate")
-        assert result.outcome == "failed" and result.attempts == ()
-        assert len(result.records) == 1 and result.records[0].validation is None
-        assert not any(row["event"]["kind"] == "candidate_handoff"
-                       for row in journal.events_for_run(manager.run_id))
-        assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 1
-    finally:
-        journal.close()
+async def test_no_fixed_plan_or_replacement_actors_on_lead_budget_exhaustion(tmp_path: Path):
+    async def script(_lead, _turn, _index):
+        pass
 
-
-async def test_lead_timeout_with_failed_teardown_cannot_start_validator(
-    tmp_path: Path, monkeypatch,
-):
-    manager, journal, _engagement = _manager(tmp_path, {
-        "lead": _Plan(), "finding-validator-1": _Plan(texts=(VALIDATION,)),
-    })
-
-    async def stall(self, turn_id, *, timeout=30):
-        finding = Finding(title="Pending evidence", summary="Observed before stall",
-                          endpoint="GET /orders/1041", evidence="Read response")
-        self._emit("candidate_finding", turn_id,
-                   {"finding": finding.model_dump(mode="json")}, 0)
-        raise TimeoutError("lead stalled")
-
-    async def failed_close(self):
-        raise RuntimeError("container removal failed")
-
-    monkeypatch.setattr(_Supervisor, "wait_turn", stall)
-    monkeypatch.setattr(_Supervisor, "close", failed_close)
-    try:
-        result = await NativeOrchestratedFlow(manager).run("Investigate")
-        assert result.outcome == "failed"
-        assert "container removal failed" in result.error
-        assert result.attempts == ()
-        assert not any(row["event"]["kind"] == "candidate_handoff"
-                       for row in journal.events_for_run(manager.run_id))
-        assert [actor.actor_id for actor in _Supervisor.instances] == ["lead"]
-    finally:
-        journal.close()
-
-
-async def test_failed_pentester_candidate_remains_pending_without_verdict(tmp_path: Path):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("Check order"),)),
-        "pentester-1": _Plan(candidates=1, status="failed"),
-    })
-    try:
-        result = await NativeOrchestratedFlow(manager).run("Investigate")
-        assert result.outcome == "failed" and "pentester-1: failed" in result.error
-        assert len(result.records) == 1 and result.records[0].validation is None
-        assert result.attempts == ()
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 1
-        assert manager.active_count == 0
-    finally:
-        journal.close()
-
-
-async def test_one_failed_pentester_does_not_discard_peer_candidate(tmp_path: Path):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("Check order", "Check another order"),)),
-        "pentester-1": _Plan(candidates=1, status="failed"),
-        "pentester-2": _Plan(candidates=1, candidate_offset=1),
-    }, max_concurrent=2)
-    try:
-        result = await NativeOrchestratedFlow(manager, max_pentesters=2).run("Investigate")
-        assert result.outcome == "failed" and "pentester-1: failed" in result.error
-        assert [(turn.actor_id, turn.status) for turn in result.pentesters] == [
-            ("pentester-1", "failed"), ("pentester-2", "completed"),
-        ]
-        assert len(result.records) == 2
-        assert {record.submitted_by for record in result.records} == {
-            "pentester-1", "pentester-2",
-        }
-        assert all(record.validation is None for record in result.records)
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 2
-        assert all(actor.closed for actor in _Supervisor.instances)
-    finally:
-        journal.close()
-
-
-async def test_total_actor_limit_leaves_pentester_candidate_pending(tmp_path: Path):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("Check order"),)),
-        "pentester-1": _Plan(candidates=1),
-    }, max_total_actors=2)
-    try:
-        result = await NativeOrchestratedFlow(manager).run("Investigate")
-        assert result.outcome == "failed" and "total limit" in result.error
-        assert len(result.records) == 1 and result.records[0].validation is None
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 1
-        assert all(actor.closed for actor in _Supervisor.instances)
-    finally:
-        journal.close()
-
-
-async def test_validation_limit_leaves_second_actor_candidate_pending(tmp_path: Path):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(candidates=1, texts=(_plan("Check another order"),)),
-        "pentester-1": _Plan(candidates=1, candidate_offset=1),
-        "finding-validator-1": _Plan(texts=(VALIDATION,)),
-    })
-    try:
-        result = await NativeOrchestratedFlow(
-            manager, max_pentesters=1, max_validations=1,
-        ).run("Investigate")
-        assert result.outcome == "candidates"
-        assert len(result.records) == 2 and len(result.attempts) == 1
-        store = FindingsStore(engagement / ".pentest" / "findings")
-        assert len(store.all_records("confirmed")) == 1
-        assert len(store.all_records("pending")) == 1
-    finally:
-        journal.close()
-
-
-async def test_malformed_finding_validator_output_keeps_pentester_pending(tmp_path: Path):
-    manager, journal, engagement = _manager(tmp_path, {
-        "lead": _Plan(texts=(_plan("Check another order"),)),
-        "pentester-1": _Plan(candidates=1),
-        "finding-validator-1": _Plan(texts=("I can confirm it",)),
-    })
-    try:
-        result = await NativeOrchestratedFlow(manager).run("Investigate")
-        assert result.outcome == "candidates"
-        assert len(result.records) == len(result.attempts) == 1
-        assert result.records[0].validation is None
-        assert result.attempts[0].outcome == "unvalidated"
-        assert len(FindingsStore(engagement / ".pentest" / "findings")
-                   .all_records("pending")) == 1
-    finally:
-        journal.close()
-
-
-def test_dispatch_parser_rejects_prose_extras_duplicates_and_budget():
-    assert parse_native_dispatch_plan(_plan("A", " B "), max_pentesters=2) == ("A", "B")
-    assert parse_native_dispatch_plan(
-        '{"pentester_goals":[{"goal":" A "},"B"]}', max_pentesters=2,
-    ) == ("A", "B")
-    assert parse_native_dispatch_plan(
-        '{"pentester_goals":[{"name":"Input","goal":" A "}]}', max_pentesters=1,
-    ) == ("A",)
-    assert parse_native_dispatch_plan(
-        '{"pentester_goals":[{"name":"Input","routes":["/search","/ping"],'
-        '"goal":"Test both inputs."}]}', max_pentesters=1,
-    ) == ("Test both inputs. Assigned routes: /search, /ping",)
-    for invalid in (
-        "Let me delegate: " + _plan("A"),
-        '{"pentester_goals":[],"pentester_goals":["A"]}',
-        '{"pentester_goals":[],"finding":{"verdict":"confirmed"}}',
-        _plan("A", "B"),
-        _plan("A", " a "),
-        '{"pentester_goals":"A"}',
-        '{"pentester_goals":[{"goal":"A","finding":"confirmed"}]}',
-        '{"pentester_goals":[{"name":5,"goal":"A"}]}',
-        '{"pentester_goals":[{"name":"A","goal":"B","finding":"confirmed"}]}',
-        '{"pentester_goals":[{"routes":["/a","/b","/c","/d"],"goal":"A"}]}',
-        '{"pentester_goals":[{"routes":[5],"goal":"A"}]}',
-        '{"pentester_goals":[{"goal":"A","goal":"B"}]}',
-        _plan(""),
-        _plan("line one\nline two"),
-        '{"pentester_goals":' + '9' * 5000 + '}',
-        "\ud800",
-    ):
-        with pytest.raises(NativeDispatchPlanError):
-            parse_native_dispatch_plan(invalid, max_pentesters=1)
-    with pytest.raises(NativeDispatchPlanError, match="duplicate"):
-        parse_native_dispatch_plan(_plan("A", " a "), max_pentesters=2)
-
-
-async def test_orchestrated_flow_is_one_shot(tmp_path: Path):
-    manager, journal, _engagement = _manager(
-        tmp_path, {"lead": _Plan(texts=(_plan(),))},
-    )
+    manager, journal, _ = _setup(tmp_path, script, lead_turns=2)
     try:
         flow = NativeOrchestratedFlow(manager)
-        assert (await flow.run("Investigate")).outcome == "no_candidates"
+        result = await flow.run("Investigate")
+        assert result.outcome == "incomplete"
+        assert "lead turn budget" in result.error
+        assert len(_Supervisor.instances) == 1
+        assert len(_Supervisor.instances[0].prompts) == 2
+        assert "pentester_goals" not in _Supervisor.instances[0].prompts[0]
         with pytest.raises(RuntimeError, match="one-shot"):
-            await flow.run("Investigate again")
+            await flow.run("Again")
+    finally:
+        journal.close()
+
+
+async def test_late_failed_worker_candidate_cannot_use_preterminal_seal(tmp_path: Path, monkeypatch):
+    original = _ControlSupervisor.wait_turn
+
+    async def append_late(self, turn_id, *, timeout=30):
+        terminal = await original(self, turn_id, timeout=timeout)
+        if self.actor_id == "pentester-1":
+            _candidate(self, turn_id, index=99)
+        return terminal
+
+    monkeypatch.setattr(_ControlSupervisor, "wait_turn", append_late)
+
+    async def script(lead, _turn, _index):
+        child = await lead.control("dispatch_pentester", {"goal": "Check access"})
+        await _settle(lead, child["actor_id"])
+        records = (await lead.control("list_findings"))["findings"]
+        late = next(record for record in records if record["finding"]["title"] == "Observed access 99")
+        with pytest.raises(NativeActorManagerError, match="active turn or sealed handoff"):
+            await lead.control("dispatch_validator", {"candidate_id": late["id"]})
+        early = next(record for record in records if record is not late)
+        validator = await lead.control("dispatch_validator", {"candidate_id": early["id"]})
+        await _settle(lead, validator["actor_id"])
+        await lead.control("finalize", {"summary": "Incomplete source turn"})
+
+    manager, journal, _ = _setup(tmp_path, script, {
+        "pentester-1": _Plan(candidates=1, status="failed"),
+        "finding-validator-1": _Plan(texts=(VALIDATION,)),
+    })
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "incomplete", result
+        assert len(result.records) == 2
+        assert sum(record.validation is not None for record in result.records) == 1
+        seal = next(row["event"] for row in journal.events_for_run(manager.run_id)
+                    if row["event"]["kind"] == "candidate_handoff")
+        assert len(seal["payload"]["candidate_event_ids"]) == 1
+    finally:
+        journal.close()
+
+
+async def test_lead_wait_timeout_seals_acknowledged_claim_and_reports_failure(tmp_path: Path):
+    async def script(lead, turn_id, _index):
+        _candidate(lead, turn_id)
+        raise NativeSessionTimeout("Lead stalled")
+
+    manager, journal, _ = _setup(tmp_path, script)
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "failed", result
+        assert result.lead_status == "timed_out"
+        assert result.records[0].validation is None
+        assert len(_Supervisor.instances) == 1
+        assert _Supervisor.instances[0].closed
+        seal = next(row["event"] for row in journal.events_for_run(manager.run_id)
+                    if row["event"]["kind"] == "candidate_handoff")
+        assert seal["payload"]["reason"] == "lead_timeout"
+    finally:
+        journal.close()
+
+
+async def test_cleanup_failure_is_hard_failure_without_leaking_peer_tasks(tmp_path: Path, monkeypatch):
+    original_close = _ControlSupervisor.close
+
+    async def failed_close(self):
+        if self.actor_id == "pentester-1":
+            raise RuntimeError("Container removal failed")
+        await original_close(self)
+
+    monkeypatch.setattr(_ControlSupervisor, "close", failed_close)
+
+    async def script(lead, _turn, _index):
+        first = await lead.control("dispatch_pentester", {"goal": "First"})
+        second = await lead.control("dispatch_pentester", {"goal": "Second"})
+        await _settle(lead, first["actor_id"], second["actor_id"])
+        await lead.control("finalize", {"summary": "Failed cleanup"})
+
+    manager, journal, _ = _setup(tmp_path, script, max_concurrent=2)
+    try:
+        flow = NativeOrchestratedFlow(manager)
+        result = await flow.run("Investigate")
+        assert result.outcome == "failed", result
+        assert "cleanup failed" in result.error
+        assert next(actor for actor in _Supervisor.instances if actor.actor_id == "lead").closed
+        assert next(actor for actor in _Supervisor.instances if actor.actor_id == "pentester-2").closed
+        assert all(item.task.done() for item in flow._subagents.values())
+    finally:
+        # Restore only after the failure was surfaced, then release the fixture.
+        monkeypatch.setattr(_ControlSupervisor, "close", original_close)
+        await manager.close()
+        journal.close()
+
+
+
+async def test_default_await_waits_for_active_work_after_prior_worker_completed(tmp_path: Path):
+    messages = asyncio.Queue()
+    gate = asyncio.Event()
+
+    async def script(lead, _turn, _index):
+        completed = await lead.control("dispatch_pentester", {"goal": "First task"})
+        await _settle(lead, completed["actor_id"])
+        active = await lead.control("dispatch_pentester", {"goal": "Second task"})
+        while len(_Supervisor.instances) < 3:
+            await asyncio.sleep(0)
+        await messages.put("Progress question")
+        result = await lead.control("await_subagents")
+        assert result["status"] == "operator_message"
+        assert result["subagents"][0]["actor_id"] == active["actor_id"]
+        gate.set()
+        await _settle(lead, active["actor_id"])
+        await lead.control("finalize", {"summary": "Done"})
+
+    manager, journal, _ = _setup(tmp_path, script, {"pentester-2": _Plan(wait_gate=gate)})
+    try:
+        result = await NativeOrchestratedFlow(manager, operator_messages=messages).run("Investigate")
+        assert result.outcome == "no_candidates", result
+    finally:
+        journal.close()
+
+
+async def test_persistent_goal_followup_can_validate_same_pending_candidate(tmp_path: Path):
+    pending = json.dumps({"validation": {
+        "verdict": "pending", "rationale": "Need another account",
+        "reproducer": "Compare accounts",
+    }})
+    messages = asyncio.Queue()
+    first_idle = asyncio.Event()
+    second_idle = asyncio.Event()
+    candidate_ids = []
+    replies = []
+
+    async def reply(text):
+        replies.append(text)
+        (first_idle if len(replies) == 1 else second_idle).set()
+
+    async def script(lead, turn_id, index):
+        if index == 0:
+            candidate_ids.append(_candidate(lead, turn_id))
+        else:
+            assert "second account is available" in lead.prompts[-1]
+        child = await lead.control("dispatch_validator", {"candidate_id": candidate_ids[0]})
+        assert child["actor_id"] == f"finding-validator-{index + 1}"
+        await _settle(lead, child["actor_id"])
+        if index == 0:
+            report = await lead.control("read_subagent_result", {"actor_id": child["actor_id"]})
+            assert "Need another account" in report["text"]
+        else:
+            settled = await lead.control("dispatch_validator", {"candidate_id": candidate_ids[0]})
+            assert settled["status"] == "settled" and settled["verdict"] == "confirmed"
+        response = await lead.control("finalize", {"summary": "Current goal complete"})
+        assert response["outcome"] == ("incomplete" if index == 0 else "candidates")
+
+    manager, journal, _ = _setup(tmp_path, script, {
+        "finding-validator-1": _Plan(texts=(pending,)),
+        "finding-validator-2": _Plan(texts=(VALIDATION,)),
+    })
+    flow = NativeOrchestratedFlow(manager, max_validations=2, keep_alive=True,
+                                  operator_messages=messages, operator_reply=reply)
+    task = asyncio.create_task(flow.run("Investigate"))
+    try:
+        await asyncio.wait_for(first_idle.wait(), 1)
+        assert flow._records()[0].validation is None
+        assert not any(row["event"]["kind"] == "finding_verdict"
+                       for row in journal.events_for_run(manager.run_id))
+        assert any(row["event"]["kind"] == "agent_text_end"
+                   and row["event"]["actor_id"] == "finding-validator-1"
+                   and "Need another account" in row["event"]["payload"]["text"]
+                   for row in journal.events_for_run(manager.run_id))
+        await messages.put("The second account is available; validate the same candidate")
+        await asyncio.wait_for(second_idle.wait(), 1)
+        flow.request_cancel()
+        result = await asyncio.wait_for(task, 1)
+        assert result.records[0].validation.verdict == "confirmed", result
+        assert [attempt.outcome for attempt in result.attempts] == ["pending", "confirmed"]
+        assert result.attempts[0].validation.rationale == "Need another account"
+        assert result.records[0].validated_by == "finding-validator-2"
+        verdicts = [row["event"] for row in journal.events_for_run(manager.run_id)
+                    if row["event"]["kind"] == "finding_verdict"]
+        assert len(verdicts) == 1
+        assert verdicts[0]["payload"]["validator_actor_id"] == "finding-validator-2"
+        leads = [actor for actor in _Supervisor.instances if actor.actor_id == "lead"]
+        assert len(leads) == 1 and len(leads[0].prompts) == 2
+    finally:
+        flow.request_cancel()
+        await task
+        journal.close()
+
+
+async def test_persistent_pending_verdict_is_sealed_on_actual_session_shutdown(tmp_path: Path):
+    pending = json.dumps({"validation": {
+        "verdict": "pending", "rationale": "No second account",
+        "reproducer": "Compare accounts",
+    }})
+    idle = asyncio.Event()
+
+    async def reply(_text):
+        idle.set()
+
+    async def script(lead, turn_id, _index):
+        child = await lead.control("dispatch_validator", {"candidate_id": _candidate(lead, turn_id)})
+        await _settle(lead, child["actor_id"])
+        await lead.control("finalize", {"summary": "Awaiting an account"})
+
+    manager, journal, _ = _setup(tmp_path, script, {
+        "finding-validator-1": _Plan(texts=(pending,)),
+    })
+    flow = NativeOrchestratedFlow(manager, keep_alive=True, operator_reply=reply)
+    task = asyncio.create_task(flow.run("Investigate"))
+    try:
+        await asyncio.wait_for(idle.wait(), 1)
+        assert flow._records()[0].validation is None
+        flow.request_cancel()
+        result = await asyncio.wait_for(task, 1)
+        assert result.records[0].validation.verdict == "pending", result
+        assert result.records[0].validation.rationale == "No second account"
+        assert result.attempts[0].validator_actor_id == "finding-validator-1"
+        assert sum(row["event"]["kind"] == "finding_verdict"
+                   for row in journal.events_for_run(manager.run_id)) == 1
+    finally:
+        flow.request_cancel()
+        await task
+        journal.close()
+
+
+async def test_large_findings_are_enumerable_and_readable_through_control_collector(tmp_path: Path):
+    from zero.runtime.protocol import RuntimeEvent
+    from zero.runtime.stdio_collector import RuntimeStdioCollector
+
+    class Writer:
+        def __init__(self):
+            self.frames = []
+
+        def write(self, raw):
+            self.frames.append(json.loads(raw))
+
+        async def drain(self):
+            pass
+
+    async def script(lead, turn_id, _index):
+        findings = []
+        for index in range(5):
+            finding = Finding(
+                title=f"Observed {index} " + "title" * 400,
+                summary="Observed response difference", endpoint=f"GET /orders/{index}?q=" + "x" * 2_000,
+                method="GET", cwe="CWE-" + "6" * 250, severity_hint="medium" * 20,
+                evidence=f"Evidence {index}: " + "e" * 58_000, payload_shape=f"order-{index}",
+            )
+            assert len(json.dumps({"finding": finding.model_dump(mode="json")}).encode()) < 65_536
+            findings.append(finding)
+            lead._emit("candidate_finding", turn_id,
+                       {"finding": finding.model_dump(mode="json")}, index)
+        collector = RuntimeStdioCollector(
+            lead.journal, session_id=lead.session_id, run_id=lead.run_id,
+            actor_id=lead.actor_id, control_handler=lead.control_handler,
+            active_turn=lambda: turn_id,
+        )
+        writer = Writer()
+
+        async def call(tool, args):
+            request_id = f"catalog-{len(writer.frames)}"
+            event = RuntimeEvent(
+                session_id=lead.session_id, run_id=lead.run_id,
+                event_id=f"control-{request_id}", sequence=lead.journal.runtime_ack(lead.session_id) + 1,
+                actor_id=lead.actor_id, turn_id=turn_id, kind="control_request",
+                payload={"tool": tool, "arguments": args, "request_id": request_id},
+            )
+            await collector._accept(json.dumps({"type": "runtime_event", "event": event.to_dict()}).encode(), writer)
+            await collector._control_tasks[request_id]
+            response = next(frame["result"] for frame in writer.frames
+                            if frame["type"] == "control_response" and frame["request_id"] == request_id)
+            assert "error" not in response, response
+            return response
+
+        catalog = await call("list_findings", {})
+        assert len(catalog["findings"]) == 5
+        assert len(json.dumps(catalog).encode()) < 180_000
+        for record in catalog["findings"]:
+            metadata = record["finding"]
+            assert len(metadata["title"]) <= 256
+            assert len(metadata["endpoint"]) <= 512
+            assert len(metadata["cwe"]) <= 64
+            assert len(metadata["severity_hint"]) <= 32
+            assert not {"evidence", "summary", "notes"} & metadata.keys()
+        listed = []
+        offset = 0
+        while offset is not None:
+            page = await call("list_findings", {"offset": offset, "limit": 2})
+            assert page["offset"] == offset and page["limit"] == 2 and page["total"] == 5
+            listed.extend(page["findings"])
+            offset = page["next_offset"]
+        assert len({record["id"] for record in listed}) == 5
+        for index, metadata in enumerate(listed):
+            record = await call("read_finding", {"finding_id": metadata["id"]})
+            assert record["finding"] == findings[index].model_dump(mode="json")
+            assert record["source_event_id"] == metadata["source_event_id"]
+        await lead.control("finalize", {"summary": "Evidence captured; validation pending"})
+
+    manager, journal, _ = _setup(tmp_path, script)
+    try:
+        result = await NativeOrchestratedFlow(manager).run("Investigate")
+        assert result.outcome == "incomplete", result
+        assert len(result.records) == 5
+    finally:
+        journal.close()
+
+
+def test_finding_catalog_pages_bound_escaped_unicode_bytes_without_losing_ids(tmp_path: Path, monkeypatch):
+    from zero.findings.schema import FindingRecord
+
+    manager, journal, _ = _setup(tmp_path, None)
+    try:
+        records = tuple(FindingRecord(
+            id=f"{index:010x}", dedup_hash=f"record-{index}", submitted_by="lead",
+            source_event_id=f"candidate-{index}",
+            finding=Finding(title="💣" * 256, endpoint="💣" * 512, method="💣" * 16,
+                            cwe="💣" * 64, severity_hint="💣" * 32, summary="", evidence=""),
+        ) for index in range(30))
+        flow = NativeOrchestratedFlow(manager)
+        monkeypatch.setattr(flow, "_records", lambda: records)
+        offset = 0
+        ids = []
+        while offset is not None:
+            page = flow._list_findings({"offset": offset, "limit": 100})
+            assert len(json.dumps(page).encode()) <= 180_000
+            assert page["findings"]
+            ids.extend(record["id"] for record in page["findings"])
+            offset = page["next_offset"]
+        assert ids == [record.id for record in records]
+        for args in ({"offset": -1}, {"offset": True}, {"limit": 0}, {"limit": 101}):
+            with pytest.raises(ValueError, match="catalog page"):
+                flow._list_findings(args)
+    finally:
+        journal.close()
+
+
+async def test_new_idle_goal_renews_one_turn_lead_budget_in_same_thread(tmp_path: Path):
+    messages = asyncio.Queue()
+    first_idle = asyncio.Event()
+    second_idle = asyncio.Event()
+    replies = []
+
+    async def reply(text):
+        replies.append(text)
+        (first_idle if len(replies) == 1 else second_idle).set()
+
+    async def script(lead, _turn, index):
+        if index:
+            assert "Explain the results" in lead.prompts[-1]
+        response = await lead.control("finalize", {"summary": f"Goal {index + 1} answered"})
+        assert response["status"] == "idle"
+
+    manager, journal, _ = _setup(tmp_path, script, lead_turns=1, max_total_actors=1)
+    flow = NativeOrchestratedFlow(manager, keep_alive=True, operator_messages=messages,
+                                  operator_reply=reply)
+    task = asyncio.create_task(flow.run("Investigate"))
+    try:
+        await asyncio.wait_for(first_idle.wait(), 1)
+        await messages.put("Explain the results")
+        await asyncio.wait_for(second_idle.wait(), 1)
+        assert not task.done()
+        lead = next(actor for actor in _Supervisor.instances if actor.actor_id == "lead")
+        assert len(_Supervisor.instances) == 1 and len(lead.prompts) == 2
+        rows = journal.events_for_run(manager.run_id)
+        completed = [row["event"]["turn_id"] for row in rows
+                     if row["event"]["kind"] == "actor_finished"
+                     and row["event"]["actor_id"] == "lead"]
+        assert completed == ["lead-1", "lead-2"]
+        renewed = [row["event"] for row in rows if row["event"]["kind"] == "actor_budget_renewed"]
+        assert len(renewed) == 1 and renewed[0]["turn_id"] == "lead-1"
+        operator_message = next(row["event"] for row in rows
+                                if row["event"]["kind"] == "operator_message")
+        assert renewed[0]["payload"]["operator_message_event_id"] == operator_message["event_id"]
+        assert renewed[0]["payload"]["turn_limit"] == 1
+    finally:
+        flow.request_cancel()
+        await task
+        journal.close()
+
+
+async def test_actual_child_waits_can_exceed_lead_wall_budget_without_extending_child_budget(tmp_path: Path):
+    from zero.runtime.native_supervisor import NativeSessionSupervisor
+
+    gates = [asyncio.Event(), asyncio.Event()]
+    observations = []
+
+    async def script(lead, _turn, _index):
+        clock = manager.lead_wait_clock("lead")
+        before = clock.credited()
+        assert (await lead.control("await_subagents", {"actor_ids": [], "timeout": .1}))["status"] == "ready"
+        assert clock.credited() == before  # No children means no deadline credit.
+        for gate in gates:
+            dispatched = await lead.control("dispatch_pentester", {"goal": "Wait for bounded fixture"})
+            asyncio.get_running_loop().call_later(.075, gate.set)
+            waited = await lead.control("await_subagents", {"actor_ids": [dispatched["actor_id"]], "timeout": .11})
+            assert waited["status"] == "ready"
+            before_ready = clock.credited()
+            assert (await lead.control("await_subagents", {"actor_ids": [dispatched["actor_id"]], "timeout": .11}))["status"] == "ready"
+            assert clock.credited() == before_ready
+            observations.append(clock.credited())
+        await lead.control("finalize", {"summary": "Both bounded checks finished"})
+
+    class WatchdogSupervisor(_ControlSupervisor):
+        async def wait_turn(self, turn_id, *, timeout=30):
+            if self.actor_id != "lead":
+                return await super().wait_turn(turn_id, timeout=timeout)
+            self._collector_task = None
+            producer = asyncio.create_task(super().wait_turn(turn_id, timeout=timeout))
+            try:
+                return await NativeSessionSupervisor._wait_for(self, "actor_finished", turn_id, timeout=timeout)
+            finally:
+                if not producer.done():
+                    producer.cancel()
+                await asyncio.gather(producer, return_exceptions=True)
+
+    manager, journal, _ = _setup(tmp_path, script, {
+        "pentester-1": _Plan(wait_gate=gates[0]), "pentester-2": _Plan(wait_gate=gates[1]),
+    })
+    manager.supervisor_factory = WatchdogSupervisor
+    try:
+        result = await asyncio.wait_for(NativeOrchestratedFlow(manager, turn_timeout=.11).run("Check both fixtures"), 1)
+        assert result.outcome == "no_candidates", result
+        assert len(result.pentesters) == 2
+        assert observations[-1] > .11
+        assert all(item.status == "completed" for item in result.pentesters)
+        assert not any(state.timed_out_turns for state in manager._actors.values())
     finally:
         journal.close()

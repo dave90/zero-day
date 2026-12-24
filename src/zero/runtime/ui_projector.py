@@ -78,6 +78,7 @@ class NativeUIProjector:
                 "action_proposed", "scope_decision", "review_decision", "operator_decision",
                 "agent_tool_observation", "actor_finished", "runtime_error",
                 "turn_cancelled", "runtime_interrupted", "session_closed",
+                "reviewer_recovery",
             }
             if relevant and actor != self.actor_id:
                 raise ProjectionError("journal event belongs to another actor")
@@ -85,6 +86,11 @@ class NativeUIProjector:
                 output.append(ActivityLine(text=f"Native actor {actor} started", actor_id=actor))
             elif origin == "supervisor" and kind == "session_started":
                 output.append(ActivityLine(text="Native session started", actor_id=actor))
+            elif origin == "operator" and kind == "reviewer_recovery":
+                text = ("Command Validator restart requested by operator"
+                        if payload.get("choice") == "restart" else
+                        "Command Validator kept stopped by operator")
+                output.append(ActivityLine(text=text, actor_id=actor))
             elif origin == "runtime" and kind == "agent_text_delta":
                 part = _text(payload.get("text"))
                 key = (actor, _text(turn))

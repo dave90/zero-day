@@ -49,7 +49,9 @@ class _FakeSupervisor:
 
     def __init__(self, journal, layout, *, image, session_id, run_id, actor_id,
                  reviewer, auth_source, target_routes, provider_routes, codex_binary,
-                 model=None, cyber_access_program=None):
+                 model=None, cyber_access_program=None, custom_tools_dir=None, control_handler=None, role="pentester"):
+        self.control_handler = control_handler
+        self.role = role
         self.journal = journal
         self.layout = layout
         self.session_id = session_id
@@ -122,7 +124,7 @@ class _FakeSupervisor:
 
 
 def _manager(tmp_path: Path, *, max_concurrent=3, max_total_actors=0, prior_actors=0,
-             model=None, cyber_access_program=None):
+             model=None, cyber_access_program=None, custom_tools_dir=None, control_handler=None, role="pentester"):
     engagement = tmp_path / "engagement"
     engagement.mkdir()
     (engagement / "pentest.md").write_text(BRIEF, encoding="utf-8")
@@ -393,7 +395,7 @@ async def test_host_verdict_rejects_unregistered_roles_and_failed_turns(tmp_path
         await manager.start_actor("finding_validator", "validator-1")
         await manager.start_turn("lead", "Investigate", turn_id="lead-1")
         candidate = _candidate(journal, manager, "lead", "lead-1")
-        with pytest.raises(NativeActorManagerError, match="completed manager actor"):
+        with pytest.raises(NativeActorManagerError, match="completed turn or sealed handoff"):
             manager.commit_finding_verdict(
                 candidate_actor_id="lead", candidate_event_id=candidate.event_id,
                 validator_actor_id="validator-1", validator_turn_id="val-1",
@@ -491,6 +493,179 @@ async def test_candidate_emitted_after_its_turn_cannot_receive_verdict(tmp_path:
                 validation=_validation(),
             )
         assert FindingsStore(engagement / ".pentest" / "findings").all_records() == []
+    finally:
+        await manager.close()
+        journal.close()
+
+
+async def test_active_candidate_seal_requires_exact_ack_and_later_independent_completion(tmp_path: Path):
+    _FakeSupervisor.instances.clear()
+    manager, journal, engagement = _manager(tmp_path)
+    try:
+        await manager.start_actor("lead", "lead")
+        await manager.start_actor("finding_validator", "validator-1")
+        await manager.start_turn("lead", "Investigate", turn_id="lead-live")
+        with pytest.raises(NativeActorManagerError, match="unknown acknowledged"):
+            manager.seal_candidate_handoff("lead", "unacknowledged")
+        candidate = _candidate(journal, manager, "lead", "lead-live")
+        manager.seal_candidate_handoff("lead", candidate.event_id)
+        manager.seal_candidate_handoff("lead", candidate.event_id)
+        seals = [row for row in journal.events_for_run(manager.run_id)
+                 if row["event"]["kind"] == "candidate_handoff"]
+        assert len(seals) == 1
+        assert seals[0]["event"]["payload"]["source_command_id"] == "start-lead-lead-live"
+        assert seals[0]["event"]["payload"]["submission_cutoff_position"] < seals[0]["position"]
+        await manager.start_turn("validator-1", "Reproduce", turn_id="val-1")
+        with pytest.raises(NativeActorManagerError, match="has not completed"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+                validator_actor_id="validator-1", validator_turn_id="val-1",
+                validation=_validation(),
+            )
+        with pytest.raises(NativeActorManagerError, match="independent"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+                validator_actor_id="lead", validator_turn_id="lead-live",
+                validation=_validation(),
+            )
+        late = _candidate(journal, manager, "lead", "lead-live", event_id="after-seal")
+        await manager.wait_turn("validator-1", "val-1")
+        with pytest.raises(NativeActorManagerError, match="sealed handoff"):
+            manager.commit_finding_verdict(
+                candidate_actor_id="lead", candidate_event_id=late.event_id,
+                validator_actor_id="validator-1", validator_turn_id="val-1",
+                validation=_validation(),
+            )
+        manager.commit_finding_verdict(
+            candidate_actor_id="lead", candidate_event_id=candidate.event_id,
+            validator_actor_id="validator-1", validator_turn_id="val-1",
+            validation=_validation(),
+        )
+        # The source turn is still active; the independently completed verdict
+        # is the only authority that promoted its exact acknowledged claim.
+        assert manager._state("lead").active_turn == "lead-live"
+        assert len(FindingsStore(engagement / ".pentest" / "findings").all_records("confirmed")) == 1
+    finally:
+        await manager.close()
+        journal.close()
+
+
+async def test_active_seal_cannot_reopen_failed_or_wrong_turn_claim(tmp_path: Path):
+    _FakeSupervisor.instances.clear()
+    manager, journal, _ = _manager(tmp_path)
+    try:
+        await manager.start_actor("pentester", "worker")
+        await manager.start_turn("worker", "Investigate", turn_id="worker-1")
+        wrong_turn = _candidate(journal, manager, "worker", "forged-turn")
+        with pytest.raises(NativeActorManagerError, match="active turn"):
+            manager.seal_candidate_handoff("worker", wrong_turn.event_id)
+        _FakeSupervisor.instances[-1].next_status = "failed"
+        await manager.wait_turn("worker", "worker-1")
+        late = _candidate(journal, manager, "worker", "worker-1", event_id="post-failed")
+        with pytest.raises(NativeActorManagerError, match="active turn"):
+            manager.seal_candidate_handoff("worker", late.event_id)
+        await manager.close_actor("worker")
+        assert manager.seal_failed_handoff("worker", "worker-1", max_candidates=100) == ()
+    finally:
+        await manager.close()
+        journal.close()
+
+
+async def test_default_manager_control_owns_state_for_all_roles(tmp_path: Path):
+    _FakeSupervisor.instances.clear()
+    manager, journal, _ = _manager(tmp_path)
+    try:
+        for index, role in enumerate(("lead", "pentester", "finding_validator")):
+            actor_id = f"actor-{index}"
+            await manager.start_actor(role, actor_id)
+            supervisor = _FakeSupervisor.instances[-1]
+            assert supervisor.role == role
+            state = await supervisor.control_handler(actor_id, "memory_write",
+                                                     {"content": role}, f"write-{index}")
+            assert state["actor_id"] == actor_id and state["content"] == role
+        state = await manager.control_store.call("actor-0", "lead", "list_memories", {})
+        assert len(state["memories"]) == 3
+    finally:
+        await manager.close()
+        journal.close()
+
+
+async def test_dedicated_lead_does_not_bypass_checked_child_and_total_budgets(tmp_path: Path):
+    _FakeSupervisor.instances.clear()
+    manager, journal, _ = _manager(tmp_path, max_concurrent=1, max_total_actors=3)
+    try:
+        manager.reserve_lead_capacity()
+        await manager.start_actor("lead", "lead")
+        await manager.start_actor("pentester", "child")
+        assert manager.active_count == 2
+        with pytest.raises(NativeActorManagerError, match="child concurrency"):
+            await manager.start_actor("finding_validator", "blocked-child")
+        with pytest.raises(NativeActorManagerError, match="lead capacity"):
+            await manager.start_actor("lead", "second-lead")
+        await manager.close_actor("child")
+        await manager.start_actor("finding_validator", "validator")
+        await manager.close_actor("validator")
+        with pytest.raises(NativeActorManagerError, match="total limit"):
+            await manager.start_actor("pentester", "over-budget")
+    finally:
+        await manager.close()
+        journal.close()
+
+
+async def test_lead_turn_renewal_requires_new_operator_message_after_completed_idle_goal(tmp_path: Path):
+    _FakeSupervisor.instances.clear()
+    manager, journal, _ = _manager(tmp_path)
+    manager.reserve_lead_capacity()
+    try:
+        lead = await manager.start_actor("lead", "lead")
+        await manager.start_actor("pentester", "worker")
+        await manager.start_turn("lead", "Investigate", turn_id="lead-1")
+        journal.append_host(HostEvent(
+            session_id=lead.session_id, run_id=manager.run_id, event_id="idle-1",
+            origin="orchestrator", actor_id="lead", kind="orchestration_state",
+            payload={"phase": "idle", "summary": "Goal complete"},
+        ))
+        with pytest.raises(NativeActorManagerError, match="completed idle goal"):
+            manager.renew_lead_turn_budget("lead", completed_turn_id="lead-1",
+                                           operator_message_event_id="operator-1")
+        await manager.wait_turn("lead", "lead-1")
+        with pytest.raises(NativeActorManagerError, match="new operator message"):
+            manager.renew_lead_turn_budget("lead", completed_turn_id="lead-1",
+                                           operator_message_event_id="unacknowledged")
+        journal.append_host(HostEvent(
+            session_id=lead.session_id, run_id=manager.run_id, event_id="operator-1",
+            origin="orchestrator", actor_id="lead", kind="operator_message",
+            payload={"text": "Explain the results"},
+        ))
+        with pytest.raises(NativeActorManagerError, match="completed idle goal"):
+            manager.renew_lead_turn_budget("worker", completed_turn_id="lead-1",
+                                           operator_message_event_id="operator-1")
+        manager.renew_lead_turn_budget("lead", completed_turn_id="lead-1",
+                                       operator_message_event_id="operator-1")
+        with pytest.raises(NativeActorManagerError, match="completed idle goal"):
+            manager.renew_lead_turn_budget("lead", completed_turn_id="lead-1",
+                                           operator_message_event_id="operator-1")
+        await manager.start_turn("lead", "Explain results", turn_id="lead-2")
+        await manager.wait_turn("lead", "lead-2")
+        journal.append_host(HostEvent(
+            session_id=lead.session_id, run_id=manager.run_id, event_id="operator-2",
+            origin="orchestrator", actor_id="lead", kind="operator_message",
+            payload={"text": "An interjection without finalization"},
+        ))
+        with pytest.raises(NativeActorManagerError, match="after idle"):
+            manager.renew_lead_turn_budget("lead", completed_turn_id="lead-2",
+                                           operator_message_event_id="operator-2")
+        with pytest.raises(NativeActorManagerError, match="after idle"):
+            manager.renew_lead_turn_budget("lead", completed_turn_id="lead-1",
+                                           operator_message_event_id="operator-2")
+        await manager.start_turn("lead", "Continue existing goal", turn_id="lead-3")
+        await manager.wait_turn("lead", "lead-3")
+        with pytest.raises(NativeActorManagerError, match="turn budget exhausted"):
+            await manager.start_turn("lead", "Beyond current goal allowance", turn_id="lead-4")
+        assert manager.turn_budgets["pentester"] == 1
+        renewed = [row for row in journal.events_for_run(manager.run_id)
+                   if row["event"]["kind"] == "actor_budget_renewed"]
+        assert len(renewed) == 1
     finally:
         await manager.close()
         journal.close()

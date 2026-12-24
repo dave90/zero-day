@@ -89,7 +89,7 @@ def main() -> None:
 @click.option("--turn-timeout", type=click.FloatRange(min=1), default=900, show_default=True)
 @click.option("--review-timeout", type=click.FloatRange(min=1), default=90, show_default=True)
 @click.option("--interactive", is_flag=True,
-              help="Prompt for another goal after each completed native run.")
+              help="Keep the orchestrator available for messages and follow-up goals.")
 def run(goal: str, execution_mode: str, engagement_dir: Path, run_root: Path | None,
         target_route: tuple[str, ...], auth_source: Path, image: str,
         model: str | None, daybreak_blue: bool,
@@ -130,9 +130,10 @@ def run(goal: str, execution_mode: str, engagement_dir: Path, run_root: Path | N
         max_workers=max_workers, max_children_per_task=max_children_per_task,
         max_task_attempts=max_task_attempts,
         swarm_worker_max_turns=swarm_worker_max_turns,
+        persistent_orchestrator=interactive and execution_mode == "c",
     )
     report = _execute_native(settings)
-    if interactive:
+    if interactive and execution_mode != "c":
         _follow_up_native(settings, report)
 
 
@@ -181,25 +182,51 @@ def _execute_native(settings):
 
     terminal_lock = threading.Lock()
     terminal_stop = threading.Event()
+    terminal_prompt = threading.Event()
+    pending_prompts = 0
     terminal_thread: threading.Thread | None = None
     loop: asyncio.AbstractEventLoop | None = None
     operator_messages: asyncio.Queue[str] = asyncio.Queue(maxsize=20)
+    cancel_event = asyncio.Event()
     monitor_stop = asyncio.Event()
     monitor_task: asyncio.Task | None = None
 
+    async def prompt_operator(prompt):
+        nonlocal pending_prompts
+        pending_prompts += 1
+        terminal_prompt.set()
+        try:
+            return await asyncio.to_thread(prompt)
+        finally:
+            pending_prompts -= 1
+            if not pending_prompts:
+                terminal_prompt.clear()
+
     def queue_message(message: str) -> None:
+        if settings.persistent_orchestrator and message == "/exit":
+            cancel_event.set()
+            return
         try:
             operator_messages.put_nowait(message)
         except asyncio.QueueFull:
-            click.echo("Swarm message queue is full; try again shortly.")
+            click.echo("Operator message queue is full; try again shortly.")
 
     def read_operator_messages() -> None:
         assert loop is not None
         while not terminal_stop.is_set():
+            if terminal_prompt.is_set():
+                terminal_stop.wait(0.05)
+                continue
             with terminal_lock:
+                if terminal_prompt.is_set():
+                    continue
                 readable, _, _ = select.select([sys.stdin], [], [], 0.2)
+                if terminal_prompt.is_set():
+                    continue
                 line = sys.stdin.readline() if readable else ""
             if readable and not line:
+                if settings.persistent_orchestrator:
+                    loop.call_soon_threadsafe(cancel_event.set)
                 return
             if line.strip():
                 try:
@@ -209,8 +236,10 @@ def _execute_native(settings):
 
     def start_operator_messages() -> None:
         nonlocal terminal_thread
-        if terminal_thread is None and sys.stdin.isatty():
-            click.echo("Swarm is running. Type /status or a message to the lead, then Enter.")
+        if terminal_thread is None and (sys.stdin.isatty() or settings.persistent_orchestrator):
+            click.echo("Type a message to the lead, then Enter; /exit ends the session."
+                       if settings.persistent_orchestrator else
+                       "Swarm is running. Type /status or a message to the lead, then Enter.")
             terminal_thread = threading.Thread(target=read_operator_messages, daemon=True)
             terminal_thread.start()
 
@@ -221,7 +250,18 @@ def _execute_native(settings):
             with terminal_lock:
                 return click.confirm(question, default=False)
 
-        return await asyncio.to_thread(prompt)
+        return await prompt_operator(prompt)
+
+    async def ask_agent_question(actor_id: str, arguments: dict) -> dict:
+        def prompt() -> dict:
+            with terminal_lock:
+                choices = arguments.get("options")
+                answer = click.prompt(
+                    f"{actor_id}: {arguments['question']}",
+                    type=click.Choice(choices) if choices else str,
+                )
+                return {"answer": answer}
+        return await prompt_operator(prompt)
 
     async def plan_checkpoint(request: dict) -> dict[str, str]:
         def prompt() -> dict[str, str]:
@@ -246,7 +286,7 @@ def _execute_native(settings):
                 feedback = click.prompt("Revision feedback") if decision == "revise" else ""
                 return {"decision": decision, "feedback": feedback}
 
-        answer = await asyncio.to_thread(prompt)
+        answer = await prompt_operator(prompt)
         if answer["decision"] == "approve":
             start_operator_messages()
         return answer
@@ -289,14 +329,15 @@ def _execute_native(settings):
     async def on_ready(run_id: str, path: Path, _actors: dict[str, str]) -> None:
         nonlocal monitor_task
         monitor_task = asyncio.create_task(monitor_board(run_id, path))
-        if settings.resume_journal_path is not None:
+        if settings.resume_journal_path is not None or settings.persistent_orchestrator:
             start_operator_messages()
 
     async def run_swarm():
         nonlocal loop
         loop = asyncio.get_running_loop()
         configured = replace(settings, on_ready=on_ready, operator_messages=operator_messages,
-                             operator_reply=on_reply)
+                             operator_reply=on_reply, operator_question=ask_agent_question,
+                             cancel_event=cancel_event)
         try:
             return await run_native_codex(configured, operator=ask_ambiguous,
                                           plan_checkpoint=plan_checkpoint)
@@ -309,10 +350,12 @@ def _execute_native(settings):
                 terminal_thread.join(timeout=1)
 
     try:
-        if settings.execution_mode == "swarm":
+        if settings.execution_mode == "swarm" or settings.persistent_orchestrator:
             report = asyncio.run(run_swarm())
         else:
-            report = asyncio.run(run_native_codex(settings, operator=ask_ambiguous))
+            report = asyncio.run(run_native_codex(
+                replace(settings, operator_question=ask_agent_question), operator=ask_ambiguous,
+            ))
     except (NativeCLIError, NativeSessionError, ScopeError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f"Run: {report.run_id}")
@@ -328,10 +371,12 @@ def _execute_native(settings):
                 click.echo(f"  Task: {task['id']} {task['status']} "
                            f"{task['blocker'] or ''}".rstrip())
     for turn in getattr(report.result, "pentesters", ()):
-        click.echo(f"Pentester: {turn.actor_id} {turn.status}")
+        click.echo(f"Pentester: {turn.actor_id} {turn.status} {turn.coverage}")
     for record in report.result.records:
         verdict = record.validation.verdict if record.validation is not None else "pending"
         click.echo(f"Finding: {record.id} {verdict} {record.finding.title}")
+    if getattr(report.result, "summary", ""):
+        click.echo(f"Lead report:\n{report.result.summary}")
     if report.result.error and report.result.outcome != "failed":
         click.echo(f"Warning: {report.result.error}")
     if report.result.outcome == "failed":

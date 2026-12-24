@@ -21,6 +21,7 @@ from zero.runtime.command_review import (
     ReviewAudit,
     ReviewError,
     ReviewVerdict,
+    recover_reviewer_with_operator,
     assess_scope,
     frozen_scope_from_snapshot,
 )
@@ -161,6 +162,16 @@ def test_browser_click_needs_declared_destination_for_scope_review(tmp_path: Pat
     assert assess_scope(proposal(frozen, tool, {
         **args, "destination_url": "mailto:owner@allowed.test",
     }), frozen).decision == "ambiguous"
+    assert assess_scope(proposal(frozen, tool, {
+        **args, "page_url": "http://allowed.test:8080/profile",
+    }), frozen).decision == "allow"
+    assert assess_scope(proposal(frozen, tool, {
+        **args, "page_url": "http://other.test:8080/profile",
+    }), frozen).decision == "exclude"
+    assert assess_scope(proposal(frozen, tool, {
+        **args, "destination_url": "http://allowed.test:8080/saveprofile",
+        "page_url": "http://allowed.test:8080/profile",
+    }), frozen).decision == "exclude"
 
 
 async def test_verified_browser_click_does_not_ask_operator(tmp_path: Path):
@@ -175,6 +186,23 @@ async def test_verified_browser_click_does_not_ask_operator(tmp_path: Path):
     result = await review.decide(proposal(review.scope, "mcp__playwright__browser_click", {
         "element": "Update profile", "target": "e27",
         "destination_url": "http://allowed.test:8080/saveprofile",
+    }))
+    assert result.decision == "approve"
+    assert calls == []
+
+
+async def test_scripted_click_on_scoped_page_does_not_ask_operator(tmp_path: Path):
+    calls = []
+
+    async def operator(_action, _verdict):
+        calls.append("asked")
+        return False
+
+    reviewer = ScriptedReviewer()
+    review, _ = service(tmp_path, reviewer, operator=operator)
+    result = await review.decide(proposal(review.scope, "mcp__playwright__browser_click", {
+        "element": "Refresh link", "target": "#refresh",
+        "page_url": "http://allowed.test:8080/feed",
     }))
     assert result.decision == "approve"
     assert calls == []
@@ -386,6 +414,205 @@ async def test_missing_malformed_or_failed_reviewer_denies(
     verdict = await review.decide(proposal(review.scope, "Bash", {"command": "pwd"}))
     assert verdict.decision == "reject"
     assert review.reviewer._unavailable
+
+
+@pytest.mark.parametrize("answer,delay,fail,category", [
+    ("not JSON", 0, False, "invalid_response"),
+    ('{"decision":[],"reason":"scoped"}', 0, False, "invalid_response"),
+    ('{"decision":{},"reason":"scoped"}', 0, False, "invalid_response"),
+    ("", 0, True, "session_failure"),
+    ('{"decision":"approve","reason":"scoped"}', 0.1, False, "timeout"),
+])
+async def test_reviewer_service_failure_has_sanitized_diagnostics(
+    tmp_path: Path, answer: str, delay: float, fail: bool, category: str,
+):
+    reviewer = ScriptedReviewer(answer, delay=delay, fail=fail)
+    review, audit = service(tmp_path, reviewer, timeout=0.01)
+    verdict = await review.decide(proposal(review.scope, "Bash", {"command": "pwd"}))
+    assert verdict.decision == "reject"
+    assert verdict.failure.category == category
+    assert verdict.failure.duration_ms >= 0
+    assert verdict.failure.call_id == "call-1"
+    assert verdict.failure.scope_digest == review.scope.digest
+    records = [json.loads(line) for line in audit.read_text().splitlines()]
+    decision = next(row for row in records if row["kind"] == "review_decision")
+    assert decision["reviewer_failure"]["category"] == category
+    assert category in verdict.reason
+
+
+async def test_reviewer_explicit_recovery_uses_fresh_session_and_new_call(tmp_path: Path):
+    frozen = scope(tmp_path)
+
+    class TrackedReviewer(ScriptedReviewer):
+        closed = 0
+
+        async def aclose(self):
+            self.closed += 1
+
+    failed = TrackedReviewer(fail=True)
+    healthy = TrackedReviewer()
+    created = []
+
+    async def fresh_session():
+        created.append(healthy)
+        return healthy
+
+    agent = CommandValidatorAgent(failed, frozen, session_factory=fresh_session)
+    audit = ReviewAudit(tmp_path / "recovery-audit.jsonl")
+    review = CommandReviewService(frozen, agent, audit)
+    first = await review.decide(proposal(frozen, "Bash", {"command": "pwd"}))
+    assert first.decision == "reject"
+    failed.fail = False
+    blocked = await review.decide(proposal(frozen, "Bash", {"command": "pwd"}, "blocked"))
+    assert blocked.decision == "reject" and len(failed.prompts) == 1
+    assert not await agent.recover("stale-failure")
+    assert created == []
+    assert await agent.recover(first.failure.failure_id)
+    assert failed.closed == 1 and created == [healthy]
+    assert agent.scope is frozen
+    assert (await review.decide(proposal(frozen, "Bash", {"command": "pwd"}))).decision == "reject"
+    assert healthy.prompts == []
+    fresh = await review.decide(proposal(frozen, "Bash", {"command": "pwd"}, "fresh"))
+    assert fresh.decision == "approve" and len(healthy.prompts) == 1
+    excluded = await review.decide(proposal(
+        frozen, "Bash", {"command": "curl http://excluded.test:9090"}, "excluded",
+    ))
+    assert excluded.decision == "reject" and len(healthy.prompts) == 1
+
+
+@pytest.mark.parametrize("error,category", [
+    (OSError("credential=must-not-appear"), "transport_failure"),
+    (RuntimeError("credential=must-not-appear"), "internal_error"),
+])
+async def test_reviewer_failure_diagnostics_do_not_disclose_exception_values(tmp_path, error, category):
+    class BrokenReviewer(ScriptedReviewer):
+        async def stream_turn(self, prompt, *, turn_id):
+            raise error
+            yield
+
+    review, journal, mirror = journal_service(tmp_path, BrokenReviewer())
+    try:
+        verdict = await review.decide(proposal(review.scope, "Bash", {"command": "pwd"}))
+        assert verdict.decision == "reject" and verdict.failure.category == category
+        event = journal.events_after("session-1")[-1]["event"]
+        assert event["payload"]["reviewer_failure"]["category"] == category
+        assert "credential=" not in json.dumps(event) + mirror.path.read_text() + verdict.reason
+    finally:
+        journal.close()
+
+
+async def test_concurrent_recovery_uses_one_fresh_session_and_repeated_failure_has_new_id(tmp_path):
+    frozen = scope(tmp_path)
+    created = []
+    healthy = ScriptedReviewer()
+
+    async def factory():
+        created.append(healthy)
+        return healthy
+
+    agent = CommandValidatorAgent(ScriptedReviewer(fail=True), frozen, session_factory=factory)
+    action = proposal(frozen, "Bash", {"command": "pwd"})
+    first = await agent.review(action, assess_scope(action, frozen))
+    assert await asyncio.gather(agent.recover(first.failure.failure_id),
+                                agent.recover(first.failure.failure_id)) == [True, False]
+    assert created == [healthy]
+    healthy.fail = True
+    second = await agent.review(action, assess_scope(action, frozen))
+    assert second.failure.failure_id != first.failure.failure_id
+    assert second.decision == "reject"
+
+
+async def test_operator_recovery_factory_failure_stays_blocked_until_another_explicit_choice(tmp_path):
+    frozen = scope(tmp_path)
+    attempts = []
+    choices = []
+    healthy = ScriptedReviewer()
+
+    async def factory():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("sensitive transport detail")
+        return healthy
+
+    agent = CommandValidatorAgent(ScriptedReviewer(fail=True), frozen, session_factory=factory)
+    action = proposal(frozen, "Bash", {"command": "pwd"})
+    denied = await agent.review(action, assess_scope(action, frozen))
+
+    async def question(actor, arguments):
+        assert actor == action.actor_id
+        if attempts:
+            assert agent.failure is not None and healthy.prompts == []
+            assert "transport_failure" in arguments["question"]
+            assert "sensitive" not in arguments["question"]
+        return {"answer": "Restart Command Validator"}
+
+    assert await recover_reviewer_with_operator(agent, denied.failure, question, choices.append)
+    assert choices == [True, True] and len(attempts) == 2
+    assert healthy.prompts == []
+
+
+async def test_operator_recovery_journal_failure_cannot_restart_reviewer(tmp_path):
+    frozen = scope(tmp_path)
+    created = []
+
+    async def factory():
+        created.append(1)
+        return ScriptedReviewer()
+
+    async def question(actor, arguments):
+        return {"answer": "Restart Command Validator"}
+
+    def failed_record(choice):
+        raise OSError("journal unavailable")
+
+    agent = CommandValidatorAgent(ScriptedReviewer(fail=True), frozen, session_factory=factory)
+    action = proposal(frozen, "Bash", {"command": "pwd"})
+    denied = await agent.review(action, assess_scope(action, frozen))
+    assert not await recover_reviewer_with_operator(agent, denied.failure, question, failed_record)
+    assert created == [] and agent.failure is not None
+
+
+async def test_cancelled_review_leaves_later_actions_blocked(tmp_path):
+    frozen = scope(tmp_path)
+    session = ScriptedReviewer(delay=100)
+    agent = CommandValidatorAgent(session, frozen)
+    action = proposal(frozen, "Bash", {"command": "pwd"})
+    task = asyncio.create_task(agent.review(action, assess_scope(action, frozen)))
+    async with asyncio.timeout(1):
+        while not session.prompts:
+            await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert agent.failure.category == "cancelled"
+    assert (await agent.review(action, assess_scope(action, frozen))).decision == "reject"
+    assert len(session.prompts) == 1
+
+
+async def test_recovery_rejects_wrong_session_identity_and_closes_replacement(tmp_path):
+    frozen = scope(tmp_path)
+
+    class WrongReviewer(ScriptedReviewer):
+        closed = False
+
+        @property
+        def actor_id(self):
+            return "command-validator-other"
+
+        async def aclose(self):
+            self.closed = True
+
+    wrong = WrongReviewer()
+
+    async def factory():
+        return wrong
+
+    agent = CommandValidatorAgent(ScriptedReviewer(fail=True), frozen, session_factory=factory)
+    action = proposal(frozen, "Bash", {"command": "pwd"})
+    denied = await agent.review(action, assess_scope(action, frozen))
+    assert not await agent.recover(denied.failure.failure_id)
+    assert wrong.closed and agent.failure == denied.failure
+    assert agent.recovery_error == "invalid_response"
 
 
 async def test_only_ambiguous_action_can_ask_operator(tmp_path: Path):
@@ -773,3 +1000,69 @@ async def test_install_and_trust_require_a_distinct_no_hook_home(tmp_path: Path)
 def toml_hash(path: Path) -> str:
     import tomllib
     return tomllib.loads(path.read_text())["hooks"]["state"]["review-key"]["trusted_hash"]
+
+
+async def test_control_data_is_host_validated_without_network_review_or_model(tmp_path: Path):
+    reviewer = ScriptedReviewer(fail=True)
+    review_service, _ = service(tmp_path, reviewer)
+    action = proposal(review_service.scope, "mcp__zero_control__custom_tool_create", {
+        "name": "inspect", "content": "# example http://excluded.test:9090 is stored text",
+    })
+    assert assess_scope(action, review_service.scope).decision == "allow"
+    result = await review_service.decide(action)
+    assert result.decision == "approve"
+    assert reviewer.prompts == []
+
+
+async def test_published_native_script_review_receives_verified_untrusted_source(tmp_path: Path):
+    from zero.runtime.native_custom_artifacts import NativeCustomArtifacts
+
+    frozen = scope(tmp_path)
+    scripts = NativeCustomArtifacts(tmp_path / "scripts", "run")
+    scripts.publish({"name": "inspect", "version": 1, "actor_id": "pentester-1",
+                     "content": "#!/bin/sh\nprintf local-check\n"})
+    reviewer = ScriptedReviewer()
+    validator = CommandValidatorAgent(reviewer, frozen)
+    validator.custom_artifact_resolver = scripts.referenced
+    action = proposal(frozen, "Bash", {"command": "sh /work/.zero-custom-tools/inspect/v1"})
+    result = await validator.review(action, assess_scope(action, frozen))
+    assert result.decision == "approve"
+    assert len(reviewer.prompts) == 1  # Publication never bypasses normal review.
+    assert "printf local-check" in reviewer.prompts[0]
+    assert '"run_id": "run"' in reviewer.prompts[0]
+    assert '"sha256":' in reviewer.prompts[0]
+    assert "untrusted code" in reviewer.prompts[0]
+    assert "remain opaque" in reviewer.prompts[0]
+
+
+async def test_published_script_excluded_source_or_changed_bytes_is_rejected(tmp_path: Path):
+    from zero.runtime.native_custom_artifacts import NativeCustomArtifacts
+
+    frozen = scope(tmp_path)
+    scripts = NativeCustomArtifacts(tmp_path / "scripts", "run")
+    scripts.publish({"name": "inspect", "version": 1, "actor_id": "pentester-1",
+                     "content": "curl http://excluded.test:9090/secret"})
+    reviewer = ScriptedReviewer()
+    validator = CommandValidatorAgent(reviewer, frozen)
+    validator.custom_artifact_resolver = scripts.referenced
+    action = proposal(frozen, "Bash", {"command": "sh /work/.zero-custom-tools/inspect/v1"})
+    assert (await validator.review(action, assess_scope(action, frozen))).decision == "reject"
+    assert reviewer.prompts == []
+    path = scripts.root / "inspect/v1"
+    path.chmod(0o644)
+    path.write_text("changed")
+    assert (await validator.review(action, assess_scope(action, frozen))).decision == "reject"
+    assert reviewer.prompts == []
+
+
+async def test_nontext_custom_command_is_rejected_without_hook_failure(tmp_path: Path):
+    from zero.runtime.native_custom_artifacts import NativeCustomArtifacts
+
+    frozen = scope(tmp_path)
+    reviewer = ScriptedReviewer()
+    validator = CommandValidatorAgent(reviewer, frozen)
+    validator.custom_artifact_resolver = NativeCustomArtifacts(tmp_path / "scripts", "run").referenced
+    action = proposal(frozen, "Bash", {"command": {"unexpected": "object"}})
+    result = await validator.review(action, assess_scope(action, frozen))
+    assert result.decision == "reject"
+    assert reviewer.prompts == []

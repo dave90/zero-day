@@ -44,6 +44,20 @@ def proposal() -> HostEvent:
     })
 
 
+def test_operator_reviewer_recovery_is_visible_and_cannot_be_a_runtime_observation(tmp_path):
+    payload = {"failure_id": "failure-1", "scope_digest": "a" * 64,
+               "choice": "restart", "category": "timeout", "duration_ms": 90000}
+    with RuntimeJournal(tmp_path / "events.sqlite3") as journal:
+        journal.append_host(host("reviewer_recovery", "operator", "recovery-1", payload=payload))
+        projected = NativeUIProjector(session_id="session-1", run_id="run-1",
+                                      actor_id="pentester-1").project(journal.events_after("session-1"))
+    assert len(projected) == 1
+    assert isinstance(projected[0], ActivityLine)
+    assert projected[0].text == "Command Validator restart requested by operator"
+    with pytest.raises(ValueError, match="runtime cannot emit"):
+        runtime(1, "reviewer_recovery", payload=payload)
+
+
 def decision(kind: str, origin: str, value: str, event_id: str) -> HostEvent:
     payload = {"proposal_event_id": "hook-1", "decision": value, "reason": "test reason"}
     if kind == "scope_decision":

@@ -36,8 +36,9 @@ def prior_findings_for_session(store: Store, session: dict) -> list[dict[str, st
     sessions = store.sessions(eid)
     current_index = next(index for index, item in enumerate(sessions)
                          if item["id"] == session["id"])
-    sources = [item for item in reversed(sessions[current_index + 1:])
-               if item["snapshot"].get("findings")]
+    # A crash can precede finding UI events. Provenance-checked files remain
+    # authoritative even when the recovered snapshot has no finding entries.
+    sources = reversed(sessions[current_index + 1:])
     files_by_id: dict[str, dict[str, str]] = {}
     for prior in sources:
         source_root = base_for(store, eid, prior["id"])
@@ -325,7 +326,7 @@ class Worker:
         native_sid = data.get("session_id")
         plan = native_studio_plan(session["config"])
         if (not isinstance(actor_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", actor_id)
-                or (plan.execution_mode != "swarm" and actor_id not in plan.actor_ids)
+                or not plan.allows_actor_id(actor_id)
                 or not isinstance(native_sid, str)
                 or native_sid != "native-" + hashlib.sha256(
                     f"{session['run_id']}:{actor_id}".encode(),
@@ -383,7 +384,7 @@ class Worker:
         try:
             for _ in range(2):
                 code, output = await _docker_output(
-                    "ps", "-aq", "--filter", label, "--format", "{{.Names}}",
+                    "ps", "-a", "--filter", label, "--format", "{{.Names}}",
                 )
                 if code:
                     return False
@@ -395,7 +396,7 @@ class Worker:
                 for name in names:
                     await _docker_output("rm", "-f", name)
             code, output = await _docker_output(
-                "ps", "-aq", "--filter", label, "--format", "{{.Names}}",
+                "ps", "-a", "--filter", label, "--format", "{{.Names}}",
             )
             return code == 0 and not output.strip()
         except OSError:
@@ -418,7 +419,6 @@ class Worker:
         """Mirror the stopped actors and seal exactly this Studio session."""
         session = self.store.session(self.sid)
         plan = native_studio_plan(session["config"])
-        planned = set(plan.actor_ids)
         actors = ("lead",)
         journal_path = self.native_journal_path()
         if journal_path.is_symlink():
@@ -440,7 +440,10 @@ class Worker:
                         include = (row["origin"] == "supervisor"
                                    and event["kind"] == "session_started")
                     else:
-                        include = (actor_id in planned
+                        include = (plan.allows_actor_id(actor_id)
+                                   and (actor_id in plan.actor_ids
+                                        or row["origin"] == "supervisor"
+                                        and event["kind"] == "session_started")
                                    and native_sid == "native-" + hashlib.sha256(
                                        f"{session['run_id']}:{actor_id}".encode(),
                                    ).hexdigest()[:24])
@@ -625,6 +628,7 @@ class Manager:
                     store.append(session["id"], {
                         "kind": "runtime_state", "lifecycle": "stopping", "activity": "idle",
                         "cleanup_verified": snapshot["effective"].get("cleanup_verified") is True,
+                        "recovery_pending": True,
                         **({"recovery_prior_lifecycle": prior} if prior in TERMINAL else {}),
                     })
                 elif snapshot["lifecycle"] not in TERMINAL:
@@ -634,10 +638,40 @@ class Manager:
                     })
 
     async def reconcile_native(self) -> None:
-        """Fence stale native runs before the restarted service accepts requests."""
-        for sid in self.recover_native:
-            await self.ensure_native_cleanup(self.store.session(sid))
-        self.recover_native.clear()
+        """Retry orphan recovery without racing a new run or an owned teardown."""
+        pending = []
+        for engagement in self.store.engagements():
+            for session in self.store.sessions(engagement["id"]):
+                sid = session["id"]
+                if (session.get("runtime") != "native_codex"
+                        or (sid not in self.recover_native
+                            and session["snapshot"]["lifecycle"] != "stopping")):
+                    continue
+                async with self.lock(engagement["id"]):
+                    # An explicit resume/delete may have won this lock first.
+                    try:
+                        session = self.store.session(sid)
+                    except KeyError:
+                        continue
+                    if session["snapshot"]["lifecycle"] not in TERMINAL | {"stopping"}:
+                        continue
+                    worker = self.workers.get(sid)
+                    if worker and (
+                        worker.process and worker.process.returncode is None
+                        or len(worker.tasks) > 2 and not worker.tasks[2].done()
+                    ):
+                        continue
+                    if not await self.ensure_native_cleanup(session):
+                        pending.append(sid)
+        self.recover_native = pending
+
+    async def retry_native_recovery(self, stop: asyncio.Event, *, interval: float = 5) -> None:
+        """Docker and orphan owner locks may become available after service startup."""
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+            except TimeoutError:
+                await self.reconcile_native()
 
     async def ensure_native_cleanup(self, session: dict) -> bool:
         """Retry an unverified native teardown before replacing or deleting its run."""
@@ -662,7 +696,8 @@ class Manager:
             current = self.store.session(sid)
             snapshot = current["snapshot"]
             cleanup_verified = snapshot["effective"].get("cleanup_verified") is True
-        if cleanup_verified and self.store.has_current_seal(current):
+        if (cleanup_verified and self.store.has_current_seal(current)
+                and snapshot["lifecycle"] in TERMINAL):
             return True
         recovery = Worker(self.store, sid, self.scripted)
         owner_dir = (recovery.native_run_root().parent
@@ -684,15 +719,25 @@ class Manager:
                     raise RuntimeError("Native Docker cleanup could not be verified")
                 await recovery.recover_native_files()
         except Exception as exc:
-            self.store.append(sid, {"kind": "runtime_error",
-                                    "error": f"Native recovery failed: {exc}"})
-            self.store.append(sid, {
-                "kind": "runtime_state", "lifecycle": "stopping", "activity": "idle",
-                "cleanup_verified": cleanup_verified,
-            })
+            snapshot = self.store.session(sid)["snapshot"]
+            error = f"Native recovery failed: {exc}"
+            if snapshot["error"] != error:
+                self.store.append(sid, {"kind": "runtime_error", "error": error})
+            if (snapshot["lifecycle"] != "stopping"
+                    or snapshot["effective"].get("cleanup_verified") != cleanup_verified
+                    or snapshot["effective"].get("recovery_pending") is not True):
+                self.store.append(sid, {
+                    "kind": "runtime_state", "lifecycle": "stopping", "activity": "idle",
+                    "cleanup_verified": cleanup_verified, "recovery_pending": True,
+                })
             return False
+        error = self.store.session(sid)["snapshot"]["error"]
+        if (error.startswith("Native recovery failed:")
+                or error == "Native Docker cleanup could not be verified"):
+            self.store.append(sid, {"kind": "runtime_error", "error": ""})
         self.store.append(sid, {
             "kind": "runtime_state", "activity": "idle", "cleanup_verified": True,
+            "recovery_pending": False,
             "lifecycle": (snapshot["effective"].get("recovery_prior_lifecycle")
                           if snapshot["effective"].get("recovery_prior_lifecycle") in TERMINAL
                           else snapshot["lifecycle"] if snapshot["lifecycle"] in TERMINAL

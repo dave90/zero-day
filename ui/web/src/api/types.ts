@@ -50,6 +50,10 @@ export interface Interaction {
 }
 export interface Actor {
   id: string;
+  memory?: string;
+  memory_version?: number;
+  todos?: { id: string; text: string; status: string }[];
+  todo_version?: number;
   parent_id?: string;
   peer_id?: string;
   generation?: number;

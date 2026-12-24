@@ -43,13 +43,15 @@ export function runtimeStatus(state?: SessionState) {
   if (lifecycle === "interrupted")
     return {
       label: "Run interrupted",
-      detail: "The runtime disconnected before reporting completion.",
+      detail: "Conversation and evidence are saved. Send a message to continue with a new runtime.",
       running: false,
     };
   if (lifecycle === "stopping")
     return {
-      label: "Ending session",
-      detail: "Closing this attack’s agents, tools, and sandbox.",
+      label: state.effective.recovery_pending ? "Recovering session" : "Ending session",
+      detail: state.effective.recovery_pending
+        ? "Recovering saved evidence and checking Docker cleanup. Studio retries automatically."
+        : "Closing this attack’s agents, tools, and sandbox.",
       running: true,
     };
   if (Object.keys(state.interactions).length)

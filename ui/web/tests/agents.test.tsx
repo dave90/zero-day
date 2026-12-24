@@ -136,3 +136,27 @@ it("keeps running Swarm children under their parents when a parent finishes", ()
   expect(ids()).toEqual(["lead", "worker-1", "pentester-1", "worker-3",
     "worker-4", "worker-2"]);
 });
+
+it("renders durable native memory and todo state for a selected actor", () => {
+  const session: Session = {
+    id: "session", engagement_id: "attack", created_at: 1, run_id: "run",
+    context_revision: 1, context: "", history_path: null,
+    runtime: "native_codex", config: { execution_mode: "c" },
+    snapshot: { ...emptyState(), lifecycle: "idle", actors: {
+      lead: { id: "lead", subkind: "orchestrator", state: "idle",
+        memory: "Saved notes about account settings", memory_version: 3,
+        todos: [{ id: "settings", text: "Review account settings", status: "in_progress" },
+          { id: "profile", text: "Review profile", status: "completed" }], todo_version: 2 },
+    } },
+  };
+  render(<QueryClientProvider client={new QueryClient()}>
+    <Agents session={session} eid="attack" sid="session" selected="lead" onSelect={() => {}} />
+  </QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "memory" }));
+  expect(screen.getByText("Saved notes about account settings")).toBeVisible();
+  expect(screen.getByText("Version 3")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "todos" }));
+  expect(screen.getByText("Review account settings")).toBeVisible();
+  expect(screen.getByText("in progress")).toBeVisible();
+  expect(screen.getByText("completed")).toBeVisible();
+});

@@ -41,6 +41,15 @@ const running = (): SessionState => ({
 });
 
 describe("assessment progress", () => {
+  it("explains automatic recovery while keeping interrupted history usable", () => {
+    const state = { ...emptyState(), lifecycle: "stopping",
+      effective: { recovery_pending: true } };
+    expect(runtimeStatus(state).label).toBe("Recovering session");
+    expect(runtimeStatus(state).detail).toContain("retries automatically");
+    expect(runtimeStatus({ ...state, lifecycle: "interrupted" }).detail)
+      .toContain("Send a message to continue");
+  });
+
   it("shows actual child work and tools instead of only thinking", () => {
     const status = runtimeStatus(running());
     expect(status.label).toBe("Assessment running");

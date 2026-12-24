@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from typing import Callable
 
 from zero.container.native_layout import NativeLayout, _validate_layout
 from zero.runtime.journal import RuntimeJournal
@@ -64,6 +65,7 @@ class NativeSessionSupervisor:
         self._used_turns: set[str] = set()
         self._active_turn: str | None = None
         self._cancel_requested: set[str] = set()
+        self.turn_wait_credit: Callable[[str], float] | None = None
 
     async def start(self, *, timeout: float = 30) -> None:
         if self._started or self._container_started:
@@ -180,6 +182,10 @@ class NativeSessionSupervisor:
                 raise NativeSessionError("native worker command pipe closed") from exc
 
     async def _wait_for(self, kind: str, turn_id: str | None, *, timeout: float) -> dict:
+        credit = self.turn_wait_credit if kind == "actor_finished" and turn_id is not None else None
+        started = asyncio.get_running_loop().time()
+        initial_credit = credit(turn_id) if credit is not None else 0.0
+
         async def find() -> dict:
             position = 0
             while True:
@@ -196,9 +202,17 @@ class NativeSessionSupervisor:
                     except Exception as exc:  # noqa: BLE001
                         raise NativeSessionError("native event collector failed") from exc
                     raise NativeSessionError("native event stream closed")
+                if credit is not None:
+                    # Credit is host-owned actual blocked time, never the
+                    # model-requested wait duration. Keep observing terminals
+                    # and collector failures even while this clock is paused.
+                    elapsed = asyncio.get_running_loop().time() - started
+                    credited = max(0.0, credit(turn_id) - initial_credit)
+                    if elapsed - credited >= timeout:
+                        raise NativeSessionTimeout(f"timed out waiting for {kind}")
                 await asyncio.sleep(0.02)
         try:
-            return await asyncio.wait_for(find(), timeout)
+            return await find() if credit is not None else await asyncio.wait_for(find(), timeout)
         except TimeoutError as exc:
             raise NativeSessionTimeout(f"timed out waiting for {kind}") from exc
 

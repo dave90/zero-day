@@ -10,22 +10,29 @@ import json
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
+from zero.runtime.native_worker_report import WorkerReportError, validate_worker_report
+
 
 SCHEMA_VERSION = 1
 RUNTIME_KINDS = frozenset({
     "actor_started", "actor_finished", "agent_text_delta", "agent_text_end",
     "action_proposed", "action_started", "action_result", "candidate_finding",
-    "runtime_error", "agent_tool_observation",
+    "runtime_error", "agent_tool_observation", "control_request",
 })
 HOST_KINDS = {
     "supervisor": frozenset({"session_started", "actor_parent", "turn_cancelled",
-                             "session_closed", "runtime_interrupted", "candidate_handoff"}),
+                             "session_closed", "runtime_interrupted", "candidate_handoff",
+                             "actor_budget_renewed"}),
     "scope_guard": frozenset({"scope_decision"}),
     "command_validator": frozenset({"review_decision"}),
-    "operator": frozenset({"operator_decision"}),
+    "operator": frozenset({"operator_decision", "reviewer_recovery"}),
     "finding_validator": frozenset({"finding_verdict"}),
     "hook_observation": frozenset({"action_proposed"}),
     "swarm_board": frozenset({"board_snapshot"}),
+    "native_control": frozenset({"control_response", "memory_updated", "todo_updated",
+                                  "custom_tool_updated", "worker_report_submitted"}),
+    "orchestrator": frozenset({"orchestration_state", "subagent_state",
+                                "operator_message", "operator_answer"}),
 }
 COMMAND_KINDS = frozenset({
     "start_turn", "follow_up_goal", "answer_user", "review_decision",
@@ -34,6 +41,7 @@ COMMAND_KINDS = frozenset({
 CALL_KINDS = frozenset({"action_proposed", "action_started", "action_result"})
 TURN_KINDS = CALL_KINDS | {
     "agent_text_delta", "agent_text_end", "agent_tool_observation", "candidate_finding",
+    "control_request",
 }
 
 
@@ -123,7 +131,8 @@ class HostEvent:
     run_id: str
     event_id: str
     origin: Literal["supervisor", "scope_guard", "command_validator", "operator",
-                    "finding_validator", "hook_observation", "swarm_board"]
+                    "finding_validator", "hook_observation", "swarm_board", "native_control",
+                    "orchestrator"]
     actor_id: str
     kind: str
     payload: dict[str, Any] = field(default_factory=dict)
@@ -141,6 +150,27 @@ class HostEvent:
         if self.kind not in HOST_KINDS.get(self.origin, ()):
             raise ProtocolError(f"{self.origin!r} cannot emit {self.kind!r}")
         _json_payload(self.payload)
+        if self.kind == "reviewer_recovery":
+            if (set(self.payload) != {"failure_id", "scope_digest", "choice", "category", "duration_ms"}
+                    or not isinstance(self.payload["choice"], str)
+                    or self.payload["choice"] not in {"restart", "keep_stopped"}
+                    or not isinstance(self.payload["category"], str)
+                    or self.payload["category"] not in {
+                        "timeout", "cancelled", "invalid_response", "session_failure",
+                        "transport_failure", "internal_error",
+                    }
+                    or type(self.payload["duration_ms"]) is not int
+                    or self.payload["duration_ms"] < 0):
+                raise ProtocolError("reviewer recovery requires a bounded host operator choice")
+            _identifier(self.payload["failure_id"], "failure_id")
+            _identifier(self.payload["scope_digest"], "scope_digest")
+        if self.kind == "worker_report_submitted":
+            try:
+                report = validate_worker_report(self.payload).to_dict()
+            except WorkerReportError as exc:
+                raise ProtocolError("host worker report requires valid normalized data") from exc
+            if self.turn_id is None or set(self.payload) != {"coverage", "summary", "remaining"} or report != self.payload:
+                raise ProtocolError("host worker report requires exact normalized data and turn")
         if self.kind in {"scope_decision", "review_decision", "operator_decision"}:
             if self.turn_id is None or self.call_id is None:
                 raise ProtocolError(f"{self.kind} requires turn_id and call_id")
@@ -169,23 +199,41 @@ class HostEvent:
                 raise ProtocolError("operator_decision has an invalid decision")
         if self.kind == "turn_cancelled" and self.turn_id is None:
             raise ProtocolError("turn_cancelled requires turn_id")
+        if self.kind == "actor_budget_renewed":
+            if (self.turn_id is None or set(self.payload) != {
+                "operator_message_event_id", "previous_turns_started", "turn_limit", "reason",
+            } or self.payload.get("reason") != "operator_followup"
+                    or type(self.payload.get("previous_turns_started")) is not int
+                    or type(self.payload.get("turn_limit")) is not int
+                    or not 1 <= self.payload["previous_turns_started"] <= self.payload["turn_limit"]):
+                raise ProtocolError("actor budget renewal needs a bounded completed goal")
+            _identifier(self.payload["operator_message_event_id"], "operator_message_event_id")
         if self.kind == "candidate_handoff":
             candidates = self.payload.get("candidate_event_ids")
+            reason = self.payload.get("reason")
+            cutoff_key = ("failure_cutoff_position" if reason in {
+                "lead_failed", "pentester_failed", "swarm_worker_failed",
+            } else "submission_cutoff_position" if reason in {
+                "lead_submitted", "pentester_submitted", "swarm_worker_submitted",
+            } else "timeout_cutoff_position")
             if (self.turn_id is None
                     or set(self.payload) != {
                         "candidate_event_ids", "source_command_id",
-                        "timeout_cutoff_position", "reason",
+                        cutoff_key, "reason",
                     }
-                    or self.payload["reason"] not in {
+                    or reason not in {
                         "lead_timeout", "pentester_timeout", "swarm_worker_timeout",
+                        "lead_failed", "pentester_failed", "swarm_worker_failed",
+                        "lead_submitted", "pentester_submitted", "swarm_worker_submitted",
                     }
-                    or type(self.payload["timeout_cutoff_position"]) is not int
-                    or self.payload["timeout_cutoff_position"] < 0
+                    or type(self.payload[cutoff_key]) is not int
+                    or self.payload[cutoff_key] < 0
                     or not isinstance(candidates, list) or not candidates
                     or len(candidates) > 100
+                    or (cutoff_key == "submission_cutoff_position" and len(candidates) != 1)
                     or any(not isinstance(candidate, str) for candidate in candidates)
                     or len(set(candidates)) != len(candidates)):
-                raise ProtocolError("candidate handoff needs bounded timeout provenance")
+                raise ProtocolError("candidate handoff needs bounded source provenance")
             _identifier(self.payload["source_command_id"], "source_command_id")
             for candidate in candidates:
                 _identifier(candidate, "candidate_event_id")

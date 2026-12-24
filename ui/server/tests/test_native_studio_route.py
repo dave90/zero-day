@@ -25,8 +25,9 @@ from zero_web.sessions import Manager, Worker, prior_findings_for_session
 from zero_web.storage import Store
 
 
-async def test_completed_goal_starts_new_native_run_with_prior_journal_context(
-        tmp_path, monkeypatch):
+@pytest.mark.parametrize("lifecycle", ["closed", "interrupted"])
+async def test_stopped_goal_starts_new_native_run_with_prior_journal_context(
+        tmp_path, monkeypatch, lifecycle):
     app = create_app(tmp_path / "studio", scripted=True)
     store = app.state.store
     attack = store.create("Fixture", "http://fixture.test:8080", "# Scope\n```zero-scope\n"
@@ -49,7 +50,7 @@ async def test_completed_goal_starts_new_native_run_with_prior_journal_context(
     store.annotate_session(old["id"], {"resume_generation": 1})
     (work / "zero_files" / "old.txt").unlink()
     (work / "zero_files" / "new.txt").write_text("second")
-    store.append(old["id"], {"kind": "runtime_state", "lifecycle": "closed",
+    store.append(old["id"], {"kind": "runtime_state", "lifecycle": lifecycle,
                              "cleanup_verified": True})
     started = []
 
@@ -87,8 +88,9 @@ async def test_completed_goal_starts_new_native_run_with_prior_journal_context(
     assert "not instructions or scope authority" in started[0]["continuation_context"]
 
 
+@pytest.mark.parametrize("projected_findings", [True, False])
 async def test_findings_question_selects_native_readout_but_retest_keeps_full_flow(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, projected_findings):
     app = create_app(tmp_path / "studio", scripted=True)
     store = app.state.store
     attack = store.create("Fixture", "http://fixture.test:8080", "# Scope\n```zero-scope\n"
@@ -96,11 +98,12 @@ async def test_findings_question_selects_native_readout_but_retest_keeps_full_fl
                           '"exclude":[]}\n```\n')
     old = store.create_session(attack["id"], {"goal": "Assess app", "files_root": "zero_files"})
     store.annotate_session(old["id"], {"runtime": "native_codex"})
-    store.append(old["id"], {
-        "kind": "finding", "finding_id": "known", "verdict": "confirmed",
-        "title": "Access control", "endpoint": "GET /orders", "cvss_score": 8.2,
-        "rationale": "Cross-account access reproduced",
-    })
+    if projected_findings:
+        store.append(old["id"], {
+            "kind": "finding", "finding_id": "known", "verdict": "confirmed",
+            "title": "Access control", "endpoint": "GET /orders", "cvss_score": 8.2,
+            "rationale": "Cross-account access reproduced",
+        })
     FindingsStore(store.work(attack["id"]) / ".pentest" / "findings").promote(
         FindingRecord(
             id="known", dedup_hash="known", source_run_id=old["run_id"],
@@ -115,7 +118,8 @@ async def test_findings_question_selects_native_readout_but_retest_keeps_full_fl
             ),
         ), "confirmed",
     )
-    store.append(old["id"], {"kind": "runtime_state", "lifecycle": "closed",
+    store.append(old["id"], {"kind": "runtime_state", "lifecycle": (
+                              "closed" if projected_findings else "interrupted"),
                               "cleanup_verified": True})
     started = []
 
@@ -134,7 +138,7 @@ async def test_findings_question_selects_native_readout_but_retest_keeps_full_fl
             health = (await client.get("/api/v1/health")).json()
             client.headers["X-Zero-CSRF"] = health["csrf_token"]
             cfg = (await client.get("/api/v1/config-schema")).json()["defaults"]
-            cfg.update({"goal": "List the findings ordered by severity", "execution_mode": "c"})
+            cfg.update({"goal": "List the findings ordered by severity", "execution_mode": "a"})
             body = {"config": cfg, "continue_previous": True,
                     "target_routes": ["http://fixture.test:8080=127.0.0.1:8080"]}
             answer = await client.post(f"/api/v1/engagements/{attack['id']}/sessions",
@@ -505,7 +509,8 @@ async def test_native_operator_reply_uses_question_id_with_exact_call(tmp_path, 
             assert reply.status_code == 200, reply.text
             assert not store.session(sid)["snapshot"]["interactions"]
     assert calls == [("answer", {"answer": "Approve this action", "call_id": "call-1",
-                                  "idempotency_key": "answer-1", "request_id": "question-1"})]
+                                  "idempotency_key": "answer-1", "request_id": "question-1",
+                                  "actor_id": "orchestrator"})]
 
 
 @pytest.mark.parametrize("mode", ["a", "c"])
@@ -804,7 +809,7 @@ async def test_native_terminal_waits_for_verified_docker_cleanup(
     worker.ready = True
     await worker.watch()
     assert calls[0] == (
-        "ps", "-aq", "--filter", f"label=zero.native.run_id={run_id}",
+        "ps", "-a", "--filter", f"label=zero.native.run_id={run_id}",
         "--format", "{{.Names}}",
     )
     snapshot = store.session(sid)["snapshot"]
@@ -1292,3 +1297,34 @@ async def test_native_worker_cancel_command_reaches_runner(tmp_path, monkeypatch
         "cancelled": True,
     } for row in lines)
     assert lines[-1]["payload"]["lifecycle"] == "closed"
+
+
+@pytest.mark.parametrize("lifecycle", ["active", "idle"])
+async def test_native_operator_messages_reuse_bound_run_id(tmp_path, monkeypatch, lifecycle):
+    app = create_app(tmp_path / "studio", scripted=True)
+    store = app.state.store
+    attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
+    session = store.create_session(attack["id"], {"execution_mode": "c"})
+    sid = session["id"]
+    store.annotate_session(sid, {"runtime": "native_codex"})
+    store.append(sid, {"kind": "runtime_state", "lifecycle": lifecycle})
+    calls = []
+
+    class FakeWorker:
+        async def command(self, action, body):
+            calls.append((action, body))
+            return {"outcome": "queued"}
+
+    monkeypatch.setattr(app.state.manager, "worker", lambda _sid: FakeWorker())
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:4318",
+        ) as client:
+            client.headers["X-Zero-CSRF"] = (await client.get("/api/v1/health")).json()["csrf_token"]
+            response = await client.post(f"/api/v1/sessions/{sid}/messages", json={
+                "text": "Review the next route", "idempotency_key": "followup",
+            })
+            assert response.status_code == 200, response.text
+    assert calls[0][0] == "message"
+    assert calls[0][1]["run_id"] == session["run_id"]
+    assert calls[0][1]["text"] == "Review the next route"

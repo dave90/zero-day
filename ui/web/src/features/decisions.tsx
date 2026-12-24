@@ -42,6 +42,7 @@ export function DecisionCard({
           : kind === "questions"
             ? {
                 answer: choice,
+                actor_id: request.actor_id,
                 ...(request.call_id && { call_id: request.call_id }),
               }
             : {

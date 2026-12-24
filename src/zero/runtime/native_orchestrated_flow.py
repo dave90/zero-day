@@ -1,97 +1,50 @@
-"""Candidate lead/pentester/validator control loop for native Codex actors.
+"""Persistent native lead with bounded host-owned specialist dispatch.
 
-The lead returns a bounded JSON dispatch plan. Findings come only from native
-candidate events, and verdicts come only from distinct completed Finding
-Validator turns. The CLI and Studio select it with execution mode c.
+The original lead thread chooses work through native control tools. Only completed
+independent Finding Validators can promote journaled candidate claims.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from dataclasses import dataclass, replace
-from typing import Any, Awaitable, Literal
+from typing import Any, Awaitable, Callable, Literal
 
 from zero.findings.schema import FindingRecord
-from zero.runtime.native_actor_manager import NativeActorManager, NativeActorManagerError
-from zero.runtime.native_candidate_selection import NativeCandidateSelector
-from zero.runtime.native_validation_flow import (
-    CONTINUE_MARKER,
-    NativeValidationAttempt,
-    NativeValidationOutputError,
-    NativeTurnTimeout,
-    completed_actor_message,
-    run_bounded_actor_turns,
-    validate_candidate,
+from zero.runtime.native_worker_report import (
+    WorkerReportError, parse_worker_report, validate_worker_report,
 )
+from zero.runtime.native_actor_manager import NativeActorManager, NativeActorManagerError
+from zero.runtime.native_validation_flow import (
+    CONTINUE_MARKER, NativeValidationAttempt, NativeValidationOutputError,
+    NativeTurnTimeout, completed_actor_message, run_bounded_actor_turns,
+    validate_candidate, wait_or_cancel_turn,
+)
+from zero.runtime.protocol import HostEvent
+from zero.runtime.native_supervisor import NativeSessionTimeout
+
+OrchestratedOutcome = Literal["no_candidates", "candidates", "incomplete", "cancelled", "failed"]
+MAX_GOAL_CHARS = 8_000
+MAX_FINDING_CATALOG_BYTES = 180_000
 
 
-OrchestratedOutcome = Literal["no_candidates", "candidates", "cancelled", "failed"]
-MAX_PLAN_BYTES = 32_768
-MAX_GOAL_CHARS = 2_000
+@dataclass(frozen=True, slots=True)
+class NativePentesterReport:
+    coverage: Literal["complete", "blocked", "unfinished"]
+    summary: str
+    remaining: tuple[str, ...] = ()
 
 
-class NativeDispatchPlanError(ValueError):
-    """The lead did not return a bounded, exact pentester dispatch plan."""
-
-
-def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise NativeDispatchPlanError("duplicate dispatch plan key")
-        result[key] = value
-    return result
-
-
-def parse_native_dispatch_plan(text: str, *, max_pentesters: int) -> tuple[str, ...]:
-    """Only task goals are accepted from model text; it cannot forge a finding."""
-    if type(max_pentesters) is not int or max_pentesters < 0:
-        raise ValueError("max_pentesters must be nonnegative")
+def parse_native_pentester_report(text: str) -> NativePentesterReport:
+    """Parse a bounded coverage report; it has no authority over findings."""
     try:
-        size = len(text.encode("utf-8")) if isinstance(text, str) else -1
-    except UnicodeEncodeError as exc:
-        raise NativeDispatchPlanError("dispatch plan is not UTF-8") from exc
-    if size < 0 or size > MAX_PLAN_BYTES:
-        raise NativeDispatchPlanError("dispatch plan has invalid length")
-    try:
-        raw = json.loads(text, object_pairs_hook=_unique_keys)
-    except (ValueError, RecursionError) as exc:
-        raise NativeDispatchPlanError("dispatch plan must be exact JSON") from exc
-    if not isinstance(raw, dict) or set(raw) != {"pentester_goals"}:
-        raise NativeDispatchPlanError("dispatch plan needs only pentester_goals")
-    goals = raw["pentester_goals"]
-    if not isinstance(goals, list) or len(goals) > max_pentesters:
-        raise NativeDispatchPlanError("dispatch plan exceeds the pentester budget")
-    normalized: list[str] = []
-    for goal in goals:
-        if isinstance(goal, str):
-            task = goal
-        elif isinstance(goal, dict) and "goal" in goal and set(goal) <= {
-            "name", "goal", "routes",
-        }:
-            name = goal.get("name", "")
-            routes = goal.get("routes", [])
-            if (not isinstance(name, str) or len(name) > 100
-                    or any(ord(char) < 32 or ord(char) == 127 for char in name)
-                    or not isinstance(routes, list) or len(routes) > 3
-                    or any(not isinstance(route, str) or not route.strip()
-                           or len(route) > 300
-                           or any(ord(char) < 32 or ord(char) == 127 for char in route)
-                           for route in routes)):
-                raise NativeDispatchPlanError("dispatch plan has invalid goal metadata")
-            task = goal["goal"]
-            if isinstance(task, str) and routes:
-                task += " Assigned routes: " + ", ".join(routes)
-        else:
-            raise NativeDispatchPlanError("dispatch plan needs bounded task goals")
-        if (not isinstance(task, str) or not task.strip()
-                or len(task) > MAX_GOAL_CHARS
-                or any(ord(char) < 32 or ord(char) == 127 for char in task)):
-            raise NativeDispatchPlanError("dispatch plan exceeds the pentester budget")
-        normalized.append(task.strip())
-    if len({goal.casefold() for goal in normalized}) != len(normalized):
-        raise NativeDispatchPlanError("dispatch plan contains duplicate goals")
-    return tuple(normalized)
+        report = parse_worker_report(text)
+    except WorkerReportError as error:
+        if error.errors[0]["code"] in {"json", "duplicate_key"}:
+            raise ValueError(f"pentester report must be exact JSON: {error}") from error
+        raise
+    return NativePentesterReport(report.coverage, report.summary, report.remaining)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +52,12 @@ class NativePentesterTurn:
     actor_id: str
     status: str
     error: str = ""
+    delegated_goal: str = ""
+    coverage: str = "unfinished"
+    summary: str = ""
+    remaining: tuple[str, ...] = ()
+    blocker: str = ""
+    fatal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,14 +68,32 @@ class NativeOrchestratedResult:
     records: tuple[FindingRecord, ...] = ()
     attempts: tuple[NativeValidationAttempt, ...] = ()
     error: str = ""
+    summary: str = ""
+    remaining_goals: tuple[str, ...] = ()
+
+
+@dataclass(slots=True)
+class _Subagent:
+    actor_id: str
+    role: str
+    goal: str
+    task: asyncio.Task | None = None
+    status: str = "queued"
+    result: Any = None
+    text: str = ""
+    error: str = ""
 
 
 class NativeOrchestratedFlow:
-    """One bounded lead recon with validators for completed investigation turns."""
+    """One lead conversation; host executes its bounded native control requests."""
 
     def __init__(self, manager: NativeActorManager, *, lead_actor_id: str = "lead",
                  max_pentesters: int = 3, max_validations: int = 6,
-                 actor_timeout: float = 30, turn_timeout: float = 180) -> None:
+                 actor_timeout: float = 30, turn_timeout: float = 180,
+                 operator_messages: asyncio.Queue[str] | None = None,
+                 operator_reply: Callable[[str], Awaitable[None]] | None = None,
+                 operator_question: Callable[[str, dict], Awaitable[dict]] | None = None,
+                 keep_alive: bool = False) -> None:
         if type(max_pentesters) is not int or max_pentesters < 0:
             raise ValueError("max_pentesters must be nonnegative")
         if type(max_validations) is not int or max_validations < 1:
@@ -129,21 +106,43 @@ class NativeOrchestratedFlow:
         self.max_validations = max_validations
         self.actor_timeout = actor_timeout
         self.turn_timeout = turn_timeout
+        self.operator_messages = operator_messages or asyncio.Queue()
+        self.operator_reply = operator_reply
+        self.operator_question = operator_question
+        self.keep_alive = keep_alive
         self._cancel = asyncio.Event()
-        self._validation_cancel = asyncio.Event()
-        self._actor_slots = asyncio.Semaphore(manager.max_concurrent)
-        self._validator_slots = asyncio.Semaphore(max(1, manager.max_concurrent - 1))
-        self._validation_tasks: list[asyncio.Task[NativeValidationAttempt | None]] = []
-        self._candidate_selector = NativeCandidateSelector(
-            max_validations, triage_followups=True,
-        )
-        self._timed_out_handoff_actors: set[str] = set()
-        self._used = False
+        self._changed = asyncio.Event()
+        self._slots = asyncio.Semaphore(manager.max_concurrent)
+        self._subagents: dict[str, _Subagent] = {}
         self._candidate_actor_ids = [lead_actor_id]
+        self._candidate_validators: dict[str, str] = {}
+        self._pending_verdicts: dict[str, tuple[FindingRecord, NativeValidationAttempt]] = {}
+        self._pentester_count = 0
+        self._validator_count = 0
+        self._requests: dict[tuple[str, str], tuple[str, dict, dict]] = {}
+        self._request_lock = asyncio.Lock()
+        self._used = False
+        self._finalized = False
+        self._summary = ""
+        self._remaining: tuple[str, ...] = ()
+        self._goal = ""
+        self._lead_status = "not_started"
+        self._last_operator_event_id = ""
+        self._control_store: Any = None
 
     def request_cancel(self) -> None:
         self._cancel.set()
-        self._validation_cancel.set()
+        self._changed.set()
+
+    def _event(self, kind: str, payload: dict) -> str:
+        event_id = f"orchestrator-{uuid.uuid4().hex}"
+        self.manager.journal.append_host(HostEvent(
+            session_id=self.manager.planned_session_id(self.lead_actor_id),
+            run_id=self.manager.run_id, event_id=event_id,
+            origin="orchestrator", actor_id=self.lead_actor_id,
+            kind=kind, payload=payload,
+        ))
+        return event_id
 
     async def run(self, goal: str) -> NativeOrchestratedResult:
         if self._used:
@@ -151,422 +150,651 @@ class NativeOrchestratedFlow:
         if not isinstance(goal, str) or not goal.strip():
             raise ValueError("native orchestrated goal must be nonempty")
         self._used = True
+        self._goal = goal
+        self._control_store = self.manager.control_store
+        self.manager.reserve_lead_capacity()
+        self.manager.set_control_handler(self.control)
         result = NativeOrchestratedResult("failed", "unknown", error="native flow interrupted")
-        cleanup_cancelled = False
         try:
-            try:
-                result = await self._run(goal)
-            except asyncio.CancelledError:
-                self.request_cancel()
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self._validation_cancel.set()
-                result = NativeOrchestratedResult(
-                    "failed", "unknown", error=f"{type(exc).__name__}: {exc}",
-                )
+            result = await self._run_lead(goal)
+        except asyncio.CancelledError:
+            self.request_cancel()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            result = self._result("failed", f"{type(exc).__name__}: {exc}")
         finally:
-            # Every queued validator is joined before the actor manager closes;
-            # no task may start a late actor after run() has returned.
-            if not self._validation_cancel.is_set():
+            # No queued child can start after manager teardown. Shield cleanup
+            # even when the caller cancels the session a second time.
+            cleanup = asyncio.create_task(self._cleanup())
+            while not cleanup.done():
                 try:
-                    self._queue_selected(self._candidate_selector.finish())
-                except Exception as exc:  # noqa: BLE001
-                    result = replace(
-                        result, outcome="failed",
-                        error=(result.error + "; " if result.error else "")
-                              + f"candidate selection failed: {type(exc).__name__}: {exc}",
-                    )
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    self.request_cancel()
+                except Exception:  # Cleanup failures become a failed result below.
+                    break
             try:
-                (attempts, validation_error), interrupted = await self._await_cleanup(
-                    self._finish_validations(),
-                )
-                cleanup_cancelled |= interrupted
-                result = replace(result, attempts=attempts)
-                if validation_error:
-                    result = replace(
-                        result, outcome="failed",
-                        error=(result.error + "; " if result.error else "") + validation_error,
-                    )
+                cleanup.result()
             except Exception as exc:  # noqa: BLE001
-                result = replace(result, outcome="failed",
-                                 error=(result.error + "; " if result.error else "")
-                                       + f"validator cleanup failed: {type(exc).__name__}: {exc}")
+                result = replace(result, outcome="failed", error="; ".join(filter(None, (
+                    result.error, f"native actor cleanup failed: {type(exc).__name__}: {exc}",
+                ))))
             try:
-                _, interrupted = await self._await_cleanup(self.manager.close())
-                cleanup_cancelled |= interrupted
+                result = replace(result, pentesters=self._pentesters(), attempts=self._attempts(),
+                                 records=self._records())
             except Exception as exc:  # noqa: BLE001
-                result = replace(result, outcome="failed",
-                                 error=(result.error + "; " if result.error else "")
-                                       + f"native actor cleanup failed: {type(exc).__name__}")
-            # Replay all acknowledged candidates, including those from failed
-            # turns, after validators and teardown have settled.
-            try:
-                actor_ids = tuple(actor_id for actor_id in self._candidate_actor_ids
-                                  if self._actor_exists(actor_id))
-                result = replace(result, records=self._records(actor_ids))
-            except Exception as exc:  # noqa: BLE001
-                result = replace(
-                    result, outcome="failed",
-                    error=(result.error + "; " if result.error else "")
-                          + f"candidate projection failed: {type(exc).__name__}: {exc}",
-                )
-        if cleanup_cancelled:
-            raise asyncio.CancelledError
+                result = replace(result, outcome="failed", error="; ".join(filter(None, (
+                    result.error, f"candidate projection failed: {type(exc).__name__}: {exc}",
+                ))))
         return result
 
-    async def _await_cleanup(self, operation: Awaitable[Any]) -> tuple[Any, bool]:
-        task = asyncio.ensure_future(operation)
-        interrupted = False
-        while True:
-            try:
-                return await asyncio.shield(task), interrupted
-            except asyncio.CancelledError:
-                # A second caller cancellation must not abandon validator or
-                # actor teardown while their native containers still exist.
-                self.request_cancel()
-                interrupted = True
-                if task.done():
-                    return task.result(), interrupted
-
-    def _actor_exists(self, actor_id: str) -> bool:
+    async def _cleanup(self) -> None:
+        self.request_cancel()
+        tasks = [item.task for item in self._subagents.values() if item.task is not None]
+        await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            self.manager.actor(actor_id)
-        except NativeActorManagerError:
-            return False
-        return True
+            self._commit_pending_verdicts()
+        finally:
+            await self.manager.close()
 
-    async def _run(self, goal: str) -> NativeOrchestratedResult:
+    async def _run_lead(self, goal: str) -> NativeOrchestratedResult:
         if self._cancel.is_set():
-            return NativeOrchestratedResult("cancelled", "not_started")
-        lead_status, turn_id, early = await self._run_lead(goal)
-        if early is not None:
-            return early
-        if self._cancel.is_set() or lead_status == "cancelled":
-            return NativeOrchestratedResult(
-                "cancelled", lead_status,
-                records=self._records((self.lead_actor_id,)),
-            )
-        if lead_status != "completed":
-            return NativeOrchestratedResult(
-                "failed", lead_status, records=self._records((self.lead_actor_id,)),
-            )
-
-        try:
-            plan = parse_native_dispatch_plan(
-                completed_actor_message(
-                    self.manager, self.manager.actor(self.lead_actor_id).session_id,
-                    self.lead_actor_id, turn_id,
-                ),
-                max_pentesters=self.max_pentesters,
-            )
-        except (NativeValidationOutputError, NativeDispatchPlanError) as exc:
-            return NativeOrchestratedResult(
-                "failed", lead_status, records=self._records((self.lead_actor_id,)),
-                error=f"lead dispatch plan: {exc}",
-            )
-
-        pentesters = await self._dispatch(plan, goal)
-        eligible_actors = (self.lead_actor_id,) + tuple(
-            turn.actor_id for turn in pentesters
-            if turn.status == "completed" or turn.actor_id in self._timed_out_handoff_actors
-        )
-        records = self._records(eligible_actors)
-        if self._cancel.is_set():
-            return NativeOrchestratedResult("cancelled", lead_status, pentesters, records)
-        # A peer may exhaust one native wait while other independent actors
-        # complete. Keep its error visible, but do not discard the completed
-        # investigation and validator evidence. Startup, teardown, and other
-        # peer errors still fail the run.
-        failures = [turn for turn in pentesters if turn.error or turn.status != "completed"]
-        hard_failures = [turn for turn in failures if turn.status != "timed_out"]
-        completed_peer = any(turn.status == "completed" for turn in pentesters)
-        failure_report = "; ".join(
-            f"{turn.actor_id}: {turn.error or turn.status}" for turn in failures
-        )
-        if hard_failures or (failures and not completed_peer):
-            return NativeOrchestratedResult(
-                "failed", lead_status, pentesters, records,
-                error=failure_report,
-            )
-        if not records:
-            return NativeOrchestratedResult(
-                "no_candidates", lead_status, pentesters, error=failure_report,
-            )
-        return NativeOrchestratedResult(
-            "cancelled" if self._cancel.is_set() else "candidates", lead_status,
-            pentesters, records, error=failure_report,
-        )
-
-    async def _run_lead(self, goal: str) -> tuple[str, str, NativeOrchestratedResult | None]:
-        async with self._actor_slots:
-            lead = await self.manager.start_actor(
-                "lead", self.lead_actor_id, timeout=self.actor_timeout,
-            )
+            return self._result("cancelled")
+        lead = await self.manager.start_actor("lead", self.lead_actor_id,
+                                              timeout=self.actor_timeout)
+        prompt = self._lead_prompt(goal)
+        number, goal_turns, goal_number = 0, 0, 1
+        while goal_turns < self.manager.turn_budgets["lead"]:
+            number += 1
+            goal_turns += 1
             if self._cancel.is_set():
-                await self.manager.close_actor(lead.actor_id)
-                return "not_started", "", NativeOrchestratedResult("cancelled", "not_started")
+                return self._result("cancelled")
+            self._event("orchestration_state", {"phase": "running", "summary": "",
+                                                "goal_number": goal_number, "goal": self._goal})
+            turn_id = f"lead-{number}"
+            phase = "start"
             try:
-                lead_status, turn_id = await run_bounded_actor_turns(
-                    self.manager, self._cancel, actor_id=lead.actor_id,
-                    session_id=lead.session_id, first_turn_id="lead-1",
-                    first_prompt=self._lead_prompt(goal), turn_timeout=self.turn_timeout,
-                    max_turns=self.manager.turn_budgets["lead"],
-                    on_completed_turn=lambda completed_turn: self._queue_completed_turn(
-                        lead.actor_id, completed_turn,
-                    ),
-                    continuation_prompt=self._lead_continuation_prompt,
+                await asyncio.wait_for(self.manager.start_turn(
+                    lead.actor_id, prompt, turn_id=turn_id,
+                ), self.turn_timeout)
+                phase = "wait"
+                terminal = await wait_or_cancel_turn(
+                    self.manager, self._cancel, lead.actor_id, turn_id, self.turn_timeout,
                 )
-            except NativeTurnTimeout as exc:
-                # A timed-out turn is eligible only after verified teardown and
-                # the host's sealed, cutoff-bounded candidate handoff.
+            except (TimeoutError, NativeSessionTimeout):
+                self._lead_status = "timed_out"
                 await self.manager.close_actor(lead.actor_id)
                 if self._cancel.is_set():
-                    return "cancelled", exc.turn_id, NativeOrchestratedResult(
-                        "cancelled", "cancelled",
+                    return self._result("cancelled")
+                # Only manager.wait_turn records a trustworthy timeout cutoff.
+                # Start timeouts have no eligible source command handoff.
+                if phase == "wait":
+                    self.manager.seal_timeout_handoff(lead.actor_id, turn_id, max_candidates=100)
+                return self._result("failed", "lead turn timed out")
+            self._lead_status = terminal["payload"]["status"]
+            if self._cancel.is_set():
+                return self._result("cancelled")
+            if self._lead_status != "completed":
+                return self._result("failed", self._actor_error(lead.actor_id, turn_id))
+            try:
+                text = completed_actor_message(self.manager, lead.session_id,
+                                               lead.actor_id, turn_id)
+            except NativeValidationOutputError:
+                text = ""
+            if text and text != CONTINUE_MARKER:
+                self._summary = text
+            reply = text if text and text != CONTINUE_MARKER else (
+                self._summary if self._finalized else ""
+            )
+            if reply and self.operator_reply is not None:
+                await self.operator_reply(reply)
+            if self._finalized:
+                if not self.keep_alive:
+                    await asyncio.gather(*(item.task for item in self._subagents.values()
+                                           if item.task is not None), return_exceptions=True)
+                    return self._result()
+                incoming = await self._next_message()
+                if incoming is None:
+                    return self._result("cancelled")
+                self.manager.renew_lead_turn_budget(
+                    lead.actor_id, completed_turn_id=turn_id,
+                    operator_message_event_id=self._last_operator_event_id,
+                )
+                goal_turns = 0
+                goal_number += 1
+                self._finalized = False
+                self._remaining = ()
+                self._goal = incoming
+                prompt = "Continue this conversation for the operator's message:\n" + incoming
+            else:
+                incoming = self._take_message()
+                prompt = ("Operator message:\n" + incoming if incoming is not None else
+                          "Continue coordinating the goal with native control tools. Read worker "
+                          "results and independent verdicts as needed. Use finalize when ready.")
+        return self._result("incomplete", "lead turn budget exhausted")
+
+    def _take_message(self) -> str | None:
+        try:
+            message = self.operator_messages.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+        self._last_operator_event_id = self._event("operator_message", {"text": message})
+        return message
+
+    async def _next_message(self) -> str | None:
+        message = self._take_message()
+        if message is not None:
+            return message
+        getter = asyncio.create_task(self.operator_messages.get())
+        stop = asyncio.create_task(self._cancel.wait())
+        try:
+            await asyncio.wait({getter, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if getter.done():
+                message = getter.result()
+                self._last_operator_event_id = self._event("operator_message", {"text": message})
+                return message
+            return None
+        finally:
+            for task in (getter, stop):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(getter, stop, return_exceptions=True)
+
+    async def control(self, actor_id: str, tool: str, arguments: dict,
+                      request_id: str, *, turn_id: str | None = None) -> dict:
+        """Actor identity is bound by the supervisor, never accepted in arguments."""
+        actor = self.manager.actor(actor_id)
+        if not isinstance(arguments, dict):
+            raise ValueError("native control arguments must be an object")
+        if len(json.dumps(arguments, allow_nan=False).encode()) > 65_536:
+            raise ValueError("native control arguments exceed the bounded request size")
+        # Dispatch and state mutations must not duplicate after transport retries.
+        # Long waits/questions run outside the mutation lock so children can use state.
+        if tool in {"await_subagents", "ask_user"}:
+            return await self._control(actor_id, actor.role, tool, arguments, turn_id=turn_id)
+        async with self._request_lock:
+            key = (actor_id, request_id)
+            previous = self._requests.get(key)
+            if previous is not None:
+                prior_tool, prior_arguments, response = previous
+                if prior_tool != tool or prior_arguments != arguments:
+                    raise ValueError("control request ID reused with different arguments")
+                return response
+            result = await self._control(actor_id, actor.role, tool, arguments, turn_id=turn_id)
+            self._requests[key] = (tool, dict(arguments), result)
+            return result
+
+    async def _control(self, actor_id: str, role: str, tool: str, args: dict, *,
+                       turn_id: str | None = None) -> dict:
+        if self._cancel.is_set():
+            return {"status": "cancelled"}
+        if tool == "ask_user":
+            question = args.get("question")
+            options = args.get("options", [])
+            if (set(args) - {"question", "options"} or not isinstance(question, str)
+                    or not question.strip() or len(question) > MAX_GOAL_CHARS
+                    or not isinstance(options, list) or len(options) > 20
+                    or any(not isinstance(option, str) or len(option) > 1_000
+                           for option in options)):
+                raise ValueError("ask_user requires a bounded question and options")
+            if self.operator_question is None:
+                return {"status": "unavailable", "reason": "operator questions unavailable"}
+            return await self.operator_question(actor_id, args)
+        lead_tools = {"dispatch_pentester", "dispatch_validator", "list_subagents",
+                      "await_subagents", "read_subagent_result", "finalize",
+                      "list_findings", "read_finding"}
+        if tool in lead_tools:
+            if actor_id != self.lead_actor_id or role != "lead":
+                raise ValueError("orchestration tools require the original lead")
+            allowed = {
+                "dispatch_pentester": {"goal"}, "dispatch_validator": {"candidate_id"},
+                "list_subagents": set(), "await_subagents": {"actor_ids", "timeout"},
+                "read_subagent_result": {"actor_id", "result_ref", "offset", "limit"},
+                "list_findings": {"offset", "limit"}, "read_finding": {"finding_id"},
+                "finalize": {"summary", "remaining"},
+            }
+            if set(args) - allowed[tool]:
+                raise ValueError("unknown orchestration arguments")
+            if self._finalized and tool in {"dispatch_pentester", "dispatch_validator"}:
+                return {"status": "goal_closed", "reason": "current goal is finalized"}
+            if tool == "dispatch_pentester":
+                return self._dispatch_pentester(args)
+            if tool == "dispatch_validator":
+                return self._dispatch_validator(args)
+            if tool == "list_subagents":
+                return {"subagents": [self._subagent_view(item)
+                                      for item in self._subagents.values()]}
+            if tool == "await_subagents":
+                return await self._await_subagents(actor_id, args)
+            if tool == "read_subagent_result":
+                return self._read_result(args)
+            if tool == "list_findings":
+                return self._list_findings(args)
+            if tool == "read_finding":
+                return self._candidate(args.get("finding_id")).model_dump(mode="json")
+            return self._finalize(args)
+        if tool == "submit_worker_report" and (
+            turn_id is None or turn_id != self.manager.active_turn_id(actor_id)
+        ):
+            return {"error": "worker report requires its current host-bound turn"}
+        return await self._control_store.call(actor_id, role, tool, args, turn_id=turn_id)
+
+    def _dispatch_pentester(self, args: dict) -> dict:
+        goal = args.get("goal")
+        if not isinstance(goal, str) or not goal.strip() or len(goal) > MAX_GOAL_CHARS:
+            raise ValueError("pentester goal must be bounded nonempty text")
+        if self._pentester_count >= self.max_pentesters:
+            return {"status": "budget_exhausted", "reason": "pentester budget exhausted"}
+        self._pentester_count += 1
+        actor_id = f"pentester-{self._pentester_count}"
+        item = _Subagent(actor_id, "pentester", goal.strip())
+        self._subagents[actor_id] = item
+        self._candidate_actor_ids.append(actor_id)
+        item.task = asyncio.create_task(self._run_pentester(item))
+        self._publish_subagent(item)
+        return self._subagent_view(item)
+
+    def _candidate(self, candidate_id: Any) -> FindingRecord:
+        if not isinstance(candidate_id, str) or not candidate_id:
+            raise ValueError("candidate_id must reference an acknowledged candidate")
+        for record in self._records():
+            if candidate_id in {record.id, record.source_event_id}:
+                return record
+        raise ValueError("unknown journaled candidate ID")
+
+    def _dispatch_validator(self, args: dict) -> dict:
+        record = self._candidate(args.get("candidate_id"))
+        if record.validation is not None:
+            return {"status": "settled", "finding_id": record.id,
+                    "verdict": record.validation.verdict}
+        previous = self._candidate_validators.get(record.source_event_id)
+        if previous is not None and not self._subagents[previous].task.done():
+            return self._subagent_view(self._subagents[previous])
+        if self._validator_count >= self.max_validations:
+            return {"status": "budget_exhausted", "reason": "validator budget exhausted"}
+        self.manager.seal_candidate_handoff(record.submitted_by, record.source_event_id)
+        self._validator_count += 1
+        index = self._validator_count
+        actor_id = f"finding-validator-{index}"
+        item = _Subagent(actor_id, "finding_validator", record.source_event_id)
+        self._subagents[actor_id] = item
+        self._candidate_validators[record.source_event_id] = actor_id
+        item.task = asyncio.create_task(self._run_validator(item, index, record))
+        self._publish_subagent(item)
+        return self._subagent_view(item)
+
+    async def _run_validator(self, item: _Subagent, index: int,
+                             record: FindingRecord) -> None:
+        try:
+            async with self._slots:
+                if self._cancel.is_set():
+                    item.status = "cancelled"
+                    return
+                item.status = "running"
+                self._publish_subagent(item)
+                attempt = await validate_candidate(
+                    self.manager, self._cancel, index, record, record.submitted_by,
+                    actor_timeout=self.actor_timeout, turn_timeout=self.turn_timeout,
+                    defer_pending=True,
+                )
+                if attempt.outcome == "pending":
+                    self._pending_verdicts[record.source_event_id] = (record, attempt)
+                elif attempt.outcome in {"confirmed", "rejected"}:
+                    self._pending_verdicts.pop(record.source_event_id, None)
+                item.result = attempt
+                item.status = "completed" if attempt.outcome != "unvalidated" else "failed"
+                item.error = attempt.reason
+                item.text = json.dumps({"finding_id": record.id, "outcome": attempt.outcome,
+                                        "reason": attempt.reason,
+                                        "validation": (attempt.validation.model_dump(mode="json")
+                                                       if attempt.validation else None)})
+        except Exception as exc:  # noqa: BLE001
+            item.status = "failed"
+            item.error = f"{type(exc).__name__}: {exc}"
+            item.result = NativeValidationAttempt(record.source_event_id, record.id,
+                                                  item.actor_id, "unvalidated", item.error)
+        finally:
+            self._publish_subagent(item)
+
+    async def _run_pentester(self, item: _Subagent) -> None:
+        turn_id = item.actor_id + "-turn"
+        report = NativePentesterTurn(item.actor_id, "not_started", delegated_goal=item.goal)
+        try:
+            async with self._slots:
+                if self._cancel.is_set():
+                    item.status = "cancelled"
+                    return
+                item.status = "running"
+                self._publish_subagent(item)
+                handle = await self.manager.start_actor(
+                    "pentester", item.actor_id, timeout=self.actor_timeout,
+                    parent_id=self.lead_actor_id,
+                )
+                try:
+                    status, turn_id = await run_bounded_actor_turns(
+                        self.manager, self._cancel, actor_id=item.actor_id,
+                        session_id=handle.session_id, first_turn_id=turn_id,
+                        first_prompt=self._pentester_prompt(item.goal),
+                        turn_timeout=self.turn_timeout,
+                        max_turns=self.manager.turn_budgets["pentester"],
                     )
-                if exc.phase != "wait":
-                    raise
-                # Seal the manager's bounded source-turn set before applying
-                # the smaller validator budget. Truncating here would hide a
-                # later distinct category from candidate selection.
-                sealed = self.manager.seal_timeout_handoff(
-                    lead.actor_id, exc.turn_id, max_candidates=100,
-                )
-                self._offer_records(sealed)
-                return "timed_out", exc.turn_id, NativeOrchestratedResult(
-                    "failed", "timed_out", records=self._records((lead.actor_id,)),
-                    error=f"lead TimeoutError before dispatch plan: {exc}",
-                )
-            await self.manager.close_actor(lead.actor_id)
-            self.manager.project_candidate_findings(lead.actor_id)
-            return lead_status, turn_id, None
-
-    async def _queue_completed_turn(self, actor_id: str, turn_id: str) -> None:
-        if self._cancel.is_set() or self._validation_cancel.is_set():
-            return
-        records = self.manager.project_candidate_findings(actor_id).records
-        self._offer_records(tuple(record for record in records
-                                  if record.source_turn_id == turn_id
-                                  and record.validation is None))
-
-    def _offer_records(self, records: tuple[FindingRecord, ...]) -> None:
-        if self._cancel.is_set() or self._validation_cancel.is_set():
-            return
-        self._queue_selected(self._candidate_selector.offer(records))
-
-    def _queue_selected(self, records: tuple[FindingRecord, ...]) -> None:
-        if self._cancel.is_set() or self._validation_cancel.is_set():
-            return
-        for record in records:
-            index = len(self._validation_tasks) + 1
-            self._validation_tasks.append(asyncio.create_task(
-                self._validate_queued(index, record),
-            ))
-
-    async def _validate_queued(self, index: int, record: FindingRecord
-                               ) -> NativeValidationAttempt | None:
-        async with self._validator_slots:
-            async with self._actor_slots:
-                if self._validation_cancel.is_set():
-                    return None
-                return await validate_candidate(
-                    self.manager, self._validation_cancel, index, record,
-                    record.submitted_by, actor_timeout=self.actor_timeout,
-                    turn_timeout=self.turn_timeout,
-                )
-
-    async def _finish_validations(self) -> tuple[tuple[NativeValidationAttempt, ...], str]:
-        outcomes = await asyncio.gather(*self._validation_tasks, return_exceptions=True)
-        attempts = tuple(outcome for outcome in outcomes
-                         if isinstance(outcome, NativeValidationAttempt))
-        error = next((f"validator setup failed: {type(outcome).__name__}: {outcome}"
-                      for outcome in outcomes if isinstance(outcome, BaseException)
-                      and not (self._cancel.is_set()
-                               and isinstance(outcome, asyncio.CancelledError))), "")
-        return attempts, error
-
-    async def _dispatch(self, plan: tuple[str, ...], original_goal: str,
-                        ) -> tuple[NativePentesterTurn, ...]:
-        self._candidate_actor_ids.extend(f"pentester-{index}" for index in range(1, len(plan) + 1))
-        # The shared semaphore accounts for pentesters and validators together.
-        # A completed pentester releases its slot while peers keep investigating.
-        pentester_slots = asyncio.Semaphore(self.manager.max_concurrent)
-
-        async def run_one(index: int, delegated_goal: str) -> NativePentesterTurn:
-            actor_id = f"pentester-{index}"
-            turn_id = f"pentest-{index}"
-            async with pentester_slots:
-                async with self._actor_slots:
-                    if self._cancel.is_set():
-                        return NativePentesterTurn(actor_id, "not_started")
-                    try:
-                        handle = await self.manager.start_actor(
-                            "pentester", actor_id, timeout=self.actor_timeout,
-                            parent_id=self.lead_actor_id,
-                        )
+                    item.status = status
+                    if status == "completed":
                         try:
-                            if self._cancel.is_set():
-                                return NativePentesterTurn(actor_id, "not_started")
-                            status, _last_turn_id = await run_bounded_actor_turns(
-                                self.manager, self._cancel, actor_id=actor_id,
-                                session_id=handle.session_id, first_turn_id=turn_id,
-                                first_prompt=self._pentester_prompt(original_goal, delegated_goal),
-                                turn_timeout=self.turn_timeout,
-                                max_turns=self.manager.turn_budgets["pentester"],
-                                on_completed_turn=lambda completed_turn: self._queue_completed_turn(
-                                    actor_id, completed_turn,
-                                ),
-                                continuation_prompt=lambda number: (
-                                    self._pentester_continuation_prompt(number, delegated_goal)
-                                ),
+                            submitted = self._completed_worker_report(
+                                handle.session_id, item.actor_id, turn_id,
                             )
-                            return NativePentesterTurn(actor_id, status)
-                        finally:
-                            await self.manager.close_actor(actor_id)
-                    except NativeTurnTimeout as exc:
-                        if exc.phase == "wait" and not self._cancel.is_set():
                             try:
-                                # The actor has been closed by the inner finally.
-                                # Only the host-cutoff seal makes this incomplete
-                                # turn's acknowledged candidates eligible.
-                                sealed = self.manager.seal_timeout_handoff(
-                                    actor_id, exc.turn_id, max_candidates=100,
+                                item.text = completed_actor_message(
+                                    self.manager, handle.session_id, item.actor_id, turn_id,
                                 )
-                                self._offer_records(sealed)
-                                if sealed:
-                                    self._timed_out_handoff_actors.add(actor_id)
-                            except Exception as handoff_exc:  # noqa: BLE001
-                                return NativePentesterTurn(
-                                    actor_id, "failed",
-                                    f"{type(exc).__name__}: {exc}; timeout handoff failed: "
-                                    f"{type(handoff_exc).__name__}: {handoff_exc}",
-                                )
-                            return NativePentesterTurn(
-                                actor_id, "timed_out", f"{type(exc).__name__}: {exc}",
+                            except NativeValidationOutputError:
+                                if submitted is None:
+                                    raise
+                            coverage = (validate_worker_report(submitted) if submitted is not None
+                                        else parse_native_pentester_report(item.text))
+                            report = NativePentesterTurn(
+                                item.actor_id, status, delegated_goal=item.goal,
+                                coverage=coverage.coverage, summary=coverage.summary,
+                                remaining=coverage.remaining,
                             )
-                        return NativePentesterTurn(
-                            actor_id, "failed", f"{type(exc).__name__}: {exc}",
-                        )
+                        except (ValueError, NativeValidationOutputError) as exc:
+                            item.error = f"coverage report unavailable: {exc}"
+                    else:
+                        item.error = self._actor_error(item.actor_id, turn_id)
+                finally:
+                    try:
+                        await self.manager.close_actor(item.actor_id)
                     except Exception as exc:  # noqa: BLE001
-                        return NativePentesterTurn(
-                            actor_id, "failed", f"{type(exc).__name__}: {exc}",
-                        )
+                        report = replace(report, fatal=True)
+                        raise RuntimeError(f"container removal failed: {exc}") from exc
+                if item.status == "failed" and not self._cancel.is_set():
+                    self.manager.seal_failed_handoff(item.actor_id, turn_id, max_candidates=100)
+        except NativeTurnTimeout as exc:
+            item.status = "timed_out"
+            item.error = str(exc)
+            if exc.phase == "wait" and not self._cancel.is_set():
+                try:
+                    self.manager.seal_timeout_handoff(item.actor_id, exc.turn_id,
+                                                      max_candidates=100)
+                except Exception as handoff_exc:  # noqa: BLE001
+                    report = replace(report, fatal=True)
+                    item.error += f"; timeout handoff failed: {handoff_exc}"
+        except Exception as exc:  # noqa: BLE001
+            item.status = "failed"
+            item.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            if report.status == "not_started":
+                report = replace(report, status=item.status, error=item.error,
+                                 remaining=(item.goal,))
+            item.result = report
+            self._publish_subagent(item)
 
-        return tuple(await asyncio.gather(*(
-            run_one(index, delegated_goal) for index, delegated_goal in enumerate(plan, 1)
-        )))
+    def _completed_worker_report(self, session_id: str, actor_id: str,
+                                 turn_id: str) -> dict | None:
+        report = self._control_store.report_for(actor_id, turn_id)
+        if report is None:
+            return None
+        rows = [row for row in self.manager.journal.events_after(session_id)
+                if row["event"]["actor_id"] == actor_id
+                and row["event"]["run_id"] == self.manager.run_id
+                and row["event"]["turn_id"] == turn_id]
+        submissions = [row for row in rows if row["origin"] == "native_control"
+                       and row["event"]["kind"] == "worker_report_submitted"]
+        terminals = [row for row in rows if row["origin"] == "runtime"
+                     and row["event"]["kind"] == "actor_finished"]
+        if (len(submissions) != 1 or len(terminals) != 1
+                or submissions[0]["position"] >= terminals[0]["position"]
+                or terminals[0]["event"]["payload"].get("status") != "completed"
+                or submissions[0]["event"]["payload"] != report):
+            raise ValueError("worker report has no matching completed-turn provenance")
+        return report
 
-    def _records(self, actor_ids: tuple[str, ...]) -> tuple[FindingRecord, ...]:
-        by_id: dict[str, FindingRecord] = {}
-        for actor_id in actor_ids:
+    def _subagent_view(self, item: _Subagent) -> dict:
+        return {"actor_id": item.actor_id, "role": item.role, "status": item.status,
+                "goal": item.goal, "result_ref": item.actor_id, "error": item.error}
+
+    def _publish_subagent(self, item: _Subagent) -> None:
+        self._event("subagent_state", self._subagent_view(item))
+        self._changed.set()
+
+    async def _await_subagents(self, actor_id: str, args: dict) -> dict:
+        actor_ids = args.get("actor_ids", [
+            actor_id for actor_id, item in self._subagents.items()
+            if item.task is not None and not item.task.done()
+        ])
+        if not isinstance(actor_ids, list) or any(
+            not isinstance(actor_id, str) or actor_id not in self._subagents
+            for actor_id in actor_ids
+        ):
+            raise ValueError("await_subagents needs known actor IDs")
+        timeout = args.get("timeout", min(30, self.turn_timeout))
+        if (type(timeout) not in {int, float} or not 0 <= timeout <= self.turn_timeout):
+            raise ValueError("invalid subagent wait timeout")
+        # Capture once: a delayed request must never credit a subsequent turn.
+        wait_clock = self.manager.lead_wait_clock(actor_id)
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            self._changed.clear()
+            message = self._take_message()
+            views = [self._subagent_view(self._subagents[key]) for key in actor_ids]
+            if message is not None:
+                return {"status": "operator_message", "message": message, "subagents": views}
+            if self._cancel.is_set():
+                return {"status": "cancelled", "subagents": views}
+            if any(self._subagents[key].task is None or self._subagents[key].task.done()
+                   for key in actor_ids) or not actor_ids:
+                return {"status": "ready", "subagents": views}
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return {"status": "timeout", "subagents": views}
+            changed = asyncio.create_task(self._changed.wait())
+            message_task = asyncio.create_task(self.operator_messages.get())
+            try:
+                with wait_clock.blocked():
+                    await asyncio.wait({changed, message_task}, timeout=remaining,
+                                       return_when=asyncio.FIRST_COMPLETED)
+                if message_task.done():
+                    message = message_task.result()
+                    self._last_operator_event_id = self._event("operator_message", {"text": message})
+                    return {"status": "operator_message", "message": message,
+                            "subagents": [self._subagent_view(self._subagents[key])
+                                          for key in actor_ids]}
+            finally:
+                for task in (changed, message_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(changed, message_task, return_exceptions=True)
+
+    def _read_result(self, args: dict) -> dict:
+        actor_id = args.get("actor_id", args.get("result_ref"))
+        if "result_ref" in args and args["result_ref"] != actor_id:
+            raise ValueError("result reference does not match actor")
+        if not isinstance(actor_id, str) or actor_id not in self._subagents:
+            raise ValueError("unknown subagent result reference")
+        item = self._subagents[actor_id]
+        offset, limit = args.get("offset", 0), args.get("limit", 16_384)
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 32_768:
+            raise ValueError("invalid result page")
+        text = item.text or item.error
+        return {**self._subagent_view(item), "text": text[offset:offset + limit],
+                "offset": offset, "total_chars": len(text),
+                "next_offset": offset + limit if offset + limit < len(text) else None,
+                "candidate_ids": [record.source_event_id for record in self._records()
+                                  if record.submitted_by == actor_id]}
+
+    def _list_findings(self, args: dict) -> dict:
+        offset, limit = args.get("offset", 0), args.get("limit", 20)
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid finding catalog page")
+        records = self._records()
+        page: list[dict] = []
+        size = 512  # Leave room for the page envelope and array punctuation.
+        for record in records[offset:offset + limit]:
+            finding = record.finding
+            metadata = {
+                "id": record.id,
+                "finding": {"title": finding.title[:256], "endpoint": finding.endpoint[:512],
+                            "method": finding.method[:16], "cwe": finding.cwe[:64],
+                            "severity_hint": finding.severity_hint[:32]},
+                "validation": {"verdict": record.validation.verdict} if record.validation else None,
+                "submitted_by": record.submitted_by,
+                "source_event_id": record.source_event_id,
+                "validated_by": record.validated_by,
+            }
+            item_size = len(json.dumps(metadata, allow_nan=False).encode())
+            # Metadata can contain escaped Unicode. Count serialized bytes as
+            # well as records so the control transport always carries this page.
+            if page and size + item_size > MAX_FINDING_CATALOG_BYTES:
+                break
+            page.append(metadata)
+            size += item_size + 2
+        next_offset = offset + len(page)
+        return {"findings": page, "offset": offset, "limit": limit, "total": len(records),
+                "next_offset": next_offset if next_offset < len(records) else None}
+
+    def _commit_pending_verdicts(self) -> None:
+        for candidate_event_id, (record, attempt) in tuple(self._pending_verdicts.items()):
+            latest = self._subagents[self._candidate_validators[candidate_event_id]]
+            if latest.task is not None and not latest.task.done():
+                continue
+            assert attempt.validation is not None
+            self.manager.commit_finding_verdict(
+                candidate_actor_id=record.submitted_by,
+                candidate_event_id=candidate_event_id,
+                validator_actor_id=attempt.validator_actor_id,
+                validator_turn_id=attempt.validator_turn_id,
+                validation=attempt.validation,
+            )
+            del self._pending_verdicts[candidate_event_id]
+
+    def _finalize(self, args: dict) -> dict:
+        summary = args.get("summary", "")
+        remaining = args.get("remaining", [])
+        if not isinstance(summary, str) or not summary.strip() or len(summary) > 32_768:
+            raise ValueError("finalize needs a bounded nonempty summary")
+        if (not isinstance(remaining, list) or len(remaining) > 100
+                or any(not isinstance(goal, str) or not goal.strip() or len(goal) > MAX_GOAL_CHARS
+                       for goal in remaining)):
+            raise ValueError("finalize remaining goals are invalid")
+        self._summary = summary
+        self._remaining = tuple(remaining)
+        # A goal can idle while the same conversation later receives missing
+        # evidence. Keep independent pending attempts provisional until this
+        # persistent session ends so another completed validator can settle them.
+        if not self.keep_alive:
+            self._commit_pending_verdicts()
+        result = self._result()
+        # Preserve unresolved work at the point the lead chose to finalize.
+        self._remaining = result.remaining_goals
+        self._finalized = True
+        pending = list(result.remaining_goals)
+        self._event("orchestration_state", {"phase": "idle", "summary": summary,
+                                            "outcome": result.outcome, "pending": pending})
+        return {"status": "idle", "outcome": result.outcome, "pending": pending}
+
+    def _records(self) -> tuple[FindingRecord, ...]:
+        records: dict[str, FindingRecord] = {}
+        for actor_id in self._candidate_actor_ids:
+            try:
+                self.manager.actor(actor_id)
+            except NativeActorManagerError:
+                continue
             for record in self.manager.project_candidate_findings(actor_id).records:
-                by_id[record.id] = record
-        return tuple(by_id.values())
+                records[record.id] = record
+        return tuple(records.values())
+
+    def _pentesters(self) -> tuple[NativePentesterTurn, ...]:
+        return tuple(item.result for item in self._subagents.values()
+                     if isinstance(item.result, NativePentesterTurn))
+
+    def _attempts(self) -> tuple[NativeValidationAttempt, ...]:
+        return tuple(item.result for item in self._subagents.values()
+                     if isinstance(item.result, NativeValidationAttempt))
+
+    def _result(self, outcome: OrchestratedOutcome | None = None,
+                error: str = "") -> NativeOrchestratedResult:
+        errors = [error] if error else []
+        try:
+            records = self._records()
+        except Exception as exc:  # noqa: BLE001
+            records = ()
+            outcome = "failed"
+            errors.append(f"candidate projection failed: {type(exc).__name__}: {exc}")
+        remaining = list(self._remaining)
+        latest_workers = {item.goal: item.actor_id for item in self._subagents.values()
+                          if item.role == "pentester"}
+        for item in self._subagents.values():
+            latest = (latest_workers.get(item.goal) == item.actor_id if item.role == "pentester"
+                      else self._candidate_validators.get(item.goal) == item.actor_id)
+            if item.task is not None and not item.task.done():
+                remaining.append(f"{item.actor_id}: still {item.status}")
+            elif item.error:
+                if latest:
+                    remaining.append(f"{item.actor_id}: {item.error}")
+                errors.append(f"{item.actor_id}: {item.error}")
+        for turn in self._pentesters():
+            if turn.coverage != "complete" and latest_workers.get(turn.delegated_goal) == turn.actor_id:
+                remaining.extend(turn.remaining or (turn.delegated_goal,))
+        for record in records:
+            if record.validation is None or record.validation.verdict == "pending":
+                pending = self._pending_verdicts.get(record.source_event_id)
+                reason = (record.validation.rationale if record.validation else
+                          pending[1].validation.rationale if pending and pending[1].validation else
+                          "no completed independent verdict")
+                remaining.append(f"candidate {record.id}: {reason[:1_000]}")
+        if outcome is None:
+            outcome = "incomplete" if remaining else "candidates" if records else "no_candidates"
+        if any(turn.fatal for turn in self._pentesters()):
+            outcome = "failed"
+        return NativeOrchestratedResult(
+            outcome, self._lead_status, self._pentesters(), records, self._attempts(),
+            "; ".join(errors), self._summary, tuple(dict.fromkeys(remaining))[:100],
+        )
+
+    def _actor_error(self, actor_id: str, turn_id: str) -> str:
+        session_id = self.manager.actor(actor_id).session_id
+        errors = [row["event"]["payload"].get("error")
+                  for row in self.manager.journal.events_after(session_id)
+                  if row["origin"] == "runtime" and row["event"]["kind"] == "runtime_error"
+                  and row["event"]["actor_id"] == actor_id
+                  and row["event"]["turn_id"] == turn_id]
+        return next((error[:1_000] for error in reversed(errors)
+                     if isinstance(error, str) and error), "native turn failed")
 
     def _lead_prompt(self, goal: str) -> str:
-        continuation = ""
-        if self.manager.turn_budgets["lead"] > 1:
-            continuation = (
-                "If a concrete blocking prerequisite prevents any useful delegation, "
-                f"return exactly this sentence: {CONTINUE_MARKER} "
-                "Use a later turn only for that prerequisite.\n"
-            )
         return (
-            "You are Zero's lead pentester. Reconnoiter the frozen scope in /work/pentest.md "
-            "with reviewed native Kali and browser tools. Submit each observed vulnerability "
-            "through zero_findings.submit_candidate_finding with concrete evidence. "
-            "Delegate early: after initial reconnaissance, return a dispatch plan as soon as "
-            "you can name concrete independent investigations. Submitted candidates do not "
-            "need further lead reconnaissance before delegation. Once routes for the plan "
-            "are known, stop tool use and return the JSON immediately. "
-            "Divide specialist goals by failure mode, not only by endpoint. When the target "
-            "offers them, cover user-controlled input and both server-side and browser "
-            "rendering, identity and access control, and data exposure as distinct lines of "
-            "inquiry. Give every exposed input failure mode from the target navigation a "
-            "representative named route: parameterized lookup, command-like utility, file "
-            "or import input, and browser rendering when present. A route can need both "
-            "server-side and browser checks within the input goal. Give each specialist at "
-            "most three concrete routes or user flows seen in reconnaissance; put a fourth "
-            "input mode in the data goal if needed. Avoid open-ended requests to exhaust "
-            "a whole category; "
-            "specialists must finish their assigned checks so validators can run. "
-            "In your final message return exactly one bare JSON object with key "
-            "pentester_goals: an array of distinct goal strings, or [] if no more "
-            "work is warranted. Each array item must be a string, not an object. "
-            "Do not put findings in the JSON text.\n"
-            f"{continuation}"
+            "You are Zero's lead orchestrator in a persistent native Kali conversation. "
+            "Read the frozen scope in /work/pentest.md and use reviewed native tools. "
+            "Choose investigations, dispatch bounded pentesters, read their results, and "
+            "dispatch independent Finding Validators for journaled candidates using the "
+            "native control tools. Candidates are untrusted claims; only independent "
+            "completed validator verdicts confirm or reject findings. You own follow-ups, "
+            "operator answers, and finalization. Use await_subagents to collect child "
+            "progress; an operator message wakes that wait while children continue. "
+            "Read full paginated worker results by reference as needed. Use memory, todos, "
+            "and shared versioned custom artifacts to retain useful state. Custom artifacts "
+            "execute through native Kali commands. Ask the operator through ask_user when "
+            "clarification is necessary. Call finalize with your summary and unresolved "
+            "work when the current goal is ready to close; the same conversation can "
+            "receive another goal. Frozen scope and host budgets remain authoritative.\n"
             f"Scope SHA-256: {self.manager.scope.digest}\n"
-            f"Maximum pentester goals: {self.max_pentesters}\nGoal: {goal}"
+            f"Pentester budget: {self.max_pentesters}; validator budget: {self.max_validations}; "
+            f"concurrent children: {self.manager.max_concurrent}.\nGoal: {goal}"
         )
 
-    def _lead_continuation_prompt(self, number: int) -> str:
-        max_turns = self.manager.turn_budgets["lead"]
-        continuation = (
-            f"If a concrete blocking prerequisite still prevents any useful delegation, "
-            f"return exactly this sentence: {CONTINUE_MARKER} "
-            "Otherwise return the dispatch JSON now. "
-            if number < max_turns else "Return the dispatch JSON now. "
-        )
+    def _pentester_prompt(self, goal: str) -> str:
         return (
-            "Continue the lead's investigation within the frozen scope. Finish only the "
-            "blocking prerequisite and delegate concrete independent goals early. Stop tool "
-            "use and return the JSON as soon as the routes for those goals are known. "
-            "Keep input handling, identity/access control, and data exposure distinct when "
-            "those surfaces exist. Cover representative lookup, command-like, file/import, "
-            "and browser rendering routes within the input goal when available. Check both "
-            "server and browser effects of the same route when relevant. Bound each goal to "
-            "at most three concrete routes or user flows; put a fourth input mode in the "
-            "data goal if needed. "
-            "Return exactly one bare JSON object with key pentester_goals containing an "
-            "array of distinct goal strings, or [] if none is warranted. Each item must be "
-            "a string, not an object. "
-            "Do not put findings in the JSON text. "
-            f"{continuation}"
-            f"This is lead turn {number} of {max_turns}."
-        )
-
-    def _pentester_prompt(self, original_goal: str, delegated_goal: str) -> str:
-        continuation = ""
-        if self.manager.turn_budgets["pentester"] > 1:
-            continuation = (
-                "Work in short turns so independent validation can start. After submitting "
-                "two distinct candidates in this turn, stop using tools and return exactly "
-                f"this sentence: {CONTINUE_MARKER} Do this even if other assigned tests "
-                "remain; the next turn keeps your actor state. After one candidate, you may "
-                "also use that sentence when a concrete unfinished test needs more work. Give a final "
-                "response only after accounting for every named surface or failure mode in "
-                "your delegated goal. Finish once those checks are done. Do not expand into "
-                "adjacent routes unless needed to reproduce a candidate.\n"
-            )
-        return (
-            "You are an independent pentester in Zero's orchestrated run. Investigate the "
-            "delegated goal within the frozen scope in /work/pentest.md using reviewed native "
-            "Kali and browser tools. Submit observed vulnerabilities through "
-            "zero_findings.submit_candidate_finding with concrete evidence. A final text "
-            "answer is not a finding. Complete the delegated test promptly and submit "
-            "each observed candidate as soon as its evidence is concrete. Use representative "
-            "probes for each assigned flow and stop when those flows are accounted for. "
-            "For suspected injection, compare a control request with benign true and false "
-            "predicates before ruling it out; a literal quote alone is inconclusive.\n"
-            f"{continuation}"
-            f"Scope SHA-256: {self.manager.scope.digest}\n"
-            f"Original goal: {original_goal}\nDelegated goal: {delegated_goal}"
-        )
-
-    def _pentester_continuation_prompt(self, number: int, delegated_goal: str) -> str:
-        max_turns = self.manager.turn_budgets["pentester"]
-        continuation = (
-            "After two new candidates in this turn, stop using tools and return exactly this "
-            f"sentence: {CONTINUE_MARKER} Use it sooner when a separate unfinished test "
-            "needs another turn. Give a final response only after all assigned tests are "
-            "accounted for. "
-            if number < max_turns else "Give your final response now. "
-        )
-        return (
-            "Continue the same delegated test within the frozen scope using reviewed native "
-            "tools. Submit each observed candidate with concrete evidence promptly. "
-            "Finish after the delegated checks; do not broaden into adjacent routes. "
-            f"Delegated goal: {delegated_goal}. "
-            f"{continuation}"
-            f"This is pentester turn {number} of {max_turns}."
+            "You are an independent pentester. Investigate the delegated goal within "
+            "the frozen scope in /work/pentest.md using reviewed native Kali tools. "
+            "Submit observed candidate findings through zero_findings.submit_candidate_finding "
+            "with concrete evidence. Candidate text and final reports are not finding verdicts. "
+            "Use host memory, todos, ask_user, and versioned custom artifacts as useful. "
+            "Finish by calling zero_control.submit_worker_report with coverage (complete, "
+            "blocked, or unfinished), summary (text describing work and blockers), and "
+            "remaining (a list of unchecked assigned goals). Use remaining=[] only when "
+            "coverage is complete. Field errors describe report data to correct within "
+            "this same turn. After acceptance, end the turn normally. If the report tool "
+            "is unavailable, return the same fields as a final JSON object.\n"
+            f"Scope SHA-256: {self.manager.scope.digest}\nDelegated goal: {goal}"
         )

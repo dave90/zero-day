@@ -7,6 +7,7 @@ numbers. This is a storage contract, not authentication for the transport.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -129,12 +130,72 @@ class RuntimeJournal:
             return [{"position": row["position"], "origin": row["origin"],
                      "event": json.loads(row["body"])} for row in rows]
 
+    def accept_control_request(self, event: RuntimeEvent) -> tuple[int, bool, dict | None]:
+        """Atomically distinguish new requests from exact durable replays.
+
+        A committed request without a response may already have changed external
+        state. A new collector must never infer that it is safe to execute again.
+        """
+        if event.kind != "control_request":
+            raise ProtocolError("control acceptance requires control_request")
+        ack, fresh = self._append_runtime(event)
+        return ack, fresh, self.control_response(event)
+
+    def control_response(self, request: RuntimeEvent) -> dict | None:
+        """Return only a host response bound to this exact committed request."""
+        with self._lock:
+            for row in self._db.execute(
+                "SELECT body FROM events WHERE session_id=? AND origin='native_control' "
+                "AND kind='control_response' ORDER BY position",
+                (request.session_id,),
+            ):
+                response = json.loads(row["body"])
+                payload = response["payload"]
+                if payload.get("request_id") != request.payload["request_id"]:
+                    continue
+                if (response["run_id"] != request.run_id
+                        or response["actor_id"] != request.actor_id
+                        or response["turn_id"] != request.turn_id
+                        or payload.get("tool") != request.payload["tool"]
+                        or payload.get("request_event_id", request.event_id) != request.event_id
+                        or payload.get("request_fingerprint",
+                                       hashlib.sha256(_encode(request.to_dict()).encode()).hexdigest())
+                        != hashlib.sha256(_encode(request.to_dict()).encode()).hexdigest()
+                        or not isinstance(payload.get("result"), dict)):
+                    raise ProtocolError("control response has conflicting request provenance")
+                return payload["result"]
+            return None
+
+    def commit_control_response(self, request: RuntimeEvent, result: dict) -> dict:
+        """Commit one response; an earlier uncertain response remains authoritative."""
+        with self._lock:
+            previous = self.control_response(request)
+            if previous is not None:
+                return previous
+            self.append_host(HostEvent(
+                session_id=request.session_id, run_id=request.run_id,
+                event_id="control-response:" + hashlib.sha256(_encode(request.to_dict()).encode()).hexdigest(),
+                origin="native_control", actor_id=request.actor_id, kind="control_response",
+                turn_id=request.turn_id,
+                payload={"request_id": request.payload["request_id"],
+                         "request_event_id": request.event_id,
+                         "request_fingerprint": hashlib.sha256(
+                             _encode(request.to_dict()).encode()).hexdigest(),
+                         "tool": request.payload["tool"],
+                         "result": result},
+            ))
+            return result
+
     def append_runtime(self, event: RuntimeEvent) -> int:
         """Commit an observation and return the highest contiguous runtime sequence.
 
         Identical retries are harmless. A gap, an altered retry, or a privileged
         event on the runtime stream fails without modifying the database.
         """
+        return self._append_runtime(event)[0]
+
+    def _append_runtime(self, event: RuntimeEvent) -> tuple[int, bool]:
+        """Return freshness inside the same SQLite write transaction as insertion."""
         if not isinstance(event, RuntimeEvent):
             raise ProtocolError("runtime stream accepts only RuntimeEvent")
         body = _encode(event.to_dict())
@@ -147,7 +208,15 @@ class RuntimeJournal:
             if old is not None:
                 if old["origin"] != "runtime" or old["body"] != body:
                     raise ProtocolError("event_id replay differs from committed event")
-                return self.runtime_ack(event.session_id)
+                return self.runtime_ack(event.session_id), False
+            if event.kind == "control_request":
+                for row in self._db.execute(
+                    "SELECT body FROM events WHERE session_id=? AND kind='control_request'",
+                    (event.session_id,),
+                ):
+                    previous = json.loads(row["body"])
+                    if previous["payload"].get("request_id") == event.payload["request_id"]:
+                        raise ProtocolError("control request ID replay differs from committed request")
             expected = self.runtime_ack(event.session_id) + 1
             if event.sequence != expected:
                 raise ProtocolError(f"runtime sequence gap or conflicting retry; expected {expected}")
@@ -165,7 +234,7 @@ class RuntimeJournal:
                 self._finish_action(event)
             self._insert_event(event.session_id, event.run_id, event.event_id,
                                "runtime", event.sequence, event.kind, body)
-            return event.sequence
+            return event.sequence, True
 
     def append_host(self, event: HostEvent) -> int:
         """Commit a host-side event, including untrusted hook observations.

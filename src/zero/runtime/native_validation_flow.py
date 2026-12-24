@@ -83,6 +83,8 @@ class NativeValidationAttempt:
     validator_actor_id: str
     outcome: AttemptOutcome
     reason: str = ""
+    validation: Validation | None = None
+    validator_turn_id: str = ""
 
 
 async def wait_or_cancel_turn(manager: NativeActorManager, cancel: asyncio.Event,
@@ -252,6 +254,7 @@ def validator_prompt(scope: FrozenScope, record: FindingRecord) -> str:
 async def validate_candidate(manager: NativeActorManager, cancel: asyncio.Event,
                              index: int, record: FindingRecord, candidate_actor_id: str,
                              *, actor_timeout: float, turn_timeout: float,
+                             defer_pending: bool = False,
                              ) -> NativeValidationAttempt:
     actor_id = f"finding-validator-{index}"
     turn_id = f"validate-{index}"
@@ -277,15 +280,17 @@ async def validate_candidate(manager: NativeActorManager, cancel: asyncio.Event,
             return NativeValidationAttempt(
                 record.source_event_id, record.id, actor_id, "unvalidated", str(exc),
             )
-        manager.commit_finding_verdict(
-            candidate_actor_id=candidate_actor_id,
-            candidate_event_id=record.source_event_id,
-            validator_actor_id=actor_id,
-            validator_turn_id=turn_id,
-            validation=validation,
-        )
+        if not (defer_pending and validation.verdict == "pending"):
+            manager.commit_finding_verdict(
+                candidate_actor_id=candidate_actor_id,
+                candidate_event_id=record.source_event_id,
+                validator_actor_id=actor_id,
+                validator_turn_id=turn_id,
+                validation=validation,
+            )
         return NativeValidationAttempt(
             record.source_event_id, record.id, actor_id, validation.verdict,
+            validation=validation, validator_turn_id=turn_id,
         )
     finally:
         await manager.close_actor(actor_id)

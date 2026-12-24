@@ -361,6 +361,112 @@ async def test_restart_waits_for_orphaned_native_worker_lock(tmp_path, monkeypat
     assert calls
 
 
+async def test_late_docker_start_recovers_session_without_restarting_studio(tmp_path, monkeypatch):
+    store, engagement, session = _studio(tmp_path)
+    sid = session["id"]
+    store.append(sid, {"kind": "agent_text_delta", "text": "Saved investigation"},
+                 message_id="saved")
+    store.append(sid, {"kind": "finding", "finding_id": "saved-finding",
+                       "verdict": "confirmed", "title": "Saved finding"})
+    worker = Worker(store, sid, scripted=False)
+    source = _actor_source(worker.native_run_root())
+    (source / "evidence" / "last.txt").write_text("saved evidence")
+    store.db.close()
+    available = False
+    containers = {"zero-native-012345abcdef"}
+    calls = []
+
+    async def docker(*args):
+        calls.append(args)
+        assert f"label=zero.native.run_id={session['run_id']}" in args or args[0] == "rm"
+        if not available:
+            return 1, ""
+        if args[0] == "ps":
+            # Docker ignores --format when --quiet is set and returns IDs.
+            quiet = any("q" in arg for arg in args[1:] if arg.startswith("-"))
+            return 0, "012345abcdef\n" if quiet and containers else "\n".join(containers)
+        assert args == ("rm", "-f", "zero-native-012345abcdef")
+        containers.remove(args[-1])
+        return 0, args[-1]
+
+    retry = Manager.retry_native_recovery
+
+    async def retry_soon(manager, stop):
+        await retry(manager, stop, interval=0.01)
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    monkeypatch.setattr(Manager, "retry_native_recovery", retry_soon)
+    app = create_app(store.root)
+    manager = app.state.manager
+    async with app.router.lifespan_context(app):
+        snapshot = app.state.store.session(sid)["snapshot"]
+        assert snapshot["lifecycle"] == "stopping"
+        assert snapshot["effective"]["recovery_pending"] is True
+        assert manager.recover_native == [sid]
+        seq = snapshot["seq"]
+        await manager.reconcile_native()
+        assert app.state.store.session(sid)["snapshot"]["seq"] == seq
+        available = True
+        async with asyncio.timeout(2):
+            while app.state.store.session(sid)["snapshot"]["lifecycle"] == "stopping":
+                await asyncio.sleep(0.01)
+        recovered = app.state.store.session(sid)
+        assert recovered["snapshot"]["lifecycle"] == "interrupted"
+        assert recovered["snapshot"]["error"] == ""
+        assert recovered["snapshot"]["effective"]["cleanup_verified"] is True
+        assert recovered["snapshot"]["effective"]["recovery_pending"] is False
+        assert recovered["snapshot"]["messages"][0]["text"] == "Saved investigation"
+        assert recovered["snapshot"]["findings"]["saved-finding"]["verdict"] == "confirmed"
+        assert app.state.store.has_current_seal(recovered)
+        evidence = inventory(app.state.store, engagement["id"], sid)
+        assert any(item["path"].endswith("/lead/evidence/last.txt") and item["sealed"]
+                   for item in evidence)
+        assert not containers and not manager.recover_native and not manager.workers
+    count = len(calls)
+    await asyncio.sleep(0.03)
+    assert len(calls) == count
+
+
+async def test_recovery_retry_waits_for_engagement_lock(tmp_path, monkeypatch):
+    store, engagement, session = _studio(tmp_path)
+    manager = Manager(store)
+    calls = []
+
+    async def docker(*args):
+        calls.append(args)
+        return 0, ""
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    async with manager.lock(engagement["id"]):
+        recovering = asyncio.create_task(manager.reconcile_native())
+        await asyncio.sleep(0)
+        assert not calls and not recovering.done()
+    await recovering
+    assert store.session(session["id"])["snapshot"]["lifecycle"] == "interrupted"
+
+
+async def test_recovery_retry_finds_teardown_failure_after_startup(tmp_path, monkeypatch):
+    store, engagement, session = _studio(tmp_path)
+    manager = Manager(store)
+
+    async def docker(*_args):
+        return 0, ""
+
+    monkeypatch.setattr("zero_web.sessions._docker_output", docker)
+    await manager.reconcile_native()
+    assert not manager.recover_native
+    later = store.create_session(engagement["id"], {"files_root": "zero_files"})
+    store.annotate_session(later["id"], {"runtime": "native_codex"})
+    store.append(later["id"], {"kind": "runtime_state", "lifecycle": "stopping",
+                               "cleanup_verified": False, "recovery_prior_lifecycle": "failed"})
+    store.append(later["id"], {"kind": "runtime_error", "error": "Investigator failed"})
+    await manager.reconcile_native()
+    recovered = store.session(later["id"])["snapshot"]
+    assert recovered["lifecycle"] == "failed"
+    assert recovered["error"] == "Investigator failed"
+    assert recovered["effective"]["cleanup_verified"] is True
+
+
 async def test_recovery_waits_for_owned_worker_watch_to_finish(tmp_path, monkeypatch):
     store, _engagement, session = _studio(tmp_path)
     manager = Manager(store)

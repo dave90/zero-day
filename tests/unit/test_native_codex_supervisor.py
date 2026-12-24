@@ -62,11 +62,18 @@ def _setup(tmp_path: Path):
     return layout, auth, routes
 
 
-def test_supervisor_registers_actor_scoped_proxied_playwright_mcp():
-    config = tomllib.loads(_playwright_config("lead"))
+@pytest.mark.parametrize(("actor_id", "role"), [
+    ("lead", "lead"),
+    ("pentester-1", "pentester"),
+    ("finding-validator-1", "finding_validator"),
+])
+def test_supervisor_registers_actor_scoped_proxied_playwright_mcp(actor_id, role):
+    config = tomllib.loads(_playwright_config(actor_id, role))
+    assert set(config["mcp_servers"]) == {"zero_control", "playwright", "zero_findings"}
+    assert config["mcp_servers"]["zero_control"]["env"]["ZERO_CONTROL_ROLE"] == role
     server = config["mcp_servers"]["playwright"]
     assert server["command"] == "/usr/bin/python3"
-    assert server["args"] == ["-m", "zero.container.browser", "lead"]
+    assert server["args"] == ["-m", "zero.container.browser", actor_id]
     assert server["env"] == {
         "PYTHONPATH": "/opt/zero",
         "PLAYWRIGHT_BROWSERS_PATH": "/opt/ms-playwright",
@@ -278,3 +285,42 @@ async def test_failed_provider_turn_exposes_its_error_before_terminal_status():
         ("actor_finished", "turn", {"status": "failed", "command_id": "command",
                                    "provider_turn_id": "provider-turn"}),
     ]
+
+
+def test_custom_artifact_mount_is_read_only_and_run_bound(tmp_path: Path):
+    from zero.runtime.native_custom_artifacts import NativeCustomArtifacts
+
+    layout, auth, routes = _setup(tmp_path)
+    artifacts = NativeCustomArtifacts(tmp_path / "artifacts", "run-1")
+    with RuntimeJournal(tmp_path / "host/events.sqlite3") as journal:
+        options = dict(image="unused", session_id="native-lead", run_id="run-1",
+                       actor_id="lead", reviewer=CommandValidatorAgent(_Agent(), layout.scope),
+                       auth_source=auth, target_routes=routes)
+        supervisor = NativeCodexSessionSupervisor(journal, layout, **options,
+                                                 custom_tools_dir=artifacts.root)
+        assert f"type=bind,src={artifacts.root},dst=/work/.zero-custom-tools,readonly" in supervisor._container_args()
+        with pytest.raises(ValueError, match="provenance"):
+            NativeCodexSessionSupervisor(journal, layout, **{**options, "run_id": "other"},
+                                         custom_tools_dir=artifacts.root)
+        link = tmp_path / "artifact-link"
+        link.symlink_to(artifacts.root, target_is_directory=True)
+        with pytest.raises(ValueError, match="real run-owned"):
+            NativeCodexSessionSupervisor(journal, layout, **options, custom_tools_dir=link)
+
+
+def test_custom_artifact_marker_rejects_fifo_without_blocking(tmp_path: Path):
+    import os
+    from zero.runtime.native_custom_artifacts import NativeCustomArtifacts
+
+    layout, auth, routes = _setup(tmp_path)
+    artifacts = NativeCustomArtifacts(tmp_path / "artifacts", "run-1")
+    marker = artifacts.root / ".zero-run"
+    marker.unlink()
+    os.mkfifo(marker)
+    with RuntimeJournal(tmp_path / "host/events.sqlite3") as journal:
+        with pytest.raises(ValueError, match="regular"):
+            NativeCodexSessionSupervisor(
+                journal, layout, image="unused", session_id="native-lead", run_id="run-1",
+                actor_id="lead", reviewer=CommandValidatorAgent(_Agent(), layout.scope),
+                auth_source=auth, target_routes=routes, custom_tools_dir=artifacts.root,
+            )

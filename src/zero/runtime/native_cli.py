@@ -31,9 +31,11 @@ from zero.runtime.native_continuation import (
     MAX_CONTEXT_CHARS, continuation_goal, stage_prior_findings,
 )
 from zero.runtime.command_review import (
-    CommandValidatorAgent, FindingsReadoutValidator, OperatorReview,
+    CommandValidatorAgent, FindingsReadoutValidator, OperatorReview, ReviewerFailure,
+    recover_reviewer_with_operator,
 )
 from zero.runtime.journal import RuntimeJournal
+from zero.runtime.protocol import HostEvent
 from zero.runtime.native_actor_manager import NativeActorManager
 from zero.runtime.native_codex_auth import CodexAuthStateError, NativeCodexAuthState
 from zero.runtime.native_orchestrated_flow import NativeOrchestratedFlow, NativeOrchestratedResult
@@ -106,6 +108,10 @@ class NativeRunSettings:
     resume_journal_path: Path | None = None
     operator_messages: asyncio.Queue[str] | None = None
     operator_reply: OperatorReply | None = None
+    operator_question: Callable[[str, dict], Awaitable[dict]] | None = None
+    # Recovery runs in the background and requires cancellation-cooperative input.
+    reviewer_recovery_question: Callable[[str, dict], Awaitable[dict]] | None = None
+    persistent_orchestrator: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,7 +318,7 @@ async def _cleanup_swarm_orphans(run_id: str) -> None:
 
     label = f"label=zero.native.run_id={run_id}"
     for _ in range(2):
-        code, names = await output("ps", "-aq", "--filter", label,
+        code, names = await output("ps", "-a", "--filter", label,
                                    "--format", "{{.Names}}")
         if code:
             raise NativeCLIError("could not inspect native containers for resume")
@@ -326,7 +332,7 @@ async def _cleanup_swarm_orphans(run_id: str) -> None:
             code, _ = await output("rm", "-f", name)
             if code:
                 raise NativeCLIError("could not remove an orphaned native container")
-    code, names = await output("ps", "-aq", "--filter", label,
+    code, names = await output("ps", "-a", "--filter", label,
                                "--format", "{{.Names}}")
     if code or names.strip():
         raise NativeCLIError("native Docker cleanup could not be verified")
@@ -343,6 +349,10 @@ async def run_native_codex(settings: NativeRunSettings, *,
         raise NativeCLIError("native continuation context is invalid")
     if type(settings.findings_readout) is not bool:
         raise NativeCLIError("native findings readout flag must be boolean")
+    if settings.execution_mode == "c" and settings.findings_readout:
+        raise NativeCLIError("mode c handles finding questions in its original orchestrator")
+    if type(settings.persistent_orchestrator) is not bool:
+        raise NativeCLIError("native persistent orchestrator flag must be boolean")
     if settings.findings_readout and not settings.continuation_context:
         raise NativeCLIError("native findings readout needs prior context")
     if not isinstance(settings.prior_findings, tuple):
@@ -459,19 +469,58 @@ async def run_native_codex(settings: NativeRunSettings, *,
         reviewer_env = {key: value for key, value in os.environ.items()
                         if key not in {"OPENAI_API_KEY", "CODEX_API_KEY"}}
         reviewer_env["CODEX_HOME"] = str(reviewer_auth.root)
-        transport = await CodexStdioTransport.start(review_home, env=reviewer_env)
-        session = CodexAppServerSession(
-            transport, actor_id="command-validator-" + run_id, cwd=review_home,
-            sandbox="read-only", model=settings.model,
-            cyber_access_program=settings.cyber_access_program,
-        )
+        async def fresh_reviewer_session():
+            transport = await CodexStdioTransport.start(review_home, env=reviewer_env)
+            created = None
+            try:
+                created = CodexAppServerSession(
+                    transport, actor_id="command-validator-" + run_id, cwd=review_home,
+                    sandbox="read-only", model=settings.model,
+                    cyber_access_program=settings.cyber_access_program,
+                )
+                if settings.cyber_access_program:
+                    try:
+                        await created._ensure_thread()
+                    except AppServerError as exc:
+                        raise NativeCLIError("Codex Daybreak model is unavailable for this account") from exc
+                return created
+            except BaseException:
+                if created is not None:
+                    await created.aclose()
+                else:
+                    await transport.aclose()
+                raise
+
+        session = await fresh_reviewer_session()
         manager: NativeActorManager | None = None
+        reviewer: CommandValidatorAgent | None = None
+        recovery_tasks: set[asyncio.Task] = set()
+
+        def request_recovery(failure: ReviewerFailure) -> None:
+            if reviewer is None or settings.reviewer_recovery_question is None:
+                return
+
+            def record_choice(restart: bool) -> None:
+                if manager is None or failure.scope_digest != scope.digest:
+                    raise NativeCLIError("reviewer recovery lost its frozen host binding")
+                journal.append_host(HostEvent(
+                    session_id=manager.planned_session_id(failure.actor_id), run_id=run_id,
+                    event_id=uuid.uuid4().hex, origin="operator", actor_id=failure.actor_id,
+                    call_id=failure.call_id, kind="reviewer_recovery", payload={
+                        "failure_id": failure.failure_id, "scope_digest": scope.digest,
+                        "choice": "restart" if restart else "keep_stopped",
+                        "category": failure.category, "duration_ms": failure.duration_ms,
+                    },
+                ))
+
+            # Return the denial promptly; operator recovery never holds a hook open.
+            task = asyncio.create_task(recover_reviewer_with_operator(
+                reviewer, failure, settings.reviewer_recovery_question, record_choice,
+            ))
+            recovery_tasks.add(task)
+            task.add_done_callback(recovery_tasks.discard)
+
         try:
-            if settings.cyber_access_program:
-                try:
-                    await session._ensure_thread()
-                except AppServerError as exc:
-                    raise NativeCLIError("Codex Daybreak model is unavailable for this account") from exc
             with RuntimeJournal(journal_path) as journal:
                 prior_actors = (sum(
                     row["origin"] == "supervisor"
@@ -480,7 +529,10 @@ async def run_native_codex(settings: NativeRunSettings, *,
                 ) if settings.execution_mode == "swarm" and not settings.findings_readout else 0)
                 reviewer_type = (FindingsReadoutValidator if settings.findings_readout
                                  else CommandValidatorAgent)
-                reviewer = reviewer_type(session, scope, timeout=settings.review_timeout)
+                reviewer = reviewer_type(
+                    session, scope, timeout=settings.review_timeout,
+                    session_factory=fresh_reviewer_session, on_failure=request_recovery,
+                )
                 manager = NativeActorManager(
                     journal, engagement, run_root, image=settings.image, run_id=run_id,
                     reviewer=reviewer, auth_source=auth,
@@ -495,7 +547,8 @@ async def run_native_codex(settings: NativeRunSettings, *,
                     max_total_actors=(1 + settings.max_validations
                                       if settings.findings_readout else 5000
                                       if settings.execution_mode == "swarm" else
-                                      1 + settings.max_validations
+                                      1
+                                      + settings.max_validations
                                       + (settings.max_pentesters
                                          if settings.execution_mode == "c" else 0)),
                     prior_actors=prior_actors,
@@ -510,6 +563,7 @@ async def run_native_codex(settings: NativeRunSettings, *,
                         } if settings.execution_mode == "swarm" else {}),
                     },
                     operator=operator,
+                    operator_question=settings.operator_question,
                     frozen_scope=scope,
                 )
                 if settings.execution_mode == "a" or settings.findings_readout:
@@ -523,6 +577,10 @@ async def run_native_codex(settings: NativeRunSettings, *,
                         manager, max_pentesters=settings.max_pentesters,
                         max_validations=settings.max_validations,
                         actor_timeout=settings.actor_timeout, turn_timeout=settings.turn_timeout,
+                        operator_messages=settings.operator_messages,
+                        operator_reply=settings.operator_reply,
+                        operator_question=settings.operator_question,
+                        keep_alive=settings.persistent_orchestrator,
                     )
                 else:
                     board = NativeSwarmBoard(journal, run_id, scope.digest)
@@ -568,7 +626,13 @@ async def run_native_codex(settings: NativeRunSettings, *,
                 return NativeRunReport(run_id, journal_path, scope.digest, result)
         finally:
             try:
+                for task in tuple(recovery_tasks):
+                    task.cancel()
+                await asyncio.gather(*tuple(recovery_tasks), return_exceptions=True)
                 if manager is not None:
                     await manager.close()
             finally:
-                await session.aclose()
+                if reviewer is not None:
+                    await reviewer.aclose()
+                else:
+                    await session.aclose()

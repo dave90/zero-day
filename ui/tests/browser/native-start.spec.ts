@@ -8,7 +8,7 @@ async function closedNativeFixture(
   savedFindings: { id: string; verdict: string; source_run_id?: string }[] = [],
   findingsSource = "",
   findingsReadout?: boolean,
-  lifecycle: "closed" | "active" = "closed",
+  lifecycle: "closed" | "active" | "idle" = "closed",
 ) {
   const attack = {
     id: "native-start-fixture", name: "Native start fixture",
@@ -52,7 +52,7 @@ async function closedNativeFixture(
           { id: "validator-answer", role: "assistant", actor: "finding-validator-1",
             text: "Validator rationale is visible.", complete: true,
             timestamp: 3, run_id: "run-1" },
-          { id: "later-validator-answer", role: "assistant", actor: "finding-validator-4",
+          { id: "later-validator-answer", role: "assistant", actor: "finding-validator-42",
             text: "Fourth validator rationale is visible.", complete: true,
             timestamp: 4, run_id: "run-1" },
         ] : []),
@@ -62,7 +62,7 @@ async function closedNativeFixture(
         "pentester-1": { id: "pentester-1", subkind: "pentester", state: "done", turn: 1 },
         "finding-validator-1": { id: "finding-validator-1", subkind: "validator",
                                  state: "done", turn: 1 },
-        "finding-validator-4": { id: "finding-validator-4", subkind: "validator",
+        "finding-validator-42": { id: "finding-validator-42", subkind: "validator",
                                  state: "done", turn: 1 },
       } : {},
       tools: {}, interactions: {}, native_activity: [],
@@ -259,6 +259,35 @@ test("send acknowledges a slow startup immediately and restores the draft on fai
   await expect(composer).toHaveValue("Follow-up about saved findings");
 });
 
+test("retrying continuation clears the previous startup error", async ({ page }) => {
+  await closedNativeFixture(page);
+  let attempts = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/v1/engagements/native-start-fixture/sessions", async (route) => {
+    attempts += 1;
+    if (attempts === 1) {
+      return route.fulfill({ status: 400, json: { error: "Sandbox image unavailable" } });
+    }
+    await gate;
+    await route.fulfill({ status: 201, json: { session_id: "next-session" } });
+  });
+  const composer = page.getByRole("textbox", { name: "Assessment goal or message" });
+  await composer.fill("Validate the saved pending findings");
+  await page.getByRole("button", { name: "Start assessment" }).click();
+  await expect(page.getByRole("alert")).toContainText("Sandbox image unavailable");
+  await expect(composer).toHaveValue("Validate the saved pending findings");
+  await page.getByRole("button", { name: "Start assessment" }).click();
+  try {
+    await expect(page.locator(".pending-message")).toContainText("Sending…");
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect.poll(() => attempts).toBe(2);
+  await expect(page.getByText("Sandbox image unavailable", { exact: true })).toHaveCount(0);
+});
+
 test("a closed session has no legacy execution choice", async ({ page }) => {
   await closedNativeFixture(page, "a", true);
   await expect(page.getByRole("combobox", { name: "Runtime for next session" })).toHaveCount(0);
@@ -327,4 +356,34 @@ test("an orchestrated native session retains bounded mode for its next run", asy
       native_validator_max_turns: 4,
     },
   });
+});
+
+// Persistent orchestration uses the current session even after a goal is idle.
+test("an idle native lead accepts a follow-up and displays actors beyond early slots", async ({ page }) => {
+  await closedNativeFixture(page, "c", false, undefined, "", false, [], undefined, false, "idle");
+  let message: Record<string, unknown> | undefined;
+  await page.route("**/api/v1/sessions/prior-native-session/messages", async (route) => {
+    message = route.request().postDataJSON();
+    return route.fulfill({ json: { outcome: "queued" } });
+  });
+  const composer = page.getByRole("textbox", { name: "Assessment goal or message" });
+  await expect(composer).toBeEnabled();
+  await composer.fill("Explain the remaining work");
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await expect.poll(() => message).toMatchObject({ text: "Explain the remaining work" });
+  await expect(composer).toHaveValue("");
+  await expect(page.getByText("Guidance queued for the agent. In-flight tools continue.")).toBeVisible();
+});
+
+test("a running native lead accepts an operator interjection", async ({ page }) => {
+  await closedNativeFixture(page, "c", false, undefined, "", false, [], "", false, "active");
+  let received: unknown;
+  await page.route("**/api/v1/sessions/prior-native-session/messages", async (route) => {
+    received = route.request().postDataJSON();
+    return route.fulfill({ json: { outcome: "queued" } });
+  });
+  await page.getByRole("textbox", { name: "Assessment goal or message" })
+    .fill("Focus on the account settings first");
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await expect.poll(() => received).toMatchObject({ text: "Focus on the account settings first" });
 });

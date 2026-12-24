@@ -28,6 +28,12 @@ class NativeStudioPlan:
         return ("lead", *(f"pentester-{i}" for i in range(1, self.max_pentesters + 1)),
                 *(f"finding-validator-{i}" for i in range(1, self.max_validations + 1)))
 
+    def allows_actor_id(self, actor_id: str) -> bool:
+        return (actor_id in self.actor_ids or self.execution_mode == "swarm"
+                or self.execution_mode == "c" and actor_id in {
+                    "lead-review-1", "lead-review-2", "lead-final",
+                })
+
 
 def native_studio_plan(config: dict) -> NativeStudioPlan:
     """Honor smaller Studio subagent caps and bound the native candidate path."""
