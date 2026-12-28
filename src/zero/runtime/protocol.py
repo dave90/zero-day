@@ -7,6 +7,7 @@ The transport must authenticate its sender before invoking the host-only APIs.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -22,7 +23,7 @@ RUNTIME_KINDS = frozenset({
 HOST_KINDS = {
     "supervisor": frozenset({"session_started", "actor_parent", "turn_cancelled",
                              "session_closed", "runtime_interrupted", "candidate_handoff",
-                             "actor_budget_renewed"}),
+                             "actor_budget_renewed", "actor_timer"}),
     "scope_guard": frozenset({"scope_decision"}),
     "command_validator": frozenset({"review_decision"}),
     "operator": frozenset({"operator_decision", "reviewer_recovery"}),
@@ -199,6 +200,29 @@ class HostEvent:
                 raise ProtocolError("operator_decision has an invalid decision")
         if self.kind == "turn_cancelled" and self.turn_id is None:
             raise ProtocolError("turn_cancelled requires turn_id")
+        if self.kind == "actor_timer":
+            base_fields = {"role", "started_at", "finished_at", "timeout_seconds", "timed_out"}
+            clock_fields = {"elapsed_seconds", "observed_at", "paused"}
+            if (set(self.payload) not in (base_fields, base_fields | clock_fields)
+                    or self.payload["role"] not in {"lead", "pentester", "finding_validator",
+                                                    "swarm_worker", "task_reviewer", "plan_reviewer"}
+                    or type(self.payload["timed_out"]) is not bool):
+                raise ProtocolError("actor timer requires exact host-owned timing data")
+            for key in ("started_at", "finished_at", "timeout_seconds"):
+                value = self.payload[key]
+                if value is None and key != "started_at":
+                    continue
+                if type(value) not in {int, float} or not math.isfinite(value) or value <= 0:
+                    raise ProtocolError("actor timer values must be positive finite seconds")
+            if (self.payload["finished_at"] is not None
+                    and self.payload["finished_at"] < self.payload["started_at"]):
+                raise ProtocolError("actor timer cannot finish before it starts")
+            if clock_fields <= set(self.payload):
+                elapsed, observed = self.payload["elapsed_seconds"], self.payload["observed_at"]
+                if (type(elapsed) not in {int, float} or not math.isfinite(elapsed) or elapsed < 0
+                        or type(observed) not in {int, float} or not math.isfinite(observed) or observed <= 0
+                        or type(self.payload["paused"]) is not bool):
+                    raise ProtocolError("actor timer needs finite elapsed seconds and a pause state")
         if self.kind == "actor_budget_renewed":
             if (self.turn_id is None or set(self.payload) != {
                 "operator_message_event_id", "previous_turns_started", "turn_limit", "reason",

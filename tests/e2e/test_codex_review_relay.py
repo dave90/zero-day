@@ -15,6 +15,7 @@ from zero.runtime.frozen_scope import freeze_pentest_md
 from zero.runtime.command_review import (
     CommandReviewService,
     DockerExecReviewBridge,
+    OperatorGuidance,
     ReviewAudit,
     ReviewVerdict,
 )
@@ -30,14 +31,20 @@ class AllowReviewer:
         self.scope = scope
         self.calls = 0
         self.entered = asyncio.Event()
+        self.cancelled = asyncio.Event()
         self.pause: asyncio.Event | None = None
+        self.verdict = ReviewVerdict("approve", "synthetic in-scope review")
 
     async def review(self, _proposal, _assessment):
         self.calls += 1
         if self.pause is not None:
             self.entered.set()
-            await self.pause.wait()
-        return ReviewVerdict("approve", "synthetic in-scope review")
+            try:
+                await self.pause.wait()
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                raise
+        return self.verdict
 
 
 async def _hook(container: str, scope_digest: str, tool: str, arguments: dict) -> dict:
@@ -112,6 +119,7 @@ async def test_networkless_docker_hook_relay_allows_reviews_and_denies_outage(tm
             "patch": "*** Add File: /work/other.txt\n+harmless",
         })
         assert busy["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "review busy" in busy["hookSpecificOutput"]["permissionDecisionReason"]
         reviewer.pause.set()
         assert (await pending)["hookSpecificOutput"]["permissionDecision"] == "allow"
         assert reviewer.calls == 2
@@ -143,11 +151,24 @@ async def test_networkless_docker_hook_relay_allows_reviews_and_denies_outage(tm
         await proc.stdin.drain()
         _, reset_error = await asyncio.wait_for(proc.communicate(), 10)
         assert proc.returncode == 0, reset_error.decode()[:300]
-        reviewer.pause.set()
+        await asyncio.wait_for(reviewer.cancelled.wait(), 10)
+        reviewer.pause = None
         await asyncio.sleep(0.2)
         later = await _hook(container, frozen.digest, "Bash", {"command": "pwd"})
         assert later["hookSpecificOutput"]["permissionDecision"] == "allow"
         assert reviewer.calls == 4
+        guidance = "Use a read-only request instead.\n" + "Keep this operator detail. " * 80
+
+        async def operator(_proposal, _verdict):
+            return OperatorGuidance(guidance)
+
+        service.operator = operator
+        reviewer.verdict = ReviewVerdict("ask_user", "ambiguous destination")
+        guided = (await _hook(container, frozen.digest, "Bash", {
+            "command": "curl http://allowed.test:bad/",
+        }))["hookSpecificOutput"]
+        assert guided["permissionDecision"] == "deny"
+        assert guided["permissionDecisionReason"] == "operator guidance: " + guidance
         await bridge.aclose()
         unavailable = await _hook(container, frozen.digest, "apply_patch", {
             "patch": "*** Add File: /work/note.txt\n+harmless",
@@ -155,7 +176,7 @@ async def test_networkless_docker_hook_relay_allows_reviews_and_denies_outage(tm
         assert unavailable["hookSpecificOutput"]["permissionDecision"] == "deny"
         rows = [json.loads(line) for line in (audit_dir / "review.jsonl").read_text().splitlines()]
         assert [row["decision"] for row in rows if row["kind"] == "decision"] == [
-            "approve", "reject", "approve", "approve", "approve",
+            "approve", "reject", "approve", "approve", "reject",
         ]
     finally:
         await bridge.aclose()

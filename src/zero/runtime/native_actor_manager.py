@@ -7,12 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import os
 import shutil
 import stat
+import time
+import uuid
 from dataclasses import dataclass, field
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Awaitable, Callable, Literal, Mapping
+from typing import Awaitable, Callable, Iterator, Literal, Mapping
 
 from zero.container.native_egress import GatewayEndpoint
 from zero.container.native_layout import NativeLayout, _validate_layout
@@ -21,12 +25,11 @@ from zero.findings.store import FindingsStore
 from zero.runtime.frozen_scope import (
     FrozenScope, Origin, ScopeError, freeze_pentest_md, parse_scope,
 )
-from zero.runtime.command_review import CommandValidatorAgent, OperatorReview
+from zero.runtime.command_review import CommandValidatorAgent, OperatorAnswer, OperatorReview
 from zero.runtime.finding_projector import FindingProjection, NativeFindingProjector
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_codex_supervisor import NativeCodexSessionSupervisor
 from zero.runtime.native_control import ControlHandler, NativeControlStore
-from zero.runtime.native_wait_clock import NativeWaitClock
 from zero.runtime.native_supervisor import NativeSessionError, NativeSessionTimeout
 from zero.runtime.protocol import HostCommand, HostEvent, ProtocolError, _identifier
 
@@ -60,14 +63,20 @@ class _ActorState:
     handle: NativeActorHandle
     supervisor: NativeCodexSessionSupervisor
     status: Literal["starting", "running", "failed", "closed"] = "starting"
-    wait_clock: NativeWaitClock | None = None
-    turns_started: int = 0
+    started_at: float | None = None
+    started_monotonic: float | None = None
+    finished_at: float | None = None
+    elapsed_seconds: float = 0.0
+    active_since: float | None = None
+    pause_depth: int = 0
+    timer_changed: asyncio.Event = field(default_factory=asyncio.Event)
+    expiry_task: asyncio.Task | None = None
+    expired: asyncio.Event = field(default_factory=asyncio.Event)
     active_turn: str | None = None
     cancelled_turns: set[str] = field(default_factory=set)
     timed_out_turns: dict[str, int] = field(default_factory=dict)
     turn_commands: dict[str, str] = field(default_factory=dict)
     completed_turns: set[str] = field(default_factory=set)
-    renewed_operator_events: set[str] = field(default_factory=set)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     wait_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -87,7 +96,7 @@ class NativeActorManager:
         image: str, run_id: str, reviewer: CommandValidatorAgent,
         auth_source: Path, target_routes: Mapping[Origin, GatewayEndpoint],
         provider_routes: Mapping[Origin, GatewayEndpoint] | None = None,
-        max_concurrent: int, turn_budgets: Mapping[ActorRole, int],
+        max_concurrent: int, timeouts: Mapping[ActorRole, float | None] | None = None,
         max_total_actors: int = 0,
         prior_actors: int = 0,
         supervisor_factory: SupervisorFactory = NativeCodexSessionSupervisor,
@@ -111,10 +120,12 @@ class NativeActorManager:
             raise ValueError("max_total_actors must be nonnegative")
         if type(prior_actors) is not int or prior_actors < 0:
             raise ValueError("prior_actors must be nonnegative")
-        if not _BASE_ROLES <= set(turn_budgets) <= _ROLES or any(
-            type(value) is not int or value < 1 for value in turn_budgets.values()
-        ):
-            raise ValueError("turn_budgets needs positive limits for the base actor roles")
+        if timeouts is not None and (not set(timeouts) <= _ROLES or any(
+            value is not None and (type(value) not in {int, float}
+                                   or not math.isfinite(value) or value <= 0)
+            for value in timeouts.values()
+        )):
+            raise ValueError("actor timeouts must be positive finite seconds or unset")
         engagement_dir = engagement_dir.resolve(strict=True)
         run_root = run_root.resolve()
         if (not engagement_dir.is_dir() or run_root.exists()
@@ -162,7 +173,7 @@ class NativeActorManager:
         self.provider_routes = dict(provider_routes or {})
         self.max_concurrent = max_concurrent
         self.max_total_actors = max_total_actors
-        self.turn_budgets = dict(turn_budgets)
+        self.timeouts = {role: (timeouts or {}).get(role) for role in _ROLES}
         self.supervisor_factory = supervisor_factory
         self.codex_binary = codex_binary
         self.model = model
@@ -198,7 +209,8 @@ class NativeActorManager:
         if tool == "ask_user":
             if self._operator_question is None:
                 return {"status": "unavailable", "reason": "operator questions unavailable"}
-            return await self._operator_question(actor_id, arguments)
+            with self.pause_orchestrator_timer(actor_id):
+                return await self._operator_question(actor_id, arguments)
         if tool == "submit_worker_report" and (
             turn_id is None or turn_id != self.active_turn_id(actor_id)
         ):
@@ -211,6 +223,10 @@ class NativeActorManager:
         if state.status != "running" or state.active_turn in state.cancelled_turns:
             return None
         return state.active_turn
+
+    async def _review_operator(self, proposal, verdict) -> OperatorAnswer:
+        with self.pause_orchestrator_timer(proposal.actor_id):
+            return await self.operator(proposal, verdict)
 
     def set_control_handler(self, handler: ControlHandler) -> None:
         """Install the host control boundary before any actor can issue requests."""
@@ -226,6 +242,10 @@ class NativeActorManager:
 
     def actor(self, actor_id: str) -> NativeActorHandle:
         return self._state(actor_id).handle
+
+    def is_actor_closed(self, actor_id: str) -> bool:
+        """A finished orchestration task alone cannot prove container cleanup."""
+        return self._state(actor_id).status == "closed"
 
     def planned_session_id(self, actor_id: str) -> str:
         """Identify an actor's journal stream before its container starts."""
@@ -318,7 +338,7 @@ class NativeActorManager:
                     options["control_handler"] = self._control_handler
                     options["role"] = role
                 if self.operator is not None:
-                    options["operator"] = self.operator
+                    options["operator"] = self._review_operator
                 if self.model is not None:
                     options["model"] = self.model
                 if self.cyber_access_program is not None:
@@ -359,65 +379,113 @@ class NativeActorManager:
             state.ready.set()
             raise
         state.status = "running"
+        state.started_at = time.time()
+        state.started_monotonic = time.monotonic()
+        state.active_since = state.started_monotonic
         state.ready.set()
+        try:
+            self._timer_event(state)
+        except BaseException:
+            await self.close_actor(actor_id)
+            raise
+        limit = self.timeouts[role]
+        if limit is not None:
+            state.expiry_task = asyncio.create_task(self._expire_actor(state, limit))
         if self._closing:
             await self.close_actor(actor_id)
             raise NativeActorManagerError("manager closed during actor startup")
         return handle
 
-    def renew_lead_turn_budget(self, actor_id: str, *, completed_turn_id: str,
-                               operator_message_event_id: str) -> None:
-        """Renew only a completed persistent goal after a new host operator event.
-
-        This host API is not a native control tool. Specialist and total actor
-        budgets remain cumulative, and previously used turn IDs stay registered.
-        """
-        state = self._state(actor_id)
-        if (not self._dedicated_lead or self._closing or state.handle.role != "lead"
-                or state.status != "running" or state.active_turn is not None
-                or completed_turn_id not in state.completed_turns or state.turns_started < 1
-                or operator_message_event_id in state.renewed_operator_events):
-            raise NativeActorManagerError("lead budget renewal needs a completed idle goal")
-        rows = self.journal.events_after(state.handle.session_id)
-        terminal = next((row for row in rows if row["origin"] == "runtime"
-                         and row["event"]["kind"] == "actor_finished"
-                         and row["event"]["actor_id"] == actor_id
-                         and row["event"]["turn_id"] == completed_turn_id
-                         and row["event"]["payload"].get("status") == "completed"
-                         and row["event"]["payload"].get("command_id")
-                             == state.turn_commands.get(completed_turn_id)), None)
-        operator_message = next((row for row in rows if row["origin"] == "orchestrator"
-                                 and row["event"]["kind"] == "operator_message"
-                                 and row["event"]["actor_id"] == actor_id
-                                 and row["event"]["event_id"] == operator_message_event_id), None)
-        prior_terminals = [row["position"] for row in rows if row["origin"] == "runtime"
-                           and row["event"]["kind"] == "actor_finished"
-                           and row["event"]["actor_id"] == actor_id and terminal is not None
-                           and row["position"] < terminal["position"]]
-        idle = any(row["origin"] == "orchestrator"
-                   and row["event"]["kind"] == "orchestration_state"
-                   and row["event"]["actor_id"] == actor_id
-                   and row["event"]["payload"].get("phase") == "idle"
-                   and terminal is not None
-                   and max(prior_terminals, default=0) < row["position"] < terminal["position"]
-                   for row in rows)
-        latest_terminal = max((row["position"] for row in rows if row["origin"] == "runtime"
-                               and row["event"]["kind"] == "actor_finished"
-                               and row["event"]["actor_id"] == actor_id), default=0)
-        if (terminal is None or operator_message is None or not idle
-                or terminal["position"] != latest_terminal
-                or operator_message["position"] <= terminal["position"]):
-            raise NativeActorManagerError("lead budget renewal needs a new operator message after idle")
+    def _timer_event(self, state: _ActorState) -> None:
         self.journal.append_host(HostEvent(
             session_id=state.handle.session_id, run_id=self.run_id,
-            event_id=f"lead-budget-{operator_message_event_id}", origin="supervisor",
-            actor_id=actor_id, turn_id=completed_turn_id, kind="actor_budget_renewed",
-            payload={"operator_message_event_id": operator_message_event_id,
-                     "previous_turns_started": state.turns_started,
-                     "turn_limit": self.turn_budgets["lead"], "reason": "operator_followup"},
+            event_id=f"actor-timer-{uuid.uuid4().hex}", origin="supervisor",
+            actor_id=state.handle.actor_id, kind="actor_timer", payload={
+                "role": state.handle.role, "started_at": state.started_at,
+                "finished_at": state.finished_at,
+                "timeout_seconds": self.timeouts[state.handle.role],
+                "timed_out": state.expired.is_set(),
+                "elapsed_seconds": self._elapsed_seconds(state),
+                "observed_at": time.time(),
+                "paused": state.pause_depth > 0 and state.finished_at is None,
+            },
         ))
-        state.turns_started = 0
-        state.renewed_operator_events.add(operator_message_event_id)
+
+    def remaining_seconds(self, actor_id: str) -> float | None:
+        state = self._state(actor_id)
+        limit = self.timeouts[state.handle.role]
+        if limit is None or state.started_monotonic is None:
+            return None
+        return max(0.0, limit - self._elapsed_seconds(state))
+
+    @staticmethod
+    def _elapsed_seconds(state: _ActorState) -> float:
+        return state.elapsed_seconds + (
+            time.monotonic() - state.active_since if state.active_since is not None else 0.0
+        )
+
+    @contextmanager
+    def pause_orchestrator_timer(self, actor_id: str) -> Iterator[None]:
+        """Only host-observed waits can pause the original mode-c lead."""
+        state = self._state(actor_id)
+        if (not self._dedicated_lead or state.handle.role != "lead"
+                or state.status != "running"):
+            yield
+            return
+        if state.expired.is_set() or self.remaining_seconds(actor_id) == 0:
+            raise NativeSessionTimeout("native actor time budget exhausted")
+        state.pause_depth += 1
+        first_wait = state.pause_depth == 1
+        if first_wait:
+            state.elapsed_seconds = self._elapsed_seconds(state)
+            state.active_since = None
+            state.timer_changed.set()
+        try:
+            if first_wait:
+                self._timer_event(state)
+            yield
+        finally:
+            state.pause_depth -= 1
+            if state.pause_depth == 0 and state.status == "running" and state.finished_at is None:
+                state.active_since = time.monotonic()
+                state.timer_changed.set()
+                self._timer_event(state)
+
+    async def wait_actor_timeout(self, actor_id: str) -> None:
+        await self._state(actor_id).expired.wait()
+
+    async def _expire_actor(self, state: _ActorState, limit: float) -> None:
+        try:
+            while state.status == "running":
+                state.timer_changed.clear()
+                remaining = max(0.0, limit - self._elapsed_seconds(state))
+                if remaining == 0:
+                    break
+                if state.pause_depth:
+                    await state.timer_changed.wait()
+                else:
+                    try:
+                        await asyncio.wait_for(state.timer_changed.wait(), remaining)
+                    except TimeoutError:
+                        pass
+            if state.status != "running":
+                return
+            state.expired.set()
+            if state.active_turn is not None:
+                rows = self.journal.events_after(state.handle.session_id)
+                state.timed_out_turns[state.active_turn] = rows[-1]["position"] if rows else 0
+            self._timer_event(state)
+            await self.close_actor(state.handle.actor_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Watchdog failures must remain visible even while the lead is idle.
+            self.journal.append_host(HostEvent(
+                session_id=state.handle.session_id, run_id=self.run_id,
+                event_id=f"timer-error-{uuid.uuid4().hex}", origin="supervisor",
+                actor_id=state.handle.actor_id, kind="runtime_interrupted",
+                payload={"reason": f"actor timeout cleanup failed: {type(exc).__name__}: {exc}"},
+            ))
 
     async def start_turn(self, actor_id: str, prompt: str, *, turn_id: str) -> HostCommand:
         try:
@@ -431,21 +499,15 @@ class NativeActorManager:
         reserved = False
         try:
             async with state.turn_lock:
+                if state.expired.is_set():
+                    raise NativeSessionTimeout("native actor time budget exhausted")
                 if self._closing or state.status != "running":
                     raise NativeActorManagerError("native actor is not running")
                 if state.active_turn is not None:
                     raise NativeActorManagerError("native actor already has an active turn")
-                if state.turns_started >= self.turn_budgets[state.handle.role]:
-                    raise NativeActorManagerError("native actor turn budget exhausted")
-                state.turns_started += 1
+                if state.expired.is_set() or self.remaining_seconds(actor_id) == 0:
+                    raise NativeSessionTimeout("native actor time budget exhausted")
                 state.active_turn = turn_id
-                if self._dedicated_lead and state.handle.role == "lead":
-                    clock = NativeWaitClock(actor_id, turn_id)
-                    state.wait_clock = clock
-                    state.supervisor.turn_wait_credit = lambda bound_turn, captured=clock: (
-                        captured.credited() if state.active_turn == captured.turn_id == bound_turn
-                        and state.status == "running" else 0.0
-                    )
                 reserved = True
                 command = await state.supervisor.start_turn(prompt, turn_id=turn_id)
                 if (not isinstance(command, HostCommand) or command.kind != "start_turn"
@@ -461,31 +523,33 @@ class NativeActorManager:
                 await self.close_actor(actor_id)
             raise
 
-    def lead_wait_clock(self, actor_id: str) -> NativeWaitClock:
-        """Capture a trusted active original-lead turn; never follow later turns."""
-        state = self._state(actor_id)
-        clock = state.wait_clock
-        if (not self._dedicated_lead or state.handle.role != "lead"
-                or state.status != "running" or state.active_turn is None
-                or clock is None or clock.turn_id != state.active_turn):
-            raise NativeActorManagerError("child wait credit requires an active reserved lead turn")
-        return clock
-
-    async def wait_turn(self, actor_id: str, turn_id: str, *, timeout: float = 30) -> dict:
+    async def wait_turn(self, actor_id: str, turn_id: str, *, timeout: float | None = None) -> dict:
         state = self._state(actor_id)
         await state.ready.wait()
         async with state.wait_lock:
             async with state.turn_lock:
+                if state.expired.is_set():
+                    raise NativeSessionTimeout("native actor time budget exhausted")
                 if state.status != "running" or state.active_turn != turn_id:
                     raise NativeActorManagerError("turn is not active for this actor")
+            waiter = asyncio.create_task(state.supervisor.wait_turn(turn_id, timeout=timeout))
+            expired = asyncio.create_task(state.expired.wait())
             try:
-                event = await state.supervisor.wait_turn(turn_id, timeout=timeout)
+                await asyncio.wait({waiter, expired}, return_when=asyncio.FIRST_COMPLETED)
+                if state.expired.is_set():
+                    raise NativeSessionTimeout("native actor time budget exhausted")
+                event = await waiter
             except (TimeoutError, NativeSessionTimeout):
                 async with state.turn_lock:
                     if state.active_turn == turn_id:
                         rows = self.journal.events_after(state.handle.session_id)
-                        state.timed_out_turns[turn_id] = rows[-1]["position"] if rows else 0
+                        state.timed_out_turns.setdefault(turn_id, rows[-1]["position"] if rows else 0)
                 raise
+            finally:
+                for task in (waiter, expired):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(waiter, expired, return_exceptions=True)
             async with state.turn_lock:
                 payload = event.get("payload") if isinstance(event, dict) else None
                 if (not isinstance(payload, dict)
@@ -819,6 +883,7 @@ class NativeActorManager:
         await state.ready.wait()
         async with state.close_lock:
             if state.status == "closed":
+                self._stop_timer(state)
                 return
             async with state.turn_lock:
                 try:
@@ -828,6 +893,17 @@ class NativeActorManager:
                     raise
                 state.status = "closed"
                 state.active_turn = None
+                self._stop_timer(state)
+
+    def _stop_timer(self, state: _ActorState) -> None:
+        if state.started_at is not None and state.finished_at is None:
+            state.elapsed_seconds = self._elapsed_seconds(state)
+            state.active_since = None
+            state.finished_at = state.started_at + (time.monotonic() - state.started_monotonic)
+            state.timer_changed.set()
+            self._timer_event(state)
+        if state.expiry_task is not None and state.expiry_task is not asyncio.current_task():
+            state.expiry_task.cancel()
 
     async def close(self) -> None:
         """Stop every actor, even if one teardown fails; retry failures later."""
@@ -838,6 +914,11 @@ class NativeActorManager:
             *(self.close_actor(actor_id) for actor_id in actor_ids),
             return_exceptions=True,
         )
+        for state in self._actors.values():
+            if state.expiry_task is not None:
+                state.expiry_task.cancel()
+        await asyncio.gather(*(state.expiry_task for state in self._actors.values()
+                               if state.expiry_task is not None), return_exceptions=True)
         failures = [result for result in results if isinstance(result, BaseException)]
         if failures:
             raise NativeActorManagerError(

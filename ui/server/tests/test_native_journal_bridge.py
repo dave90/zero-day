@@ -51,7 +51,8 @@ def bridge(journal, store, sid, run_id, *, native_sid=NATIVE_SID, actor_id=ACTOR
     )
 
 
-def test_persistent_lead_projects_saved_state_and_idle_without_closing(tmp_path):
+@pytest.mark.parametrize("summary", ["Review remains", "Full assessment details. " * 200])
+def test_persistent_lead_projects_saved_state_and_idle_without_closing(tmp_path, summary):
     store, sid, run_id = studio(tmp_path)
     with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
         journal.append_host(host(run_id, "memory", "memory_updated", "native_control",
@@ -63,20 +64,41 @@ def test_persistent_lead_projects_saved_state_and_idle_without_closing(tmp_path)
                                                                       "status": "in_progress"}]}))
         journal.append_host(host(run_id, "idle", "orchestration_state", "orchestrator",
                                  actor_id="lead", payload={"phase": "idle", "outcome": "incomplete",
-                                                           "summary": "Review remains"}))
+                                                           "summary": summary}))
         projected = bridge(journal, store, sid, run_id, actor_id="lead")
         projected.poll()
         snapshot = store.session(sid)["snapshot"]
         assert snapshot["lifecycle"] == "idle"
-        assert snapshot["warning"] == "Review remains"
+        assert snapshot["warning"] == (
+            "Assessment incomplete: some checks or findings remain unresolved. "
+            "See the report above for details."
+        )
         assert snapshot["actors"]["lead"]["memory"] == "Review remaining routes"
         assert snapshot["actors"]["lead"]["todo_version"] == 2
         assert snapshot["actors"]["lead"]["todos"][0]["status"] == "in_progress"
+        assert next(row["event"]["payload"]["summary"]
+                    for row in journal.events_for_run(run_id)
+                    if row["event"]["kind"] == "orchestration_state") == summary
         assert projected.poll() == []
         journal.append_host(host(run_id, "active", "orchestration_state", "orchestrator",
                                  actor_id="lead", payload={"phase": "running"}))
         projected.poll()
         assert store.session(sid)["snapshot"]["lifecycle"] == "active"
+
+
+def test_subagent_cancellation_reason_reaches_studio(tmp_path):
+    store, sid, run_id = studio(tmp_path)
+    with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
+        journal.append_host(host(run_id, "cancelled", "subagent_state", "orchestrator",
+                                 actor_id="lead", payload={
+                                     "actor_id": ACTOR, "role": "pentester", "status": "cancelled",
+                                     "goal": "Read fixture", "error": "",
+                                     "cancel_reason": "Duplicate investigation",
+                                 }))
+        bridge(journal, store, sid, run_id, actor_id="lead").poll()
+        actor = store.session(sid)["snapshot"]["actors"][ACTOR]
+        assert actor["state"] == "cancelled"
+        assert actor["status_text"] == "Duplicate investigation"
 
 
 def test_committed_native_rows_reach_studio_with_actor_and_review_authority(tmp_path):
@@ -136,7 +158,7 @@ def test_committed_native_rows_reach_studio_with_actor_and_review_authority(tmp_
         assert snapshot["messages"][0]["complete"]
         assert snapshot["messages"][0]["actor"] == ACTOR
         assert snapshot["actors"][ACTOR]["state"] == "closed"
-        assert snapshot["actors"][ACTOR]["turn"] == 1
+        assert "turn" not in snapshot["actors"][ACTOR]
         assert snapshot["interactions"] == {} and snapshot["tools"] == {}
         assert [item["kind"] for item in snapshot["native_activity"]] == [
             "native_review", "native_review", "native_review",
@@ -163,7 +185,7 @@ def test_native_actor_snapshot_counts_observed_turns_and_terminal_state(
         adapter.poll()
         assert adapter.poll() == []
         assert store.session(sid)["snapshot"]["actors"][ACTOR] == {
-            "id": ACTOR, "subkind": "pentester", "state": expected_state, "turn": 2,
+            "id": ACTOR, "subkind": "pentester", "state": expected_state,
         }
 
 
@@ -175,7 +197,8 @@ def test_native_actor_closed_before_turn_does_not_claim_work(tmp_path):
         journal.append_host(host(run_id, "close", "session_closed", "supervisor"))
         bridge(journal, store, sid, run_id).poll()
         actor = store.session(sid)["snapshot"]["actors"][ACTOR]
-        assert (actor["turn"], actor["state"]) == (0, "closed")
+        assert actor["state"] == "closed"
+        assert "turn" not in actor
 
 
 def test_native_actor_parent_survives_terminal_snapshot_and_replay(tmp_path):
@@ -207,7 +230,8 @@ def test_later_unfinished_turn_cannot_inherit_earlier_completed_status(tmp_path)
         journal.append_host(host(run_id, "close", "session_closed", "supervisor"))
         bridge(journal, store, sid, run_id).poll()
         actor = store.session(sid)["snapshot"]["actors"][ACTOR]
-        assert (actor["turn"], actor["state"]) == (2, "closed")
+        assert actor["state"] == "closed"
+        assert "turn" not in actor
 
 
 def test_restart_replays_text_context_without_duplicating_studio_events(tmp_path):
@@ -378,3 +402,50 @@ async def test_stream_drains_closed_session_and_stops(tmp_path):
             "runtime_state", "actor_snapshot",
         ]
         assert store.session(sid)["snapshot"]["lifecycle"] == "closed"
+
+
+def test_host_actor_timer_survives_projection_and_reload_without_turn_counter(tmp_path):
+    store, sid, run_id = studio(tmp_path)
+    with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
+        timer = {"role": "pentester", "started_at": 1000.0, "finished_at": None,
+                 "timeout_seconds": 60, "timed_out": False}
+        journal.append_host(host(run_id, "timer-start", "actor_timer", "supervisor", payload=timer))
+        adapter = bridge(journal, store, sid, run_id)
+        adapter.poll()
+        actor = store.session(sid)["snapshot"]["actors"][ACTOR]
+        assert actor["started_at"] == 1000.0
+        assert actor["finished_at"] is None
+        assert actor["timeout_seconds"] == 60
+        journal.append_host(host(run_id, "timer-stop", "actor_timer", "supervisor", payload={
+            **timer, "finished_at": 1060.0, "timed_out": True,
+        }))
+        adapter.poll()
+        recovered = bridge(journal, store, sid, run_id)
+        assert recovered.poll() == []
+        actor = store.session(sid)["snapshot"]["actors"][ACTOR]
+        assert actor["finished_at"] == 1060.0
+        assert actor["timed_out"] is True
+        assert "turn" not in actor
+
+
+def test_orchestrator_idle_label_and_paused_clock_survive_completed_turn(tmp_path):
+    store, sid, run_id = studio(tmp_path)
+    with RuntimeJournal(tmp_path / "native.sqlite3") as journal:
+        journal.append_host(host(run_id, "idle", "orchestration_state", "orchestrator",
+                                 actor_id="lead", payload={"phase": "idle", "outcome": "no_candidates"}))
+        journal.append_runtime(runtime(run_id, 1, "actor_finished", actor_id="lead",
+                                       payload={"status": "completed"}))
+        timer = {"role": "lead", "started_at": 1000.0, "finished_at": None,
+                 "timeout_seconds": 60, "timed_out": False, "elapsed_seconds": 12.5,
+                 "observed_at": 1200.0, "paused": True}
+        journal.append_host(host(run_id, "paused", "actor_timer", "supervisor",
+                                 actor_id="lead", payload=timer))
+        adapter = bridge(journal, store, sid, run_id, actor_id="lead")
+        adapter.poll()
+        actor = store.session(sid)["snapshot"]["actors"]["lead"]
+        assert actor["state"] == "idle"
+        assert actor["timer_paused"] is True
+        assert actor["timer_elapsed_seconds"] == 12.5
+        assert actor["timer_observed_at"] == 1200.0
+        assert actor["finished_at"] is None
+        assert adapter.poll() == []

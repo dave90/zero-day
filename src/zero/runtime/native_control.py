@@ -29,7 +29,7 @@ STATE_TOOLS = frozenset({
 LEAD_TOOLS = frozenset({
     "custom_tool_delete", "dispatch_pentester", "dispatch_validator", "await_subagents",
     "list_subagents", "list_memories", "read_subagent_memory", "read_subagent_result", "finalize",
-    "list_findings", "read_finding",
+    "list_findings", "read_finding", "cancel_subagent",
 })
 ALL_TOOLS = STATE_TOOLS | LEAD_TOOLS | {"ask_user"}
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")

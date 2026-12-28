@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import AsyncIterator
@@ -18,6 +19,7 @@ from zero.runtime.command_review import (
     FindingsReadoutValidator,
     DockerExecReviewBridge,
     JournalReviewBinding,
+    OperatorGuidance,
     ReviewAudit,
     ReviewError,
     ReviewVerdict,
@@ -648,6 +650,42 @@ async def test_operator_denial_records_reason(tmp_path: Path):
     journal.close()
 
 
+@pytest.mark.parametrize("journaled", [False, True])
+async def test_operator_guidance_denies_current_action_and_reaches_actor(tmp_path, journaled):
+    from zero.runtime.codex_review_hook import hook_output
+
+    guidance = "Use the reader account instead.\n" + "Preserve this instruction. " * 80
+
+    async def operator(_action, _verdict):
+        return OperatorGuidance(guidance)
+
+    reviewer = ScriptedReviewer('{"decision":"ask_user","reason":"unclear target"}')
+    journal = None
+    if journaled:
+        review, journal, audit = journal_service(tmp_path, reviewer, operator=operator)
+        path = audit.path
+    else:
+        review, path = service(tmp_path, reviewer, operator=operator)
+    try:
+        result = await review.decide(proposal(review.scope, "Bash", {
+            "command": "curl http://allowed.test:bad/",
+        }))
+        assert result == ReviewVerdict("reject", "operator guidance: " + guidance)
+        emitted = hook_output(result.decision, result.reason)["hookSpecificOutput"]
+        assert emitted["permissionDecision"] == "deny"
+        assert emitted["permissionDecisionReason"] == result.reason
+        decisions = [json.loads(line) for line in path.read_text().splitlines()]
+        assert decisions[-1]["decision"] == "reject"
+        assert decisions[-1]["reason"] == result.reason
+        if journal is not None:
+            final = journal.events_after("session-1")[-1]["event"]
+            assert final["kind"] == "operator_decision"
+            assert final["payload"]["reason"] == result.reason
+    finally:
+        if journal is not None:
+            journal.close()
+
+
 async def test_unanswered_operator_review_denies_and_records_timeout(
     tmp_path: Path, monkeypatch,
 ):
@@ -912,6 +950,91 @@ async def test_bridge_rechecks_direct_journal_cancellation_before_write(tmp_path
     await bridge._send_answer(action, verdict, turn_id)
     assert writer.answer is not None and writer.answer["decision"] == "reject"
     journal.close()
+
+
+@pytest.mark.parametrize("field,value", [("call_id", "different"), ("scope_digest", "0" * 64)])
+async def test_bridge_disconnect_cancellation_is_bound_to_exact_review(tmp_path, field, value):
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def operator(_action, _verdict):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    review, journal, _ = journal_service(
+        tmp_path, ScriptedReviewer('{"decision":"ask_user","reason":"unknown destination"}'),
+        operator=operator,
+    )
+    action = proposal(review.scope, "mcp__playwright__browser_click", {"target": "#unknown"})
+    reader = asyncio.StreamReader()
+    answers = []
+
+    class Writer:
+        def write(self, raw):
+            answers.append(json.loads(raw))
+
+        async def drain(self):
+            pass
+
+    bridge = DockerExecReviewBridge("unused", "/unused", review)
+    bridge.process = SimpleNamespace(stdout=reader, stdin=Writer())
+    serving = asyncio.create_task(bridge._serve())
+    try:
+        reader.feed_data((json.dumps(asdict(action)) + "\n").encode())
+        await asyncio.wait_for(entered.wait(), 1)
+        cancel = {"kind": "cancel_review", "call_id": action.call_id,
+                  "scope_digest": action.scope_digest}
+        reader.feed_data((json.dumps({**cancel, field: value}) + "\n").encode())
+        await asyncio.sleep(0.01)
+        assert not cancelled.is_set() and not answers
+        reader.feed_data((json.dumps(cancel) + "\n").encode())
+        await asyncio.wait_for(cancelled.wait(), 1)
+        reader.feed_eof()
+        await asyncio.wait_for(serving, 1)
+        assert len(answers) == 1 and answers[0]["decision"] == "reject"
+        assert answers[0]["call_id"] == action.call_id
+        assert "cancelled" in answers[0]["reason"]
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        journal.close()
+
+
+async def test_bridge_disconnect_before_review_starts_still_replies(tmp_path):
+    reviewer = ScriptedReviewer()
+    review, journal, _ = journal_service(tmp_path, reviewer)
+    action = proposal(review.scope, "Bash", {"command": "pwd"})
+    reader = asyncio.StreamReader()
+    answered = asyncio.Event()
+    answers = []
+
+    class Writer:
+        def write(self, raw):
+            answers.append(json.loads(raw))
+            answered.set()
+
+        async def drain(self):
+            pass
+
+    bridge = DockerExecReviewBridge("unused", "/unused", review)
+    bridge.process = SimpleNamespace(stdout=reader, stdin=Writer())
+    reader.feed_data((json.dumps(asdict(action)) + "\n" + json.dumps({
+        "kind": "cancel_review", "call_id": action.call_id, "scope_digest": action.scope_digest,
+    }) + "\n").encode())
+    serving = asyncio.create_task(bridge._serve())
+    try:
+        await asyncio.wait_for(answered.wait(), 1)
+        reader.feed_eof()
+        await asyncio.wait_for(serving, 1)
+        assert len(answers) == 1 and answers[0]["decision"] == "reject"
+        assert answers[0]["call_id"] == action.call_id
+        assert not reviewer.prompts
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        journal.close()
 
 
 async def test_journal_audit_failure_cannot_return_or_commit_approval(tmp_path: Path):

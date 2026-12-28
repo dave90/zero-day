@@ -328,7 +328,7 @@ async def test_two_native_actors_have_separate_containers_and_writable_roots(tmp
                     review_session, reviewer_scope,
                 ), auth_source=auth_source, target_routes=routes,
                 max_concurrent=2, max_total_actors=2,
-                turn_budgets={"lead": 1, "pentester": 1, "finding_validator": 1},
+                timeouts={},
                 supervisor_factory=_FakeCodexSupervisor,
                 codex_binary="/usr/local/bin/fake-codex",
             )
@@ -390,3 +390,48 @@ async def test_two_native_actors_have_separate_containers_and_writable_roots(tmp
                 assert subprocess.run(
                     ["docker", "container", "inspect", name], capture_output=True,
                 ).returncode != 0
+
+
+@pytest.mark.parametrize("pause_orchestrator", [False, True])
+async def test_elapsed_timeout_removes_an_idle_docker_actor_without_model_tokens(tmp_path: Path, pause_orchestrator):
+    engagement = tmp_path / "engagement"
+    engagement.mkdir()
+    (engagement / "pentest.md").write_text(
+        '# Scope\n```zero-scope\n{"version":1,"allow":["http://host.docker.internal:8080"],'
+        '"exclude":[]}\n```\n', encoding="utf-8",
+    )
+    scope = freeze_pentest_md(engagement, tmp_path / "reviewer-scope")
+    auth = tmp_path / "auth.json"
+    auth.write_text('{"synthetic":true}', encoding="utf-8")
+    with RuntimeJournal(tmp_path / "host/events.sqlite3") as journal:
+        role = "lead" if pause_orchestrator else "pentester"
+        manager = NativeActorManager(
+            journal, engagement, tmp_path / "actors", image=IMAGE, run_id="idle-timeout",
+            reviewer=CommandValidatorAgent(_Reviewer(), scope), auth_source=auth,
+            target_routes={Origin("http", "host.docker.internal", 8080):
+                           GatewayEndpoint("127.0.0.1", 8080)},
+            max_concurrent=1, timeouts={role: .1},
+            supervisor_factory=_FakeCodexSupervisor, codex_binary="/usr/local/bin/fake-codex",
+        )
+        if pause_orchestrator:
+            manager.reserve_lead_capacity()
+        try:
+            actor = await manager.start_actor(role, "idle-worker", timeout=45)
+            if pause_orchestrator:
+                with manager.pause_orchestrator_timer(actor.actor_id):
+                    await asyncio.sleep(.2)
+                    assert not manager._state(actor.actor_id).expired.is_set()
+                    assert manager.active_count == 1
+            await asyncio.wait_for(manager.wait_actor_timeout(actor.actor_id), 5)
+            await asyncio.wait_for(manager.close_actor(actor.actor_id), 45)
+            assert manager.active_count == 0
+            assert subprocess.run(["docker", "container", "inspect", actor.container_name],
+                                  capture_output=True).returncode != 0
+            timers = [row["event"]["payload"] for row in journal.events_for_run(manager.run_id)
+                      if row["event"]["kind"] == "actor_timer"]
+            assert timers[-1]["timed_out"]
+            assert timers[-1]["finished_at"] - timers[-1]["started_at"] >= .1
+            assert not any(row["event"]["kind"] == "action_proposed"
+                           for row in journal.events_for_run(manager.run_id))
+        finally:
+            await manager.close()

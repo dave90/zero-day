@@ -472,7 +472,11 @@ async def test_swarm_resume_start_failure_sets_failed_status(tmp_path, monkeypat
             assert snapshot["error"] == "Docker unavailable"
 
 
-async def test_native_operator_reply_uses_question_id_with_exact_call(tmp_path, monkeypatch):
+@pytest.mark.parametrize("answer,custom", [
+    ("Approve this action", False), ("Use a read-only request instead", True),
+])
+async def test_native_operator_reply_uses_question_id_with_exact_call(tmp_path, monkeypatch,
+                                                                   answer, custom):
     app = create_app(tmp_path / "studio", scripted=True)
     store = app.state.store
     attack = store.create("Fixture", "http://fixture.test:8080", "# Scope")
@@ -501,14 +505,22 @@ async def test_native_operator_reply_uses_question_id_with_exact_call(tmp_path, 
         ) as client:
             health = (await client.get("/api/v1/health")).json()
             client.headers["X-Zero-CSRF"] = health["csrf_token"]
+            for invalid in ({"answer": " "}, {"answer": "x" * 8001},
+                            {"answer": "Use the reader", "custom": "yes"}):
+                rejected = await client.post(
+                    f"/api/v1/sessions/{sid}/questions/question-1",
+                    json={**invalid, "idempotency_key": "invalid"},
+                )
+                assert rejected.status_code == 422, rejected.text
+                assert calls == []
             reply = await client.post(
                 f"/api/v1/sessions/{sid}/questions/question-1",
-                json={"answer": "Approve this action", "call_id": "call-1",
+                json={"answer": answer, "custom": custom, "call_id": "call-1",
                       "idempotency_key": "answer-1"},
             )
             assert reply.status_code == 200, reply.text
             assert not store.session(sid)["snapshot"]["interactions"]
-    assert calls == [("answer", {"answer": "Approve this action", "call_id": "call-1",
+    assert calls == [("answer", {"answer": answer, "custom": custom, "call_id": "call-1",
                                   "idempotency_key": "answer-1", "request_id": "question-1",
                                   "actor_id": "orchestrator"})]
 
@@ -680,7 +692,7 @@ def test_native_bridge_projects_actor_lifecycle_for_studio_agents(tmp_path):
         ))
         bridge.poll()
         assert store.session(sid)["snapshot"]["actors"]["pentester-1"] == {
-            "id": "pentester-1", "subkind": "pentester", "state": "running", "turn": 0,
+            "id": "pentester-1", "subkind": "pentester", "state": "running",
         }
         journal.append_host(HostEvent(
             session_id="native-pentester", run_id=run_id, event_id="closed",
@@ -1049,9 +1061,9 @@ async def test_native_worker_ack_follows_journaled_container_start(
         "config": {"container_image": "unused", "goal": "Read fixture",
                    "llm_timeout": 10, "execution_mode": mode,
                    "max_total_subagents": 4, "max_subagents": 2,
-                   "native_lead_max_turns": 2,
-                   "native_pentester_max_turns": 3,
-                   "native_validator_max_turns": 4,
+                   "native_lead_timeout": 2,
+                   "native_pentester_timeout": 3,
+                   "native_validator_timeout": 4,
                    "model": "gpt-6-sol", "native_daybreak_blue": True},
     }
 
@@ -1078,8 +1090,8 @@ async def test_native_worker_ack_follows_journaled_container_start(
         assert settings.max_pentesters == plan.max_pentesters
         assert settings.max_validations == plan.max_validations
         assert settings.max_concurrent == plan.max_concurrent
-        assert (settings.lead_max_turns, settings.pentester_max_turns,
-                settings.validator_max_turns) == (2, 3, 4)
+        assert (settings.lead_timeout, settings.pentester_timeout,
+                settings.validator_timeout) == (2, 3, 4)
         home = settings.run_root.parent / f"{settings.run_root.name}-host"
         home.mkdir(mode=0o700)
         path = home / f"{settings.run_id}.sqlite3"

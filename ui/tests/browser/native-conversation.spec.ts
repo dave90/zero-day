@@ -23,7 +23,8 @@ for (const historical of [false, true]) {
         text: "The goal is complete; the saved checklist remains available.", timestamp: 1, run_id: "run-1" }],
       interactions: historical ? {} : {
         "account-question": { id: "account-question", kind: "ask_user", actor_id: "lead",
-          question: "Which fixture account should I use?", free_form: true, options: [], blocking: true },
+          question: "Which fixture account should I use?", free_form: false,
+          options: ["Writer account", "Administrator account"], blocking: true },
       } },
     };
     let answer: Record<string, unknown> | undefined;
@@ -56,11 +57,20 @@ for (const historical of [false, true]) {
     await page.getByRole("button", { name: "todos", exact: true }).click();
     await expect(page.getByText("Review account settings", { exact: true })).toBeVisible();
     await expect(page.getByText("in progress", { exact: true })).toBeVisible();
+    await page.goto(`/attacks/${attack.id}/workspace${selection}`);
+    const workspace = page.getByRole("navigation", { name: "Workspace sections" });
+    await expect(workspace.getByRole("button", { name: "Agent memory", exact: true })).toHaveCount(0);
+    await expect(workspace.getByRole("button", { name: "Agent todos", exact: true })).toHaveCount(0);
+    await workspace.getByRole("button", { name: "Custom tools", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Custom tools", exact: true })).toBeVisible();
+    await workspace.getByRole("button", { name: "Runs & snapshots", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Runs & snapshots", exact: true })).toBeVisible();
     if (!historical) {
       await page.goto(`/attacks/${attack.id}/approvals`);
       const question = page.getByRole("region", { name: "Operator question" });
       await expect(question).toContainText("Which fixture account should I use?");
       await expect(question).not.toContainText("Unanswered action denied");
+      await expect(question.getByRole("button", { name: "Writer account", exact: true })).toBeVisible();
       await question.getByRole("textbox", { name: "Your answer" }).fill("Read-only fixture account");
       await question.getByRole("button", { name: "Send answer" }).click();
       await expect.poll(() => answer).toMatchObject({

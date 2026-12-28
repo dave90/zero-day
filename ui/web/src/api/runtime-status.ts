@@ -69,7 +69,11 @@ export function runtimeStatus(state?: SessionState) {
           detail: `The main agent is idle. ${work}`,
           running: true,
         }
-      : {
+      : state.effective.outcome === "incomplete" ? {
+          label: "Goal closed with unresolved checks",
+          detail: "Review the assessment report for findings, blockers, and unresolved candidates. The runtime remains open.",
+          running: false,
+        } : {
           label: "Goal finished",
           detail: "Ready for your next goal. The runtime remains open.",
           running: false,

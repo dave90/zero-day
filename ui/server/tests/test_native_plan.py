@@ -29,6 +29,8 @@ def test_native_studio_budget_is_bounded_and_names_planned_actors(
 @pytest.mark.parametrize("config", [
     {"execution_mode": "swarm", "max_subagents": 1},
     {"execution_mode": "swarm", "native_swarm_task_attempts": 0},
+    {"execution_mode": "swarm", "native_swarm_children_per_task": -1},
+    {"execution_mode": "swarm", "native_swarm_children_per_task": True},
     {"execution_mode": "c", "max_total_subagents": -1},
     {"execution_mode": "c", "max_total_subagents": 0},
     {"execution_mode": "c", "max_total_subagents": 501},
@@ -42,8 +44,14 @@ def test_native_studio_plan_rejects_invalid_limits(config):
 
 def test_swarm_studio_plan_is_opt_in_and_bounded():
     plan = native_studio_plan({"execution_mode": "swarm"})
-    assert (plan.max_workers, plan.max_children_per_task, plan.max_task_attempts) == (20, 10, 5)
+    assert (plan.max_workers, plan.max_children_per_task, plan.max_task_attempts) == (20, None, 5)
     assert plan.actor_ids == ("lead",)
+
+
+@pytest.mark.parametrize("limit", [None, 0, 11, 1000])
+def test_swarm_plan_preserves_optional_child_limit(limit):
+    plan = native_studio_plan({"execution_mode": "swarm", "native_swarm_children_per_task": limit})
+    assert plan.max_children_per_task == limit
 
 
 def test_orchestrated_plan_accepts_final_lead_within_bounded_actors():

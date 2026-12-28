@@ -5,17 +5,90 @@ import asyncio
 import json
 import time
 
+import pytest
+
 from zero.runtime import HostEvent, RuntimeJournal
 from zero.runtime.command_review import (
-    OPERATOR_REVIEW_TIMEOUT_SECONDS, ActionProposal, ReviewVerdict,
+    OPERATOR_REVIEW_TIMEOUT_SECONDS, ActionProposal, OperatorGuidance, ReviewVerdict,
 )
 from zero.runtime.native_cli import NativeRunReport
+from zero.runtime.native_swarm_flow import NativeSwarmResult
 from zero.runtime.native_single_flow import NativeSingleFlowResult
 from zero_web import native_worker
 
 
+async def test_plan_deadline_reaches_studio_and_late_response_is_rejected(tmp_path, monkeypatch):
+    inputs = asyncio.Queue()
+    inputs.put_nowait(json.dumps({
+        "version": 1, "action": "init", "command_id": "init", "run_id": "run-1",
+        "native_run_root": str(tmp_path / "native"), "target_routes": ["route"],
+        "config": {"container_image": "unused", "goal": "Inspect fixture",
+                   "execution_mode": "swarm", "max_subagents": 2},
+    }))
+    emitted = []
+    release = asyncio.Event()
+    expires = time.time() + 300
+
+    class Reader:
+        async def readline(self):
+            return await inputs.get()
+
+    monkeypatch.setattr(native_worker, "send", emitted.append)
+    monkeypatch.setattr(native_worker, "CommandReader", lambda _fd: Reader())
+    monkeypatch.setattr(native_worker.sys, "stdin", type("Input", (), {"fileno": lambda _self: 0})())
+
+    async def run(settings, *, operator, plan_checkpoint):
+        path = settings.run_root.parent / "host.sqlite3"
+        with RuntimeJournal(path) as journal:
+            await settings.on_ready(settings.run_id, path, {"lead": "native-lead"})
+            journal.append_host(HostEvent(
+                session_id="native-lead", run_id=settings.run_id, event_id="start",
+                origin="supervisor", actor_id="lead", kind="session_started", payload={},
+            ))
+            prompt = asyncio.create_task(plan_checkpoint({
+                "revision": 7, "plan": {}, "previous_plan": None,
+                "review_feedback": "Mapped", "expires_at": expires,
+            }))
+            await asyncio.sleep(0)
+            prompt.cancel()
+            await asyncio.gather(prompt, return_exceptions=True)
+            await release.wait()
+        return NativeRunReport(settings.run_id, path, "a" * 64,
+                               NativeSwarmResult("complete", "completed", {"areas": []}))
+
+    monkeypatch.setattr(native_worker, "run_native_codex", run)
+    task = asyncio.create_task(native_worker.main())
+    try:
+        async with asyncio.timeout(2):
+            while not any(row.get("payload", {}).get("kind") == "interaction_resolved" for row in emitted):
+                await asyncio.sleep(.001)
+        request = next(row["payload"] for row in emitted
+                       if row.get("payload", {}).get("kind") == "plan_checkpoint")
+        assert request["expires_at"] == expires and request["revision"] == 7
+        await inputs.put(json.dumps({"version": 1, "action": "plan", "command_id": "late", "body": {
+            "request_id": request["request_id"], "revision": 7, "decision": "approve",
+        }}))
+        async with asyncio.timeout(2):
+            while not any(row.get("command_id") == "late" for row in emitted):
+                await asyncio.sleep(.001)
+        assert "error" in next(row for row in emitted if row.get("command_id") == "late")
+        release.set()
+        assert await asyncio.wait_for(task, 2) == 0
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("answer,custom,expected", [
+    ("Approve this action", False, True),
+    ("Deny action", False, False),
+    ("Use a read-only request instead", True, OperatorGuidance("Use a read-only request instead")),
+    ("Approve this action", True, OperatorGuidance("Approve this action")),
+])
 async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, answer, custom, expected,
 ):
     run_root = tmp_path / "native-runs" / "session-1"
     first = {
@@ -27,7 +100,7 @@ async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call
     input_lines: asyncio.Queue[str] = asyncio.Queue()
     input_lines.put_nowait(json.dumps(first))
     emitted: list[dict] = []
-    decisions: list[bool] = []
+    decisions = []
 
     class Reader:
         async def readline(self):
@@ -97,7 +170,7 @@ async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call
     assert first_question["args"] == {"command": "curl https://call-1.fixture.test/"}
     assert first_question["scope_digest"] == "a" * 64
     assert first_question["options"] == ["Deny action", "Approve this action"]
-    assert first_question["free_form"] is False
+    assert first_question["free_form"] is True
     assert abs(first_question["expires_at"] - time.time()
                - OPERATOR_REVIEW_TIMEOUT_SECONDS) < 5
 
@@ -105,7 +178,7 @@ async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call
                                       "command_id": "wrong", "body": {
                                           "request_id": "other-question",
                                           "call_id": "call-1",
-                                          "answer": "Approve this action",
+                                          "answer": answer, "custom": custom,
                                       }}))
     assert "error" in await until(lambda: acknowledgement("wrong"))
     assert decisions == []
@@ -123,11 +196,11 @@ async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call
                                       "command_id": "approve", "body": {
                                           "request_id": first_question["ask_id"],
                                           "call_id": "call-1",
-                                          "answer": "Approve this action",
+                                          "answer": answer, "custom": custom,
                                       }}))
     assert (await until(lambda: acknowledgement("approve")))["result"] == {"answered": True}
     second_question = (await until(lambda: question("call-2")))["payload"]
-    assert decisions == [True]
+    assert decisions == [expected]
     assert second_question["ask_id"] != first_question["ask_id"]
 
     def resolved(request_id):
@@ -137,7 +210,7 @@ async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call
 
     await until(lambda: resolved(second_question["ask_id"]))
     third_question = (await until(lambda: question("call-3")))["payload"]
-    assert decisions == [True, False]
+    assert decisions == [expected, False]
 
     await input_lines.put(json.dumps({"version": 1, "action": "answer",
                                       "command_id": "stale", "body": {
@@ -153,7 +226,7 @@ async def test_native_operator_ipc_binds_reply_expires_and_denies_cancelled_call
         "cancelled": True,
     }
     assert await asyncio.wait_for(task, 2) == 0
-    assert decisions == [True, False, False]
+    assert decisions == [expected, False, False]
     resolved_ids = [row["payload"]["request_id"] for row in emitted
                     if row.get("type") == "event"
                     and row.get("payload", {}).get("kind") == "interaction_resolved"]
@@ -198,6 +271,7 @@ async def test_persistent_native_lead_accepts_interjection_question_and_idle_fol
             received.append(await settings.operator_messages.get())
             received.append(await settings.operator_question("pentester-12", {
                 "question": "Which fixture account should I use?",
+                "options": ["Writer account", "Administrator account"],
             }))
             await settings.operator_reply("The first goal is complete.")
             idle.set()

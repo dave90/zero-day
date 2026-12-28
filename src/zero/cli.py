@@ -4,11 +4,13 @@ from __future__ import annotations
 import asyncio
 import difflib
 import json
+import os
 import select
 import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -71,34 +73,39 @@ def main() -> None:
               help="Maximum concurrent native actors in mode c.")
 @click.option("--max-validations", type=click.IntRange(1, 500), default=None,
               help="Maximum Finding Validators. Default 334 in mode c, 500 otherwise.")
-@click.option("--lead-max-turns", type=click.IntRange(1, 100), default=None,
-              help="Maximum native Codex turns for the lead. Default 50.")
-@click.option("--pentester-max-turns", type=click.IntRange(1, 100), default=50,
-              show_default=True, help="Maximum native Codex turns per pentester.")
-@click.option("--validator-max-turns", type=click.IntRange(1, 100), default=50,
-              show_default=True, help="Maximum native Codex turns per Finding Validator.")
+@click.option("--lead-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Seconds allowed for the lead; the orchestrator pauses while waiting. Omit for no timeout.")
+@click.option("--pentester-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Elapsed seconds per pentester; omitted means no timeout.")
+@click.option("--validator-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Elapsed seconds per Finding Validator; omitted means no timeout.")
+@click.option("--task-reviewer-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Elapsed seconds per Swarm Task Reviewer; omitted means no timeout.")
+@click.option("--plan-reviewer-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Elapsed seconds per Swarm planning reviewer; omitted means no timeout.")
 @click.option("--max-workers", type=click.IntRange(1, 100), default=20, show_default=True,
               help="Maximum concurrent Swarm worker orchestrators.")
-@click.option("--max-children-per-task", type=click.IntRange(0, 10), default=10,
-              show_default=True, help="Maximum Pentester children per Swarm task.")
+@click.option("--max-children-per-task", type=click.IntRange(min=0), default=None,
+              help="Optional Pentester child limit per Swarm task. Omit for no per-task limit; 0 disables children.")
 @click.option("--max-task-attempts", type=click.IntRange(1, 20), default=5,
               show_default=True, help="Maximum worker attempts per Swarm task.")
-@click.option("--swarm-worker-max-turns", type=click.IntRange(1, 100), default=2,
-              show_default=True, help="Native turns per Swarm worker orchestrator.")
-@click.option("--actor-timeout", type=click.FloatRange(min=1), default=60, show_default=True)
-@click.option("--turn-timeout", type=click.FloatRange(min=1), default=900, show_default=True)
-@click.option("--review-timeout", type=click.FloatRange(min=1), default=90, show_default=True)
+@click.option("--swarm-worker-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Elapsed seconds per Swarm worker; omitted means no timeout.")
+@click.option("--startup-timeout", "actor_timeout", type=click.FloatRange(min=1), default=60,
+              show_default=True, help="Container startup timeout in seconds.")
+@click.option("--review-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Seconds per Command Validator review; omitted means no timeout.")
 @click.option("--interactive", is_flag=True,
               help="Keep the orchestrator available for messages and follow-up goals.")
 def run(goal: str, execution_mode: str, engagement_dir: Path, run_root: Path | None,
         target_route: tuple[str, ...], auth_source: Path, image: str,
         model: str | None, daybreak_blue: bool,
         max_pentesters: int | None, max_concurrent: int, max_validations: int | None,
-        lead_max_turns: int | None, pentester_max_turns: int, validator_max_turns: int,
-        max_workers: int, max_children_per_task: int, max_task_attempts: int,
-        swarm_worker_max_turns: int,
-        actor_timeout: float, turn_timeout: float,
-        review_timeout: float, interactive: bool) -> None:
+        lead_timeout: float | None, pentester_timeout: float | None, validator_timeout: float | None,
+        task_reviewer_timeout: float | None, plan_reviewer_timeout: float | None,
+        max_workers: int, max_children_per_task: int | None, max_task_attempts: int,
+        swarm_worker_timeout: float | None,
+        actor_timeout: float, review_timeout: float | None, interactive: bool) -> None:
     """Run Codex lead, pentesters, and independent validators inside Kali.
 
     Scope uses a zero-scope block in pentest.md. Target routes must pin every
@@ -123,13 +130,14 @@ def run(goal: str, execution_mode: str, engagement_dir: Path, run_root: Path | N
         max_concurrent=max_concurrent,
         max_validations=(max_validations if max_validations is not None else
                          default_validations if execution_mode == "c" else 500),
-        lead_max_turns=lead_max_turns if lead_max_turns is not None else 50,
-        pentester_max_turns=pentester_max_turns,
-        validator_max_turns=validator_max_turns, actor_timeout=actor_timeout,
-        turn_timeout=turn_timeout, review_timeout=review_timeout,
+        lead_timeout=lead_timeout,
+        pentester_timeout=pentester_timeout,
+        validator_timeout=validator_timeout, actor_timeout=actor_timeout,
+        review_timeout=review_timeout,
+        task_reviewer_timeout=task_reviewer_timeout, plan_reviewer_timeout=plan_reviewer_timeout,
         max_workers=max_workers, max_children_per_task=max_children_per_task,
         max_task_attempts=max_task_attempts,
-        swarm_worker_max_turns=swarm_worker_max_turns,
+        swarm_worker_timeout=swarm_worker_timeout,
         persistent_orchestrator=interactive and execution_mode == "c",
     )
     report = _execute_native(settings)
@@ -176,6 +184,7 @@ def _follow_up_native(settings, report) -> None:
 
 
 def _execute_native(settings):
+    from zero.runtime.command_review import OperatorAnswer, OperatorGuidance
     from zero.runtime.frozen_scope import ScopeError
     from zero.runtime.native_cli import NativeCLIError, run_native_codex
     from zero.runtime.native_supervisor import NativeSessionError
@@ -243,12 +252,25 @@ def _execute_native(settings):
             terminal_thread = threading.Thread(target=read_operator_messages, daemon=True)
             terminal_thread.start()
 
-    async def ask_ambiguous(proposal, verdict) -> bool:
+    def prompt_answer(question: str, *, default: str | None = None) -> str:
+        def validate(value: str) -> str:
+            if not value.strip() or len(value) > 8000:
+                raise click.BadParameter("Enter nonempty text up to 8,000 characters")
+            return value
+
+        return click.prompt(question, default=default, value_proc=validate)
+
+    async def ask_ambiguous(proposal, verdict) -> OperatorAnswer:
         question = (f"Ambiguous {proposal.tool} action by {proposal.actor_id}: "
                     f"{verdict.reason}. Approve this one action?")
-        def prompt() -> bool:
+        def prompt() -> OperatorAnswer:
             with terminal_lock:
-                return click.confirm(question, default=False)
+                answer = prompt_answer(question + " [yes/no, or type guidance]", default="no")
+                if answer.strip().lower() in {"y", "yes"}:
+                    return True
+                if answer.strip().lower() in {"n", "no"}:
+                    return False
+                return OperatorGuidance(answer)
 
         return await prompt_operator(prompt)
 
@@ -256,14 +278,51 @@ def _execute_native(settings):
         def prompt() -> dict:
             with terminal_lock:
                 choices = arguments.get("options")
-                answer = click.prompt(
-                    f"{actor_id}: {arguments['question']}",
-                    type=click.Choice(choices) if choices else str,
-                )
+                if choices:
+                    click.echo("Suggested answers: " + "; ".join(choices))
+                answer = prompt_answer(f"{actor_id}: {arguments['question']}")
                 return {"answer": answer}
         return await prompt_operator(prompt)
 
     async def plan_checkpoint(request: dict) -> dict[str, str]:
+        prompt_stop = threading.Event()
+
+        def record_response() -> None:
+            on_response = request.get("on_response")
+            if on_response is not None:
+                loop.call_soon_threadsafe(on_response)
+
+        def read_answer(question: str) -> str | None:
+            click.echo(question, nl=False)
+            try:
+                input_fd = sys.stdin.fileno()
+            except (AttributeError, OSError):
+                # Click also supports in-memory input streams without an OS fd.
+                answer = sys.stdin.readline()
+                if answer:
+                    record_response()
+                    return answer.strip()
+                prompt_stop.wait()
+                return None
+            line = bytearray()
+            # The host can approve this revision while stdin is idle. Polling
+            # releases the terminal lock when its checkpoint is cancelled.
+            while not prompt_stop.is_set() and not terminal_stop.is_set():
+                readable, _, _ = select.select([sys.stdin], [], [], 0.2)
+                if prompt_stop.is_set() or terminal_stop.is_set():
+                    return None
+                if readable:
+                    char = os.read(input_fd, 1)
+                    if not char:
+                        # An unattended CLI still receives the host's deadline.
+                        prompt_stop.wait()
+                        return None
+                    if char == b"\n":
+                        record_response()
+                        return line.decode(sys.stdin.encoding or "utf-8", errors="replace").strip()
+                    line.extend(char)
+            return None
+
         def prompt() -> dict[str, str]:
             with terminal_lock:
                 plan = json.dumps(request["plan"], indent=2, ensure_ascii=False)
@@ -279,14 +338,27 @@ def _execute_native(settings):
                     click.echo(diff or "No structural changes")
                 else:
                     click.echo(plan)
-                decision = click.prompt(
-                    "Plan decision", type=click.Choice(["approve", "revise", "abort"]),
-                    default="revise",
-                )
-                feedback = click.prompt("Revision feedback") if decision == "revise" else ""
+                click.echo("This revision automatically approves after 5 minutes without a response.")
+                decision = read_answer("Plan decision [approve/revise/abort] (revise): ")
+                if decision == "":
+                    decision = "revise"
+                while decision not in {None, "approve", "revise", "abort"}:
+                    decision = read_answer("Enter approve, revise, or abort: ")
+                if decision is None:
+                    return {"decision": "abort", "feedback": "Plan prompt closed"}
+                feedback = ""
+                if decision == "revise":
+                    feedback = read_answer("Revision feedback: ")
+                    while feedback == "":
+                        feedback = read_answer("Enter nonempty revision feedback: ")
+                    if feedback is None:
+                        return {"decision": "abort", "feedback": "Plan prompt closed"}
                 return {"decision": decision, "feedback": feedback}
 
-        answer = await prompt_operator(prompt)
+        try:
+            answer = await prompt_operator(prompt)
+        finally:
+            prompt_stop.set()
         if answer["decision"] == "approve":
             start_operator_messages()
         return answer
@@ -300,6 +372,8 @@ def _execute_native(settings):
 
         cursor = 0
         state = None
+        timers = {}
+        last_display = 0.0
         with RuntimeJournal(path) as journal:
             if settings.resume_journal_path is not None:
                 previous = journal.events_after(f"board-{run_id}")
@@ -310,16 +384,33 @@ def _execute_native(settings):
                     closed = sum(task["status"] == "closed" for task in state["tasks"].values())
                     click.echo(f"Recovered board: {closed}/{len(state['tasks'])} tasks closed")
             while True:
-                for row in journal.events_after(f"board-{run_id}", cursor):
+                for row in journal.events_for_run_after(run_id, cursor):
                     cursor = row["position"]
                     event = row["event"]
+                    if row["origin"] == "supervisor" and event["kind"] == "actor_timer":
+                        timers[event["actor_id"]] = event["payload"]
+                        if event["payload"]["finished_at"] is not None:
+                            click.echo(_actor_timer_text(event["actor_id"], event["payload"]))
+                    if row["origin"] != "swarm_board" or event["kind"] != "board_snapshot":
+                        continue
                     state = board_state_from_event(event["payload"], state)
                     detail = event["payload"].get("detail", {})
+                    if event["payload"]["operation"] == "plan_approved":
+                        start_operator_messages()
                     closed = sum(task["status"] == "closed" for task in state["tasks"].values())
                     click.echo(f"Board: {event['payload']['operation']} "
                                f"{detail.get('task_id', detail.get('epic_id', ''))} "
                                f"· {closed}/{len(state['tasks'])} tasks closed")
+                now = time.time()
+                if sys.stdout.isatty() and now - last_display >= 1:
+                    active = [_actor_timer_text(actor_id, timer) for actor_id, timer in timers.items()
+                              if timer["finished_at"] is None]
+                    if active:
+                        click.echo("\r\033[K" + " | ".join(active), nl=False)
+                    last_display = now
                 if monitor_stop.is_set():
+                    if sys.stdout.isatty() and timers:
+                        click.echo()
                     return
                 try:
                     await asyncio.wait_for(monitor_stop.wait(), 0.25)
@@ -339,8 +430,10 @@ def _execute_native(settings):
                              operator_reply=on_reply, operator_question=ask_agent_question,
                              cancel_event=cancel_event)
         try:
-            return await run_native_codex(configured, operator=ask_ambiguous,
-                                          plan_checkpoint=plan_checkpoint)
+            options = {"operator": ask_ambiguous}
+            if settings.execution_mode == "swarm":
+                options["plan_checkpoint"] = plan_checkpoint
+            return await run_native_codex(configured, **options)
         finally:
             monitor_stop.set()
             if monitor_task is not None:
@@ -350,12 +443,7 @@ def _execute_native(settings):
                 terminal_thread.join(timeout=1)
 
     try:
-        if settings.execution_mode == "swarm" or settings.persistent_orchestrator:
-            report = asyncio.run(run_swarm())
-        else:
-            report = asyncio.run(run_native_codex(
-                replace(settings, operator_question=ask_agent_question), operator=ask_ambiguous,
-            ))
+        report = asyncio.run(run_swarm())
     except (NativeCLIError, NativeSessionError, ScopeError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f"Run: {report.run_id}")
@@ -382,6 +470,21 @@ def _execute_native(settings):
     if report.result.outcome == "failed":
         raise click.ClickException(report.result.error or "native run failed")
     return report
+
+
+def _actor_timer_text(actor_id: str, timer: dict) -> str:
+    elapsed = timer.get("elapsed_seconds")
+    if elapsed is None:
+        elapsed = (timer["finished_at"] or time.time()) - timer["started_at"]
+    elif timer["finished_at"] is None and not timer.get("paused"):
+        elapsed += max(0, time.time() - timer["observed_at"])
+    elapsed = int(max(0, elapsed))
+    limit = timer["timeout_seconds"]
+    budget = "No timeout" if limit is None else f"{limit:g} s"
+    status = " · timed out" if timer["timed_out"] else ""
+    if timer.get("paused"):
+        status += " · waiting"
+    return f"{actor_id}: {elapsed} s / {budget}{status}"
 
 
 def _print_native_audit(journal_path: Path, *, last: int,
@@ -452,12 +555,12 @@ def resume(journal_path: Path, run_root: Path | None, auth_source: Path) -> None
             continuation_context=saved.get("continuation_context", ""),
             **{key: saved[key] for key in (
                 "max_pentesters", "max_concurrent", "max_validations",
-                "lead_max_turns", "pentester_max_turns", "validator_max_turns",
+                "lead_timeout", "pentester_timeout", "validator_timeout",
                 "max_workers", "max_children_per_task", "max_task_attempts",
-                "swarm_worker_max_turns", "task_reviewer_max_turns",
-                "plan_reviewer_max_turns", "actor_timeout", "turn_timeout",
+                "swarm_worker_timeout", "task_reviewer_timeout",
+                "plan_reviewer_timeout", "actor_timeout",
                 "review_timeout",
-            )},
+            ) if key in saved},
         )
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise click.ClickException(f"Invalid Swarm resume manifest: {exc}") from exc

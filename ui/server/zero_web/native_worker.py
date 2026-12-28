@@ -13,7 +13,8 @@ from pathlib import Path
 from zero.runtime.codex_model import codex_model
 from zero.runtime.ownership import WorkspaceOwnership
 from zero.runtime.command_review import (
-    OPERATOR_REVIEW_TIMEOUT_SECONDS, ActionProposal, ReviewVerdict,
+    OPERATOR_REVIEW_TIMEOUT_SECONDS, ActionProposal, OperatorAnswer, OperatorGuidance,
+    ReviewVerdict,
 )
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_cli import NativeRunSettings, run_native_codex
@@ -47,8 +48,8 @@ async def main() -> int:
     journal_path: Path | None = None
     actor_sessions: dict[str, str] = {}
     acknowledged = False
-    operator_questions: dict[str, tuple[str, asyncio.Future[bool]]] = {}
-    agent_questions: dict[str, tuple[str, list[str], asyncio.Future[dict]]] = {}
+    operator_questions: dict[str, tuple[str, asyncio.Future[OperatorAnswer]]] = {}
+    agent_questions: dict[str, tuple[str, asyncio.Future[dict]]] = {}
     plan_questions: dict[str, tuple[int, asyncio.Future[dict[str, str]]]] = {}
     operator_messages: asyncio.Queue[str] = asyncio.Queue(maxsize=20)
     reply_position = 0
@@ -82,18 +83,18 @@ async def main() -> int:
               "journal_path": str(path), "actors": actors})
         bound.set()
 
-    async def ask_operator(proposal: ActionProposal, verdict: ReviewVerdict) -> bool:
+    async def ask_operator(proposal: ActionProposal, verdict: ReviewVerdict) -> OperatorAnswer:
         """Bind one ambiguous reviewed call to one short-lived Studio answer."""
         if cancel.is_set():
             return False
         request_id = uuid.uuid4().hex
-        reply: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        reply: asyncio.Future[OperatorAnswer] = asyncio.get_running_loop().create_future()
         operator_questions[request_id] = (proposal.call_id, reply)
         send({"type": "event", "run_id": run_id, "payload": {
             "kind": "ask_user", "ask_id": request_id, "actor_id": proposal.actor_id,
             "question": "This action needs operator review. "
                         "Approve only the exact action shown below?",
-            "options": ["Deny action", "Approve this action"], "free_form": False,
+            "options": ["Deny action", "Approve this action"], "free_form": True,
             "blocking": True, "tool": proposal.tool, "args": proposal.arguments,
             "call_id": proposal.call_id, "cwd": proposal.cwd,
             "scope_digest": proposal.scope_digest, "reason": verdict.reason,
@@ -120,6 +121,7 @@ async def main() -> int:
             "actor_id": "lead", "revision": revision,
             "plan": request["plan"], "previous_plan": request["previous_plan"],
             "review_feedback": request["review_feedback"],
+            "expires_at": request.get("expires_at"),
         }})
         try:
             return await reply
@@ -135,11 +137,11 @@ async def main() -> int:
         request_id = uuid.uuid4().hex
         options = arguments.get("options", [])
         reply = asyncio.get_running_loop().create_future()
-        agent_questions[request_id] = (actor_id, options, reply)
+        agent_questions[request_id] = (actor_id, reply)
         send({"type": "event", "run_id": run_id, "payload": {
             "kind": "ask_user", "ask_id": request_id, "actor_id": actor_id,
             "question": arguments["question"], "options": options,
-            "free_form": not options, "blocking": True,
+            "free_form": True, "blocking": True,
         }})
         try:
             return await reply
@@ -150,7 +152,7 @@ async def main() -> int:
             }})
 
     def deny_pending_questions() -> None:
-        for _actor_id, _options, reply in agent_questions.values():
+        for _actor_id, reply in agent_questions.values():
             if not reply.done():
                 reply.set_result({"cancelled": True})
         for _call_id, reply in operator_questions.values():
@@ -185,14 +187,16 @@ async def main() -> int:
                         body = req.get("body")
                         if not isinstance(body, dict):
                             raise ValueError("Native operator answer is malformed")
+                        answer = body.get("answer")
+                        custom = body.get("custom", False)
+                        if (not isinstance(answer, str) or not answer.strip()
+                                or len(answer) > 8000 or type(custom) is not bool):
+                            raise ValueError("Native operator answer is invalid")
                         request_id = body.get("request_id")
                         agent_question = agent_questions.get(request_id)
                         if agent_question is not None:
-                            actor_id, options, reply = agent_question
-                            answer = body.get("answer")
-                            if (reply.done() or body.get("actor_id") != actor_id
-                                    or not isinstance(answer, str) or not answer.strip()
-                                    or len(answer) > 8000 or options and answer not in options):
+                            actor_id, reply = agent_question
+                            if reply.done() or body.get("actor_id") != actor_id:
                                 raise ValueError("Native agent question answer is invalid")
                             reply.set_result({"answer": answer})
                             send({"type": "ack", "command_id": req["command_id"],
@@ -200,12 +204,13 @@ async def main() -> int:
                             continue
                         pending = operator_questions.get(request_id)
                         if (pending is None or pending[1].done()
-                                or body.get("call_id") != pending[0]
-                                or body.get("answer") not in {
-                                    "Deny action", "Approve this action",
-                                }):
+                                or body.get("call_id") != pending[0]):
                             raise ValueError("Native operator question expired or answer is invalid")
-                        pending[1].set_result(body["answer"] == "Approve this action")
+                        pending[1].set_result(
+                            OperatorGuidance(answer) if custom or answer not in {
+                                "Deny action", "Approve this action",
+                            } else answer == "Approve this action"
+                        )
                         result = {"answered": True}
                     elif action == "plan":
                         body = req.get("body")
@@ -278,15 +283,16 @@ async def main() -> int:
         max_pentesters=plan.max_pentesters,
         max_validations=plan.max_validations,
         max_concurrent=plan.max_concurrent,
-        lead_max_turns=plan.lead_max_turns,
-        pentester_max_turns=plan.pentester_max_turns,
-        validator_max_turns=plan.validator_max_turns,
+        lead_timeout=plan.lead_timeout,
+        pentester_timeout=plan.pentester_timeout,
+        validator_timeout=plan.validator_timeout,
         max_workers=plan.max_workers,
         max_children_per_task=plan.max_children_per_task,
         max_task_attempts=plan.max_task_attempts,
-        swarm_worker_max_turns=plan.swarm_worker_max_turns,
-        actor_timeout=60, turn_timeout=cfg["llm_timeout"],
-        review_timeout=min(90, cfg["llm_timeout"]),
+        swarm_worker_timeout=plan.swarm_worker_timeout,
+        task_reviewer_timeout=plan.task_reviewer_timeout,
+        plan_reviewer_timeout=plan.plan_reviewer_timeout,
+        actor_timeout=60, review_timeout=cfg.get("native_review_timeout"),
         run_id=run_id, on_ready=on_ready, cancel_event=cancel,
         resume_journal_path=(Path(first["resume_journal_path"])
                              if first.get("resume_journal_path") else None),

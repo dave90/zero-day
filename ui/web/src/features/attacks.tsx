@@ -17,7 +17,7 @@ import {
 import { uploadFile, api, key } from "../api/client";
 import type { Attack, AttackTemplate, Config, ModelCatalog, Schema } from "../api/types";
 import { currentConfig } from "../api/config";
-import { DAYBREAK_MODEL_OPTION, modelConfig } from "../components/ModelSelect";
+import { daybreakModelOption, modelConfig } from "../components/ModelSelect";
 import {
   Dialog,
   ErrorBox,
@@ -52,11 +52,12 @@ function automaticGoalForTemplate(template?: AttackTemplate): boolean {
 
 function defaultModelConfig(config: Config, catalog: ModelCatalog | undefined,
                             selected: string, modelTouched: boolean): Config {
-  const daybreakAvailable = catalog?.source === "codex_app_server" &&
-    catalog.models.some((model) => model.id === "gpt-6-sol");
-  return !selected && !modelTouched && daybreakAvailable &&
+  const daybreakModels = catalog?.source === "codex_app_server"
+    ? catalog.models.filter((model) => model.daybreak_blue) : [];
+  const daybreakModel = daybreakModels.find((model) => model.id === "gpt-6-sol") || daybreakModels[0];
+  return !selected && !modelTouched && daybreakModel &&
     !config.model && !config.native_daybreak_blue
-    ? modelConfig(config, DAYBREAK_MODEL_OPTION) : config;
+    ? modelConfig(config, daybreakModelOption(daybreakModel.id)) : config;
 }
 
 export function NewAttack({

@@ -1,3 +1,4 @@
+import { AgentTimer, orchestratorTimerActor } from "../components/AgentTimer";
 import { useEffect, useState } from "react";
 import Markdown from "react-markdown";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -559,7 +560,6 @@ export function Agents({
       session?.config.execution_mode === "a" ? "pentest" : "orchestrator",
     state: session?.snapshot.lifecycle || "draft",
     idea: (session?.config.goal as string) || "Awaiting a goal",
-    turn: Number(session?.snapshot.status?.turn) || 0,
   };
   const actors = session
     ? [
@@ -573,25 +573,9 @@ export function Agents({
         ...Object.values(session.snapshot.actors).filter(
           (a) => a.id !== rootId,
         ).map((a) => ({ ...a, idea: a.idea || objectives[a.id] })),
-      ]
+      ].map((a) => orchestratorTimerActor(a, session))
     : [];
   const actor = actors.find((a) => a.id === selected);
-  const turnLimit = actor && (native
-    ? actor.id === rootId
-      ? session?.config[session?.config.execution_mode === "swarm"
-        ? "native_swarm_lead_max_turns" : "native_lead_max_turns"]
-      : actor.subkind === "validator"
-        ? session?.config.native_validator_max_turns
-        : actor.subkind === "pentester"
-          ? session?.config.native_pentester_max_turns
-          : actor.subkind === "swarm_worker"
-            ? session?.config.native_swarm_worker_max_turns
-            : null
-    : actor.id === rootId
-      ? session?.config.max_turns
-      : actor.subkind === "validator"
-        ? session?.config.validator_max_turns
-        : session?.config.pentester_max_turns);
   const toolList = Object.values(session?.snapshot.tools || {});
   const peerIds = new Set(
     actors.filter((a) => a.subkind === "peer").map((a) => a.id),
@@ -660,14 +644,11 @@ export function Agents({
           <p>{a.idea || a.target || "Runtime actor"}</p>
           {summary && <span className="peer-agent-summary">{summary}</span>}
         </div>
-        <span className="mono turn-count">
-          {a.turn ?? "—"}{" "}
-          {native ? `Codex ${a.turn === 1 ? "turn" : "turns"}` : "turns"}
-        </span>
+        <AgentTimer actor={a} />
         <Badge tone={a.state === "running" ? "olive" : ""}>
           {native && session?.config.execution_mode === "swarm" &&
             a.id === rootId && session.snapshot.lifecycle === "active" &&
-            a.state === "done" ? "Planning finished" : a.status || a.state}
+            a.state === "done" ? "Planning finished" : a.timed_out ? "Timed out" : a.status || a.state}
         </Badge>
         <ChevronRight size={16} />
       </button>
@@ -712,7 +693,7 @@ export function Agents({
           <h2>Agents</h2>
           <p>
             {native
-              ? "Inspect each actor’s objective, Codex turns, and execution trail."
+              ? "Inspect each actor’s objective, elapsed seconds, and execution trail."
               : "Inspect each actor’s objective, working memory, tasks, and execution trail."}
           </p>
         </div>
@@ -806,15 +787,12 @@ export function Agents({
           <div className="agent-detail">
             <div className="row spread">
               <p>{actor.idea || actor.target}</p>
-              <Badge>{actor.state}</Badge>
+              <Badge>{actor.timed_out ? "Timed out" : actor.state}</Badge>
             </div>
             <div className="detail-grid">
               <div>
-                <small>{native ? "Completed Codex turns" : "Investigation steps"}</small>
-                <span>
-                  {actor.turn ?? "Unavailable"} /{" "}
-                  {String(turnLimit ?? "—")}
-                </span>
+                <small>Elapsed time</small>
+                <AgentTimer actor={actor} />
               </div>
               <div>
                 <small>Context usage</small>
@@ -859,9 +837,9 @@ export function Agents({
                 <p>{actor.idea || actor.target || "Objective pending"}</p>
                 {native && (
                   <p className="field-help">
-                    The limit counts host-issued prompts. A Codex turn completes
-                    after its messages and tool actions, so one turn can contain
-                    many reviewed actions.
+                    The orchestrator clock pauses during child waits, operator questions,
+                    and idle time. Other agents count continuous elapsed seconds.
+                    A blank timeout means no time limit.
                     Memory shows journaled updates, while Todos shows recorded
                     assignments and task state.
                   </p>
@@ -1178,8 +1156,6 @@ function AgentArtifactContent({
 const workspaceSections = [
   "Scope context",
   "Context files",
-  "Agent memory",
-  "Agent todos",
   "Custom tools",
   "Runs & snapshots",
 ];
@@ -1240,8 +1216,6 @@ export function Workspace({
   const roots = [
     "",
     "",
-    ".pentest/memory/",
-    ".pentest/todo/",
     "custom_tools/",
     ".ralph_logs/",
   ];
@@ -1250,7 +1224,7 @@ export function Workspace({
     /\/browser\/[^/]+\/profile\//.test(artifact.path);
   const browserProfileCount = artifacts.filter(browserProfileFile).length;
   const files = artifacts.filter((a) =>
-    idx === 5
+    idx === 3
       ? (showBrowserProfiles || !browserProfileFile(a)) && (
         a.path.startsWith(".ralph_logs/") ||
         a.path.startsWith(".recordings/") ||
@@ -1260,7 +1234,7 @@ export function Workspace({
         ? a.path.startsWith(
             String(attack.config.files_root || "zero_files") + "/",
           )
-        : idx === 4
+        : idx === 2
           ? a.path.includes("/custom_tools/")
           : a.path.startsWith(roots[idx]),
   );
@@ -1287,7 +1261,7 @@ export function Workspace({
           >
             {i === 0 ? (
               <FileText size={15} />
-            ) : i === 5 ? (
+            ) : i === 3 ? (
               <Clock size={15} />
             ) : (
               <Layers size={15} />
@@ -1303,7 +1277,7 @@ export function Workspace({
             <p>
               {idx === 0
                 ? "The context your agents receive, exactly as written."
-                : idx === 5
+                : idx === 3
                   ? "Session configuration and sealed historical artifacts."
                   : "Actual engagement artifacts, sourced from the shared runtime."}
             </p>
@@ -1370,7 +1344,7 @@ export function Workspace({
           </>
         ) : (
           <>
-            {idx === 5 &&
+            {idx === 3 &&
               runs.map((run) => (
                 <button
                   className="run-card"
@@ -1404,7 +1378,7 @@ export function Workspace({
                   <ArrowUpRight size={15} />
                 </button>
               ))}
-            {idx === 5 && selectedRun?.history_snapshots?.length ? (
+            {idx === 3 && selectedRun?.history_snapshots?.length ? (
               <label className="field-help">
                 Selected session files
                 <select aria-label="Sealed snapshot generation"
@@ -1423,7 +1397,7 @@ export function Workspace({
                 </select>
               </label>
             ) : null}
-            {idx === 5 && (
+            {idx === 3 && (
               <div className="recording-operations">
                 <div className="row spread">
                   <button
@@ -1470,13 +1444,7 @@ export function Workspace({
                 />
               </label>
             )}
-            {idx === 2 || idx === 3 ? (
-              <p className="notice">
-                <Lock size={14} /> Agent-owned files are read-only. Each
-                filename identifies its actor.
-              </p>
-            ) : null}
-            {idx === 5 && browserProfileCount > 0 && (
+            {idx === 3 && browserProfileCount > 0 && (
               <button className="text-button" onClick={() =>
                 setShowBrowserProfiles(!showBrowserProfiles)}>
                 {showBrowserProfiles ? "Hide" : "Show"} browser profile files
@@ -1503,10 +1471,10 @@ export function Workspace({
                 <ChevronRight size={15} />
               </button>
             ))}
-            {!files.length && !(idx === 5 && runs.length) && (
+            {!files.length && !(idx === 3 && runs.length) && (
               <Empty
                 title={
-                  idx === 4
+                  idx === 2
                       ? "No custom tools yet"
                       : "No artifacts in this view"
                 }

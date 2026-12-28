@@ -3,7 +3,7 @@ import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { ModeCards, preset } from "../src/features/configuration";
 import type { Config } from "../src/api/types";
 import { nativeRunError } from "../src/components/NativeRunSelector";
-import { DAYBREAK_MODEL_OPTION, modelConfig } from "../src/components/ModelSelect";
+import { DAYBREAK_MODEL_OPTION, daybreakModelOption, modelConfig } from "../src/components/ModelSelect";
 const config: Config = {
   execution_mode: "c",
   backend: "codex",
@@ -52,6 +52,8 @@ describe("mode configuration", () => {
     const enabled = modelConfig({ ...config, model: "claude-opus-5[1m]" }, DAYBREAK_MODEL_OPTION);
     expect(enabled).toMatchObject({ native_daybreak_blue: true, model: "gpt-6-sol" });
     expect(modelConfig(enabled, "gpt-6-sol").native_daybreak_blue).toBe(false);
+    expect(modelConfig(enabled, daybreakModelOption("gpt-6.1-sol")))
+      .toMatchObject({ model: "gpt-6.1-sol", native_daybreak_blue: true });
     expect(nativeRunError({ ...enabled, model: "" }, "http://app=127.0.0.1:80"))
       .toMatch(/explicit Codex model/);
   });

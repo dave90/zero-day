@@ -26,7 +26,7 @@ export function DecisionCard({
   }, [request.expires_at]);
   const secondsLeft = request.expires_at == null ? null
     : Math.max(0, Math.ceil(request.expires_at - now));
-  async function resolve(choice: string) {
+  async function resolve(choice: string, custom = false) {
     setBusy(true);
     setError("");
     try {
@@ -42,6 +42,7 @@ export function DecisionCard({
           : kind === "questions"
             ? {
                 answer: choice,
+                ...(custom && { custom: true }),
                 actor_id: request.actor_id,
                 ...(request.call_id && { call_id: request.call_id }),
               }
@@ -58,7 +59,8 @@ export function DecisionCard({
     }
   }
   const approval = request.kind === "approval_prompt",
-    plan = request.kind === "plan_checkpoint";
+    plan = request.kind === "plan_checkpoint",
+    actionReview = !approval && !plan && Boolean(request.tool && request.call_id);
   return (
     <section
       className="decision-card"
@@ -119,6 +121,11 @@ export function DecisionCard({
               Only this plan revision will be approved. Task completion remains
               a reviewer decision.
             </p>
+            {secondsLeft !== null && <p className="decision-expiry">
+              {secondsLeft > 0
+                ? `Automatically approves in ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")} unless you respond.`
+                : "Approval time reached; waiting for the host to resolve this plan."}
+            </p>}
             {request.review_feedback && <p>Planning review: {request.review_feedback}</p>}
             <PlanOutline plan={request.plan || {}}
               previous={request.previous_plan} />
@@ -148,16 +155,19 @@ export function DecisionCard({
             )}
           </>
         )}
-        {!approval && (plan || request.free_form) && (
+        {actionReview && <p>Send guidance to decline this action and ask the agent to revise it.</p>}
+        {!approval && (
           <textarea
-            aria-label={plan ? "Plan revision feedback" : "Your answer"}
+            aria-label={plan ? "Plan revision feedback" : actionReview ? "Your guidance" : "Your answer"}
+            maxLength={8000}
+            disabled={busy || secondsLeft === 0}
             value={answer}
             onChange={(e) => {
               setAnswer(e.target.value);
               questionDrafts.set(sid + request.id, e.target.value);
             }}
             placeholder={
-              plan ? "Describe the changes you’d like…" : "Type your answer…"
+              plan ? "Describe the changes you’d like…" : actionReview ? "Tell the agent what to change…" : "Type your answer…"
             }
             rows={3}
           />
@@ -197,22 +207,22 @@ export function DecisionCard({
           <>
             <button
               className="button"
-              disabled={busy}
               onClick={() => resolve("abort")}
+              disabled={busy || secondsLeft === 0}
             >
               Abort plan
             </button>
             <button
               className="button"
-              disabled={busy || !answer.trim()}
+              disabled={busy || !answer.trim() || secondsLeft === 0}
               onClick={() => resolve("revise")}
             >
               Request revision
             </button>
             <button
               className="button primary"
-              disabled={busy}
               onClick={() => resolve("approve")}
+              disabled={busy || secondsLeft === 0}
             >
               Approve plan
             </button>
@@ -229,15 +239,13 @@ export function DecisionCard({
                 {option}
               </button>
             ))}
-            {request.free_form && (
-              <button
-                className="button primary"
-                disabled={busy || !answer.trim() || secondsLeft === 0}
-                onClick={() => resolve(answer)}
-              >
-                Send answer
-              </button>
-            )}
+            <button
+              className="button primary"
+              disabled={busy || !answer.trim() || secondsLeft === 0}
+              onClick={() => resolve(answer, true)}
+            >
+              {actionReview ? "Send guidance" : "Send answer"}
+            </button>
           </>
         )}
       </div>

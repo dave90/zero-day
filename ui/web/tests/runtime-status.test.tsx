@@ -95,6 +95,15 @@ describe("assessment progress", () => {
     expect(runtimeStatus(state).running).toBe(true);
   });
 
+  it("labels an idle incomplete assessment with its unresolved checks", () => {
+    const state = { ...emptyState(), lifecycle: "idle", effective: { outcome: "incomplete" } };
+    expect(runtimeStatus(state).label).toBe("Goal closed with unresolved checks");
+    expect(runtimeStatus(state).detail).toContain("Review the assessment report");
+    expect(runtimeStatus(state).running).toBe(false);
+    expect(runtimeStatus({ ...running(), lifecycle: "idle", effective: state.effective }).label)
+      .toBe("Background work running");
+  });
+
   it("prioritizes a background agent's pending approval even while the main agent is idle", () => {
     const state = { ...running(), lifecycle: "idle" };
     state.interactions.approval = {

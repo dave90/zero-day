@@ -36,7 +36,9 @@ class CodexReviewHookSettings:
         frozen_scope_from_snapshot(self.scope_snapshot, self.scope_digest)
         hook = {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{
             "type": "command", "command": "python3 -m zero.runtime.codex_review_hook",
-            "timeout": 120,
+            # Codex requires finite seconds. Leave deadlines to the host actor,
+            # reviewer, and operator timers rather than imposing a shorter hook limit.
+            "timeout": 2_147_483_647,
         }]}]}}
         fd = os.open(agent_home / "hooks.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as output:

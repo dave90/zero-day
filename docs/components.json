@@ -3,7 +3,7 @@
   "components": [
     {
       "id": "native-runtime",
-      "page": "index.html",
+      "page": "agent-timers.html",
       "sources": ["src/zero/runtime", "src/zero/cli.py"]
     },
     {

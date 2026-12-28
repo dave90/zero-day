@@ -15,7 +15,7 @@ beforeAll(() => {
 });
 afterEach(cleanup);
 
-it("shows native Codex turns, journaled memory, and recorded tasks", () => {
+it("shows elapsed seconds, journaled memory, and recorded tasks", () => {
   const longUpdate = "I mapped the login route and checked how the page responds to an anonymous request. The saved journal keeps this complete update for later review.";
   const session: Session = {
     id: "session",
@@ -26,11 +26,11 @@ it("shows native Codex turns, journaled memory, and recorded tasks", () => {
     context: "",
     history_path: null,
     runtime: "native_codex",
-    config: { execution_mode: "c", goal: "Assess the target", native_lead_max_turns: 25 },
+    config: { execution_mode: "c", goal: "Assess the target", native_lead_timeout: 25 },
     snapshot: {
       ...emptyState(),
       lifecycle: "closed",
-      actors: { lead: { id: "lead", subkind: "orchestrator", state: "done", turn: 1 } },
+      actors: { lead: { id: "lead", subkind: "orchestrator", state: "done", started_at: 1000, finished_at: 1001 } },
       messages: [
         { id: "update", role: "assistant", actor: "lead", text: longUpdate,
           complete: true, timestamp: 1, run_id: "run" },
@@ -47,10 +47,10 @@ it("shows native Codex turns, journaled memory, and recorded tasks", () => {
     </QueryClientProvider>,
   );
 
-  expect(screen.getByText("1 Codex turn")).toBeVisible();
-  expect(screen.getByText("Completed Codex turns")).toBeVisible();
-  expect(screen.getByText("1 / 25")).toBeVisible();
-  expect(screen.getByText(/The limit counts host-issued prompts/)).toBeVisible();
+  expect(screen.getAllByText("Elapsed: 1 s · No timeout")[0]).toBeVisible();
+  expect(screen.getByText("Elapsed time")).toBeVisible();
+  expect(screen.queryByText(/Codex turns/)).toBeNull();
+  expect(screen.getByText(/The orchestrator clock pauses during child waits/)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "memory" }));
   expect(screen.getByText(/Full agent messages saved in this run/)).toBeVisible();
   expect(screen.getByText(longUpdate)).toBeVisible();
@@ -92,17 +92,17 @@ it("keeps running Swarm children under their parents when a parent finishes", ()
     context_revision: 1, context: "", history_path: null,
     runtime: "native_codex", config: { execution_mode: "swarm", goal: "Assess the target" },
     snapshot: { ...emptyState(), lifecycle: "active", actors: {
-      lead: { id: "lead", subkind: "orchestrator", state: "done", turn: 1 },
+      lead: { id: "lead", subkind: "orchestrator", state: "done", started_at: 1000, finished_at: 1001 },
       "worker-1": { id: "worker-1", subkind: "swarm_worker", parent_id: "lead",
-        state: "done", turn: 1 },
+        state: "done", started_at: 1000, finished_at: 1001 },
       "worker-2": { id: "worker-2", subkind: "swarm_worker", parent_id: "lead",
-        state: "running", turn: 0 },
+        state: "running", started_at: 1000, finished_at: 1001 },
       "worker-3": { id: "worker-3", subkind: "swarm_worker", parent_id: "lead",
-        state: "done", turn: 1 },
+        state: "done", started_at: 1000, finished_at: 1001 },
       "worker-4": { id: "worker-4", subkind: "swarm_worker", parent_id: "lead",
-        state: "running", turn: 0 },
+        state: "running", started_at: 1000, finished_at: 1001 },
       "pentester-1": { id: "pentester-1", subkind: "pentester", parent_id: "worker-1",
-        state: "running", turn: 0 },
+        state: "running", started_at: 1000, finished_at: 1001 },
     } },
   };
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -110,7 +110,7 @@ it("keeps running Swarm children under their parents when a parent finishes", ()
     <Agents session={current} eid="attack" sid="session" selected={null}
       onSelect={() => {}} />
   </QueryClientProvider>;
-  const ids = () => screen.getAllByRole("button", { name: /Codex turn/ })
+  const ids = () => screen.getAllByRole("button", { name: /Elapsed:/ })
     .map((button) => button.querySelector("strong span")?.textContent);
   const rendered = render(view(session));
   expect(ids()).toEqual(["lead", "worker-1", "pentester-1", "worker-2",

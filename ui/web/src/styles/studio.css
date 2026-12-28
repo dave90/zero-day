@@ -2135,7 +2135,7 @@ kbd {
   border-bottom: 1px solid #dce3d2;
   border-radius: 0 0 0 4px;
 }
-.turn-count {
+.agent-time {
   font-size: 10px;
   color: var(--secondary);
 }

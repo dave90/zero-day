@@ -702,9 +702,9 @@ async def decision(request):
                 raise ValueError("Session grants are unavailable for this execution boundary")
             action = "approval"
         elif kind == "questions":
-            answer = text_value(data, "answer")
-            if not interaction["free_form"] and answer not in interaction["options"]:
-                raise ValueError("Choose one of the available answers")
+            text_value(data, "answer", 8000)
+            if type(data.get("custom", False)) is not bool:
+                raise ValueError("Custom answer must be boolean")
             action = "answer"
         else:
             action = "plan"

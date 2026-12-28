@@ -105,3 +105,35 @@ it("keeps the draft through recovery and enables continuing the interrupted conv
   expect(screen.getByRole("textbox", { name: "Assessment goal or message" }))
     .toBeEnabled();
 });
+
+it.each(["idle", "closed"])("keeps a saved assessment out of the incomplete warning while %s", (lifecycle) => {
+  const report = "Assessment completed with confirmed findings and unresolved validation. ".repeat(30);
+  const config = { execution_mode: "c", goal: "Assess" };
+  const attack: Attack = {
+    id: "warning", name: "Example", target: "https://app.example", archived: false,
+    created_at: 1, context_revision: 1, session_id: "warning-session", config,
+    draft: "", view: "conversation",
+  };
+  const session: Session = {
+    id: "warning-session", engagement_id: "warning", config, created_at: 1,
+    run_id: "run", context_revision: 1, context: "", history_path: null,
+    runtime: "native_codex", snapshot: { ...emptyState(), lifecycle,
+      effective: { outcome: "incomplete" }, warning: report, messages: [{
+        id: "report", role: "assistant", actor: "lead", text: report,
+        complete: true, timestamp: 1, run_id: "run",
+      }],
+    },
+  };
+  render(<MemoryRouter><QueryClientProvider client={new QueryClient()}>
+    <Conversation attack={attack} session={session} config={config}
+      draft="" onDraft={() => {}} onConfigure={() => {}}
+      onOpenFindings={() => {}} onStarted={() => {}} onError={() => {}} />
+  </QueryClientProvider></MemoryRouter>);
+  const warning = document.querySelector(".run-warning")!;
+  expect(warning).toHaveTextContent(
+    "Assessment incomplete: some checks or findings remain unresolved. See the report above for details.",
+  );
+  expect(warning.textContent!.length).toBeLessThan(160);
+  expect(warning).not.toHaveTextContent(report.trim());
+  expect(document.querySelector(".agent-message .markdown")).toHaveTextContent(report.trim());
+});

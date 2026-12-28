@@ -472,7 +472,7 @@ class NativeCodexSessionSupervisor(NativeSessionSupervisor):
             await self.close()
             raise
 
-    async def wait_turn(self, turn_id: str, *, timeout: float = 30) -> dict:
+    async def wait_turn(self, turn_id: str, *, timeout: float | None = None) -> dict:
         event = await super().wait_turn(turn_id, timeout=timeout)
         if turn_id in self._cancel_requested and not self._closing_session:
             # A provider terminal event does not prove all native descendants

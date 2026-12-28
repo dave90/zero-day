@@ -18,7 +18,7 @@ from zero.runtime.native_worker_report import (
 from zero.runtime.native_actor_manager import NativeActorManager, NativeActorManagerError
 from zero.runtime.native_validation_flow import (
     CONTINUE_MARKER, NativeValidationAttempt, NativeValidationOutputError,
-    NativeTurnTimeout, completed_actor_message, run_bounded_actor_turns,
+    NativeTurnTimeout, completed_actor_message, run_actor_turns,
     validate_candidate, wait_or_cancel_turn,
 )
 from zero.runtime.protocol import HostEvent
@@ -82,6 +82,8 @@ class _Subagent:
     result: Any = None
     text: str = ""
     error: str = ""
+    cancel_reason: str = ""
+    cancel_task: asyncio.Task | None = None
 
 
 class NativeOrchestratedFlow:
@@ -89,7 +91,7 @@ class NativeOrchestratedFlow:
 
     def __init__(self, manager: NativeActorManager, *, lead_actor_id: str = "lead",
                  max_pentesters: int = 3, max_validations: int = 6,
-                 actor_timeout: float = 30, turn_timeout: float = 180,
+                 actor_timeout: float = 30,
                  operator_messages: asyncio.Queue[str] | None = None,
                  operator_reply: Callable[[str], Awaitable[None]] | None = None,
                  operator_question: Callable[[str, dict], Awaitable[dict]] | None = None,
@@ -98,14 +100,13 @@ class NativeOrchestratedFlow:
             raise ValueError("max_pentesters must be nonnegative")
         if type(max_validations) is not int or max_validations < 1:
             raise ValueError("max_validations must be positive")
-        if actor_timeout <= 0 or turn_timeout <= 0:
+        if actor_timeout <= 0:
             raise ValueError("native flow timeouts must be positive")
         self.manager = manager
         self.lead_actor_id = lead_actor_id
         self.max_pentesters = max_pentesters
         self.max_validations = max_validations
         self.actor_timeout = actor_timeout
-        self.turn_timeout = turn_timeout
         self.operator_messages = operator_messages or asyncio.Queue()
         self.operator_reply = operator_reply
         self.operator_question = operator_question
@@ -190,7 +191,8 @@ class NativeOrchestratedFlow:
 
     async def _cleanup(self) -> None:
         self.request_cancel()
-        tasks = [item.task for item in self._subagents.values() if item.task is not None]
+        tasks = [task for item in self._subagents.values()
+                 for task in (item.task, item.cancel_task) if task is not None]
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
             self._commit_pending_verdicts()
@@ -203,10 +205,9 @@ class NativeOrchestratedFlow:
         lead = await self.manager.start_actor("lead", self.lead_actor_id,
                                               timeout=self.actor_timeout)
         prompt = self._lead_prompt(goal)
-        number, goal_turns, goal_number = 0, 0, 1
-        while goal_turns < self.manager.turn_budgets["lead"]:
+        number, goal_number = 0, 1
+        while True:
             number += 1
-            goal_turns += 1
             if self._cancel.is_set():
                 return self._result("cancelled")
             self._event("orchestration_state", {"phase": "running", "summary": "",
@@ -216,10 +217,10 @@ class NativeOrchestratedFlow:
             try:
                 await asyncio.wait_for(self.manager.start_turn(
                     lead.actor_id, prompt, turn_id=turn_id,
-                ), self.turn_timeout)
+                ), self.manager.remaining_seconds(lead.actor_id))
                 phase = "wait"
                 terminal = await wait_or_cancel_turn(
-                    self.manager, self._cancel, lead.actor_id, turn_id, self.turn_timeout,
+                    self.manager, self._cancel, lead.actor_id, turn_id,
                 )
             except (TimeoutError, NativeSessionTimeout):
                 self._lead_status = "timed_out"
@@ -250,17 +251,19 @@ class NativeOrchestratedFlow:
                 await self.operator_reply(reply)
             if self._finalized:
                 if not self.keep_alive:
-                    await asyncio.gather(*(item.task for item in self._subagents.values()
-                                           if item.task is not None), return_exceptions=True)
+                    with self.manager.pause_orchestrator_timer(lead.actor_id):
+                        await asyncio.gather(
+                            *(item.task for item in self._subagents.values() if item.task is not None),
+                            return_exceptions=True,
+                        )
                     return self._result()
-                incoming = await self._next_message()
+                with self.manager.pause_orchestrator_timer(lead.actor_id):
+                    incoming = await self._next_message()
                 if incoming is None:
+                    if self.manager.remaining_seconds(lead.actor_id) == 0:
+                        self._lead_status = "timed_out"
+                        return self._result("incomplete", "lead time budget exhausted")
                     return self._result("cancelled")
-                self.manager.renew_lead_turn_budget(
-                    lead.actor_id, completed_turn_id=turn_id,
-                    operator_message_event_id=self._last_operator_event_id,
-                )
-                goal_turns = 0
                 goal_number += 1
                 self._finalized = False
                 self._remaining = ()
@@ -271,7 +274,6 @@ class NativeOrchestratedFlow:
                 prompt = ("Operator message:\n" + incoming if incoming is not None else
                           "Continue coordinating the goal with native control tools. Read worker "
                           "results and independent verdicts as needed. Use finalize when ready.")
-        return self._result("incomplete", "lead turn budget exhausted")
 
     def _take_message(self) -> str | None:
         try:
@@ -287,18 +289,19 @@ class NativeOrchestratedFlow:
             return message
         getter = asyncio.create_task(self.operator_messages.get())
         stop = asyncio.create_task(self._cancel.wait())
+        expired = asyncio.create_task(self.manager.wait_actor_timeout(self.lead_actor_id))
         try:
-            await asyncio.wait({getter, stop}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({getter, stop, expired}, return_when=asyncio.FIRST_COMPLETED)
             if getter.done():
                 message = getter.result()
                 self._last_operator_event_id = self._event("operator_message", {"text": message})
                 return message
             return None
         finally:
-            for task in (getter, stop):
+            for task in (getter, stop, expired):
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(getter, stop, return_exceptions=True)
+            await asyncio.gather(getter, stop, expired, return_exceptions=True)
 
     async def control(self, actor_id: str, tool: str, arguments: dict,
                       request_id: str, *, turn_id: str | None = None) -> dict:
@@ -339,10 +342,11 @@ class NativeOrchestratedFlow:
                 raise ValueError("ask_user requires a bounded question and options")
             if self.operator_question is None:
                 return {"status": "unavailable", "reason": "operator questions unavailable"}
-            return await self.operator_question(actor_id, args)
+            with self.manager.pause_orchestrator_timer(actor_id):
+                return await self.operator_question(actor_id, args)
         lead_tools = {"dispatch_pentester", "dispatch_validator", "list_subagents",
                       "await_subagents", "read_subagent_result", "finalize",
-                      "list_findings", "read_finding"}
+                      "list_findings", "read_finding", "cancel_subagent"}
         if tool in lead_tools:
             if actor_id != self.lead_actor_id or role != "lead":
                 raise ValueError("orchestration tools require the original lead")
@@ -352,6 +356,7 @@ class NativeOrchestratedFlow:
                 "read_subagent_result": {"actor_id", "result_ref", "offset", "limit"},
                 "list_findings": {"offset", "limit"}, "read_finding": {"finding_id"},
                 "finalize": {"summary", "remaining"},
+                "cancel_subagent": {"actor_id", "reason"},
             }
             if set(args) - allowed[tool]:
                 raise ValueError("unknown orchestration arguments")
@@ -364,6 +369,8 @@ class NativeOrchestratedFlow:
             if tool == "list_subagents":
                 return {"subagents": [self._subagent_view(item)
                                       for item in self._subagents.values()]}
+            if tool == "cancel_subagent":
+                return await self._cancel_subagent(actor_id, args)
             if tool == "await_subagents":
                 return await self._await_subagents(actor_id, args)
             if tool == "read_subagent_result":
@@ -402,6 +409,81 @@ class NativeOrchestratedFlow:
                 return record
         raise ValueError("unknown journaled candidate ID")
 
+    def _child_container_open(self, item: _Subagent) -> bool:
+        try:
+            return not self.manager.is_actor_closed(item.actor_id)
+        except NativeActorManagerError:
+            # A queued child may be stopped before it acquires an actor slot.
+            return False
+
+    async def _cancel_subagent(self, actor_id: str, args: dict) -> dict:
+        child_id, reason = args.get("actor_id"), args.get("reason")
+        if not isinstance(child_id, str) or child_id not in self._subagents:
+            raise ValueError("cancel_subagent requires one of this lead's dispatched children")
+        if (not isinstance(reason, str) or not reason.strip() or len(reason) > 2_000
+                or any(ord(char) < 32 and char not in "\n\t" for char in reason)):
+            raise ValueError("cancel_subagent requires a bounded nonempty reason")
+        item = self._subagents[child_id]
+        if item.cancel_task is None or item.cancel_task.done():
+            if ((item.task is None or item.task.done()) and not self._child_container_open(item)):
+                return self._subagent_view(item)
+            if not item.cancel_reason:
+                item.cancel_reason = reason.strip()
+            # Seal only acknowledged claims before stopping the actor. This
+            # preserves evidence without granting cancelled work a verdict.
+            if item.role == "pentester" and self._child_container_open(item):
+                turn_id = self.manager.active_turn_id(child_id)
+                session_id = self.manager.actor(child_id).session_id
+                candidates = [row["event"]["event_id"]
+                              for row in self.manager.journal.events_after(session_id)
+                              if row["origin"] == "runtime"
+                              and row["event"]["kind"] == "candidate_finding"
+                              and row["event"]["actor_id"] == child_id
+                              and row["event"]["turn_id"] == turn_id]
+                for candidate_id in candidates[:100]:
+                    self.manager.seal_candidate_handoff(child_id, candidate_id)
+            item.status = "cancelling"
+            self._publish_subagent(item)
+            if item.task is not None and not item.task.done():
+                item.task.cancel()
+            item.cancel_task = asyncio.create_task(self._stop_subagent(item))
+        # A disconnected tool caller must not interrupt container teardown.
+        with self.manager.pause_orchestrator_timer(actor_id):
+            return await asyncio.shield(item.cancel_task)
+
+    async def _stop_subagent(self, item: _Subagent) -> dict:
+        if item.task is not None:
+            await asyncio.gather(item.task, return_exceptions=True)
+        if item.result is None:
+            item.status = "cancelled"
+            reason = f"Cancelled by lead: {item.cancel_reason}"
+            if item.role == "pentester":
+                item.result = NativePentesterTurn(
+                    item.actor_id, "cancelled", delegated_goal=item.goal,
+                    summary=reason, remaining=(item.goal,),
+                )
+            else:
+                record = self._candidate(item.goal)
+                item.result = NativeValidationAttempt(
+                    record.source_event_id, record.id, item.actor_id, "unvalidated", reason,
+                )
+        if self._child_container_open(item):
+            try:
+                await self.manager.close_actor(item.actor_id)
+            except Exception as exc:  # noqa: BLE001
+                item.status = "failed"
+                item.error = f"container cleanup failed: {type(exc).__name__}: {exc}"
+                self._publish_subagent(item)
+                return {"status": "cleanup_failed", "error": item.error,
+                        "subagent": self._subagent_view(item)}
+        if item.status == "cancelling":
+            item.status = (item.result.status if isinstance(item.result, NativePentesterTurn)
+                           else "failed")
+        if item.status == "cancelled":
+            item.text = f"Cancelled by lead: {item.cancel_reason}. Assigned work remains incomplete."
+        self._publish_subagent(item)
+        return self._subagent_view(item)
+
     def _dispatch_validator(self, args: dict) -> dict:
         record = self._candidate(args.get("candidate_id"))
         if record.validation is not None:
@@ -434,7 +516,7 @@ class NativeOrchestratedFlow:
                 self._publish_subagent(item)
                 attempt = await validate_candidate(
                     self.manager, self._cancel, index, record, record.submitted_by,
-                    actor_timeout=self.actor_timeout, turn_timeout=self.turn_timeout,
+                    actor_timeout=self.actor_timeout,
                     defer_pending=True,
                 )
                 if attempt.outcome == "pending":
@@ -448,6 +530,12 @@ class NativeOrchestratedFlow:
                                         "reason": attempt.reason,
                                         "validation": (attempt.validation.model_dump(mode="json")
                                                        if attempt.validation else None)})
+        except asyncio.CancelledError:
+            item.status = "cancelled"
+            item.result = NativeValidationAttempt(
+                record.source_event_id, record.id, item.actor_id, "unvalidated",
+                f"Cancelled by lead: {item.cancel_reason}",
+            )
         except Exception as exc:  # noqa: BLE001
             item.status = "failed"
             item.error = f"{type(exc).__name__}: {exc}"
@@ -471,12 +559,16 @@ class NativeOrchestratedFlow:
                     parent_id=self.lead_actor_id,
                 )
                 try:
-                    status, turn_id = await run_bounded_actor_turns(
+                    status, turn_id = await run_actor_turns(
                         self.manager, self._cancel, actor_id=item.actor_id,
                         session_id=handle.session_id, first_turn_id=turn_id,
                         first_prompt=self._pentester_prompt(item.goal),
-                        turn_timeout=self.turn_timeout,
-                        max_turns=self.manager.turn_budgets["pentester"],
+                        # An accepted coverage report ends this assignment even
+                        # if the model also asks to continue. Provenance is
+                        # checked below before the report can supply coverage.
+                        stop_after_completed_turn=lambda completed_turn: (
+                            self._control_store.report_for(item.actor_id, completed_turn) is not None
+                        ),
                     )
                     item.status = status
                     if status == "completed":
@@ -510,6 +602,11 @@ class NativeOrchestratedFlow:
                         raise RuntimeError(f"container removal failed: {exc}") from exc
                 if item.status == "failed" and not self._cancel.is_set():
                     self.manager.seal_failed_handoff(item.actor_id, turn_id, max_candidates=100)
+        except asyncio.CancelledError:
+            item.status = "cancelled"
+            report = replace(report, status="cancelled", coverage="unfinished",
+                             summary=f"Cancelled by lead: {item.cancel_reason}",
+                             remaining=(item.goal,))
         except NativeTurnTimeout as exc:
             item.status = "timed_out"
             item.error = str(exc)
@@ -552,10 +649,14 @@ class NativeOrchestratedFlow:
 
     def _subagent_view(self, item: _Subagent) -> dict:
         return {"actor_id": item.actor_id, "role": item.role, "status": item.status,
-                "goal": item.goal, "result_ref": item.actor_id, "error": item.error}
+                "goal": item.goal, "result_ref": item.actor_id, "actor_error": item.error,
+                "cancel_reason": item.cancel_reason}
 
     def _publish_subagent(self, item: _Subagent) -> None:
-        self._event("subagent_state", self._subagent_view(item))
+        state = self._subagent_view(item)
+        # Journal projections keep their error field; MCP reserves it for a failed call.
+        state["error"] = state.pop("actor_error")
+        self._event("subagent_state", state)
         self._changed.set()
 
     async def _await_subagents(self, actor_id: str, args: dict) -> dict:
@@ -568,11 +669,9 @@ class NativeOrchestratedFlow:
             for actor_id in actor_ids
         ):
             raise ValueError("await_subagents needs known actor IDs")
-        timeout = args.get("timeout", min(30, self.turn_timeout))
-        if (type(timeout) not in {int, float} or not 0 <= timeout <= self.turn_timeout):
+        timeout = args.get("timeout", 30)
+        if (type(timeout) not in {int, float} or not 0 <= timeout <= 86_400):
             raise ValueError("invalid subagent wait timeout")
-        # Capture once: a delayed request must never credit a subsequent turn.
-        wait_clock = self.manager.lead_wait_clock(actor_id)
         deadline = asyncio.get_running_loop().time() + timeout
         while True:
             self._changed.clear()
@@ -591,7 +690,7 @@ class NativeOrchestratedFlow:
             changed = asyncio.create_task(self._changed.wait())
             message_task = asyncio.create_task(self.operator_messages.get())
             try:
-                with wait_clock.blocked():
+                with self.manager.pause_orchestrator_timer(actor_id):
                     await asyncio.wait({changed, message_task}, timeout=remaining,
                                        return_when=asyncio.FIRST_COMPLETED)
                 if message_task.done():
@@ -677,6 +776,13 @@ class NativeOrchestratedFlow:
                 or any(not isinstance(goal, str) or not goal.strip() or len(goal) > MAX_GOAL_CHARS
                        for goal in remaining)):
             raise ValueError("finalize remaining goals are invalid")
+        active = [self._subagent_view(item) for item in self._subagents.values()
+                  if any(task is not None and not task.done()
+                         for task in (item.task, item.cancel_task))
+                  or self._child_container_open(item)]
+        if active:
+            return {"status": "blocked", "reason": "subagents_active", "subagents": active,
+                    "message": "Wait with await_subagents or cancel_subagent, then retry finalize after cleanup."}
         self._summary = summary
         self._remaining = tuple(remaining)
         # A goal can idle while the same conversation later receives missing
@@ -729,6 +835,8 @@ class NativeOrchestratedFlow:
                       else self._candidate_validators.get(item.goal) == item.actor_id)
             if item.task is not None and not item.task.done():
                 remaining.append(f"{item.actor_id}: still {item.status}")
+            elif item.status == "cancelled" and latest:
+                remaining.append(f"{item.actor_id}: cancelled by lead: {item.cancel_reason}")
             elif item.error:
                 if latest:
                     remaining.append(f"{item.actor_id}: {item.error}")
@@ -776,7 +884,11 @@ class NativeOrchestratedFlow:
             "and shared versioned custom artifacts to retain useful state. Custom artifacts "
             "execute through native Kali commands. Ask the operator through ask_user when "
             "clarification is necessary. Call finalize with your summary and unresolved "
-            "work when the current goal is ready to close; the same conversation can "
+            "work when the current goal is ready to close. Finalize is blocked while "
+            "any child is active or its container cleanup is incomplete. Wait for the "
+            "children or use cancel_subagent with actor_id and a reason to stop an "
+            "unneeded child and wait for cleanup, then retry finalize. Cancelled checks "
+            "remain incomplete; candidates still need independent validation. The same conversation can "
             "receive another goal. Frozen scope and host budgets remain authoritative.\n"
             f"Scope SHA-256: {self.manager.scope.digest}\n"
             f"Pentester budget: {self.max_pentesters}; validator budget: {self.max_validations}; "

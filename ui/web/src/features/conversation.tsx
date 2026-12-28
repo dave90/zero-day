@@ -188,6 +188,12 @@ export function Conversation({
     configuredModel = composerConfig.model || "Account default",
     composerModel = String(live
       ? state?.effective.model || configuredModel : configuredModel);
+  // Older saved sessions copied the full assessment into the warning field.
+  const runWarning = state?.warning && nativeSession &&
+    session?.config.execution_mode === "c" &&
+    ["idle", "closed"].includes(state.lifecycle) && state.effective.outcome === "incomplete"
+    ? "Assessment incomplete: some checks or findings remain unresolved. See the report above for details."
+    : state?.warning;
   useLayoutEffect(() => {
     if ((messages.length > 0 || outgoingVisible) && follow.current && scroll.current) {
       programmatic.current = true;
@@ -418,10 +424,10 @@ export function Conversation({
               connected={connected}
             />
           )}
-          {state?.warning && !(dismissedWarning?.sessionId === session?.id &&
+          {state && runWarning && !(dismissedWarning?.sessionId === session?.id &&
             dismissedWarning?.warning === state.warning) && (
             <div className="notice amber run-warning" role="status">
-              <span>Run warning: {state.warning}</span>
+              <span>Run warning: {runWarning}</span>
               <button
                 type="button"
                 className="icon-button"

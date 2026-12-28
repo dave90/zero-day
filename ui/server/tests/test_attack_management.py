@@ -19,9 +19,9 @@ async def test_new_attack_persists_schema_budget_defaults(client):
     assert response.status_code == 200
     schema = response.json()
     expected = {
-        "native_lead_max_turns": 50,
-        "native_pentester_max_turns": 50,
-        "native_validator_max_turns": 50,
+        "native_lead_timeout": None,
+        "native_pentester_timeout": None,
+        "native_validator_timeout": None,
         "max_subagents": 100,
         "max_total_subagents": 500,
     }

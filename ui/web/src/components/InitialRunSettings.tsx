@@ -35,14 +35,10 @@ export function InitialRunSettings({
         <legend>Investigation budgets</legend>
         <div className="form-grid initial-budget-grid">
           {[
-            config.execution_mode === "swarm"
-              ? "native_swarm_lead_max_turns" : "native_lead_max_turns",
-            ...(config.execution_mode === "swarm" ? ["native_swarm_worker_max_turns"] : []),
-            "native_pentester_max_turns",
-            "native_validator_max_turns",
-            "max_subagents",
-            "max_total_subagents",
-            "llm_timeout",
+            "native_lead_timeout", "native_pentester_timeout", "native_validator_timeout",
+            ...(config.execution_mode === "swarm" ? ["native_swarm_worker_timeout",
+              "native_task_reviewer_timeout", "native_plan_reviewer_timeout"] : []),
+            "native_review_timeout", "max_subagents", "max_total_subagents",
           ].map((key) => (
             <label key={key} htmlFor={"new-" + key}>
               {field(key).label}
@@ -52,12 +48,13 @@ export function InitialRunSettings({
                 min={1}
                 max={key === "max_subagents" ? 100
                   : key === "max_total_subagents" ? 500
-                  : key.startsWith("native_") ? 100 : undefined}
+                  : undefined}
                 step={1}
-                required
+                required={!key.endsWith("_timeout")}
+                placeholder={key.endsWith("_timeout") ? "No timeout" : undefined}
                 value={String(config[key] ?? "")}
                 onChange={(event) => update(
-                  key, event.target.value === "" ? "" : Number(event.target.value),
+                  key, event.target.value === "" ? null : Number(event.target.value),
                 )}
               />
             </label>
@@ -67,7 +64,9 @@ export function InitialRunSettings({
           Concurrent actors limits containers running at once. The specialist
           budget {config.execution_mode === "swarm"
             ? "limits Finding Validators" : "limits pentesters and Finding Validators"} across the run.
-          Turn budgets and timeout apply to each actor turn.
+          The orchestrator timer pauses while waiting for children or operator input and between goals.
+          Other agents count continuous elapsed seconds.
+          Leave a timeout blank to let that agent run without a time limit.
         </p>
       </fieldset>
     </div>

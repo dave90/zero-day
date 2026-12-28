@@ -60,6 +60,20 @@ def test_picker_metadata_is_dynamic_and_does_not_expose_cache_contents():
     assert all(set(m) == {"id", "name", "description"} for m in result)
 
 
+def test_daybreak_metadata_comes_from_live_or_cached_access_programs():
+    rows = [
+        {"model": "gpt-6.1-sol", "availableAccessPrograms": {"cyber": ["standard", "daybreakBlue"]}},
+        {"slug": "gpt-6-astra", "available_access_programs": {"cyber": ["daybreak_blue"]}},
+        {"model": "gpt-6.3-astra", "availableAccessPrograms": {"cyber": ["standard"]}},
+        {"model": "gpt-6-sol"},
+        {"model": "malformed", "availableAccessPrograms": {"cyber": [None, {}, "standard"]}},
+        {"model": "hidden", "hidden": True, "availableAccessPrograms": {"cyber": ["daybreakBlue"]}},
+    ]
+    result = models.normalize_models(rows)
+    assert [row["id"] for row in result if row.get("daybreak_blue")] == ["gpt-6.1-sol", "gpt-6-astra"]
+    assert all(set(row) <= {"id", "name", "description", "daybreak_blue"} for row in result)
+
+
 async def test_rpc_lists_every_page_without_threads_turns_or_settings_writes(
     tmp_path, monkeypatch, codex_cli
 ):

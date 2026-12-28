@@ -12,13 +12,15 @@ class NativeStudioPlan:
     max_pentesters: int
     max_validations: int
     max_concurrent: int
-    lead_max_turns: int
-    pentester_max_turns: int
-    validator_max_turns: int
     max_workers: int = 20
-    max_children_per_task: int = 10
+    max_children_per_task: int | None = None
     max_task_attempts: int = 5
-    swarm_worker_max_turns: int = 2
+    lead_timeout: float | None = None
+    pentester_timeout: float | None = None
+    validator_timeout: float | None = None
+    swarm_worker_timeout: float | None = None
+    task_reviewer_timeout: float | None = None
+    plan_reviewer_timeout: float | None = None
 
     @property
     def actor_ids(self) -> tuple[str, ...]:
@@ -42,23 +44,19 @@ def native_studio_plan(config: dict) -> NativeStudioPlan:
         raise ValueError("Native Studio needs single-agent, orchestrated, or swarm mode")
     configured_total = config.get("max_total_subagents", 500)
     configured_concurrent = config.get("max_subagents", 100)
-    turns = (
-        config.get("native_swarm_lead_max_turns", 50) if mode == "swarm"
-        else config.get("native_lead_max_turns", 50),
-        config.get("native_pentester_max_turns", 50),
-        config.get("native_validator_max_turns", 50),
-    )
+    timeouts = {role + "_timeout": config.get("native_" + role + "_timeout")
+                for role in ("lead", "pentester", "validator", "swarm_worker",
+                             "task_reviewer", "plan_reviewer")}
     max_workers = config.get("native_swarm_max_workers", 20)
-    children = config.get("native_swarm_children_per_task", 10)
+    children = config.get("native_swarm_children_per_task")
     attempts = config.get("native_swarm_task_attempts", 5)
-    worker_turns = config.get("native_swarm_worker_max_turns", 2)
     if (type(configured_total) is not int or not 1 <= configured_total <= 500
             or type(configured_concurrent) is not int or not 1 <= configured_concurrent <= 100
-            or any(type(value) is not int or not 1 <= value <= 100 for value in turns)
+            or any(value is not None and (type(value) is not int or value <= 0)
+                   for value in timeouts.values())
             or type(max_workers) is not int or not 1 <= max_workers <= 100
-            or type(children) is not int or not 0 <= children <= 10
-            or type(attempts) is not int or not 1 <= attempts <= 20
-            or type(worker_turns) is not int or not 1 <= worker_turns <= 100):
+            or children is not None and (type(children) is not int or children < 0)
+            or type(attempts) is not int or not 1 <= attempts <= 20):
         raise ValueError("Native Studio actor budgets are invalid")
     if mode == "a":
         pentesters = 0
@@ -71,5 +69,5 @@ def native_studio_plan(config: dict) -> NativeStudioPlan:
         pentesters = 0
         validators = configured_total
     return NativeStudioPlan(mode, pentesters, validators,
-                            configured_concurrent, *turns,
-                            max_workers, children, attempts, worker_turns)
+                            configured_concurrent,
+                            max_workers, children, attempts, **timeouts)

@@ -64,7 +64,13 @@ export interface Actor {
   subkind?: string;
   target?: string;
   idea?: string;
-  turn?: number;
+  started_at?: number;
+  finished_at?: number | null;
+  timeout_seconds?: number | null;
+  timed_out?: boolean;
+  timer_elapsed_seconds?: number;
+  timer_observed_at?: number;
+  timer_paused?: boolean;
   status_text?: string;
   state: string;
   status?: string;
@@ -227,7 +233,7 @@ export interface Health {
 
 export interface ModelCatalog {
   backend: "codex";
-  models: { id: string; name: string; description: string }[];
+  models: { id: string; name: string; description: string; daybreak_blue?: boolean }[];
   source: "codex_app_server" | "codex_cache" | "unavailable";
   configured_default: string | null;
   retrieved_at: number;

@@ -24,7 +24,7 @@ BRIEF = (
     '{"version":1,"allow":["http://host.docker.internal:8080"],"exclude":[]}\n'
     "```\n"
 )
-BUDGETS = {"lead": 2, "pentester": 1, "finding_validator": 1}
+TIMEOUTS = {}
 
 
 class _ReviewerSession(AgentSession):
@@ -140,7 +140,7 @@ def _manager(tmp_path: Path, *, max_concurrent=3, max_total_actors=0, prior_acto
                        GatewayEndpoint("127.0.0.1", 8080)},
         max_concurrent=max_concurrent, max_total_actors=max_total_actors,
         prior_actors=prior_actors,
-        turn_budgets=BUDGETS, supervisor_factory=_FakeSupervisor,
+        timeouts=TIMEOUTS, supervisor_factory=_FakeSupervisor,
         model=model, cyber_access_program=cyber_access_program,
     )
     return manager, journal, engagement
@@ -226,7 +226,7 @@ async def test_actor_parent_is_recorded_by_host_at_start(tmp_path: Path):
         handle = await manager.start_actor("pentester", "pentester-1", parent_id="lead")
         events = journal.events_after(handle.session_id)
         assert [(row["origin"], row["event"]["kind"], row["event"]["payload"])
-                for row in events] == [
+                for row in events if row["event"]["kind"] == "actor_parent"] == [
                     ("supervisor", "actor_parent", {"parent_id": "lead"}),
                 ]
     finally:
@@ -234,7 +234,7 @@ async def test_actor_parent_is_recorded_by_host_at_start(tmp_path: Path):
         journal.close()
 
 
-async def test_capacity_total_limit_and_role_turn_budgets(tmp_path: Path):
+async def test_capacity_total_limit_and_role_timeouts(tmp_path: Path):
     _FakeSupervisor.instances.clear()
     manager, journal, _engagement = _manager(
         tmp_path, max_concurrent=2, max_total_actors=3,
@@ -252,12 +252,12 @@ async def test_capacity_total_limit_and_role_turn_budgets(tmp_path: Path):
         await manager.wait_turn("lead", "lead-1")
         await manager.start_turn("lead", "second", turn_id="lead-2")
         await manager.wait_turn("lead", "lead-2")
-        with pytest.raises(NativeActorManagerError, match="budget exhausted"):
-            await manager.start_turn("lead", "third", turn_id="lead-3")
+        await manager.start_turn("lead", "third", turn_id="lead-3")
+        await manager.wait_turn("lead", "lead-3")
         await manager.start_turn("pentester-1", "one", turn_id="pentest-1")
         await manager.wait_turn("pentester-1", "pentest-1")
-        with pytest.raises(NativeActorManagerError, match="budget exhausted"):
-            await manager.start_turn("pentester-1", "two", turn_id="pentest-2")
+        await manager.start_turn("pentester-1", "two", turn_id="pentest-2")
+        await manager.wait_turn("pentester-1", "pentest-2")
         await manager.close_actor("pentester-1")
         await manager.start_actor("finding_validator", "finding-validator-1")
         await manager.close_actor("lead")
@@ -607,65 +607,6 @@ async def test_dedicated_lead_does_not_bypass_checked_child_and_total_budgets(tm
         await manager.close_actor("validator")
         with pytest.raises(NativeActorManagerError, match="total limit"):
             await manager.start_actor("pentester", "over-budget")
-    finally:
-        await manager.close()
-        journal.close()
-
-
-async def test_lead_turn_renewal_requires_new_operator_message_after_completed_idle_goal(tmp_path: Path):
-    _FakeSupervisor.instances.clear()
-    manager, journal, _ = _manager(tmp_path)
-    manager.reserve_lead_capacity()
-    try:
-        lead = await manager.start_actor("lead", "lead")
-        await manager.start_actor("pentester", "worker")
-        await manager.start_turn("lead", "Investigate", turn_id="lead-1")
-        journal.append_host(HostEvent(
-            session_id=lead.session_id, run_id=manager.run_id, event_id="idle-1",
-            origin="orchestrator", actor_id="lead", kind="orchestration_state",
-            payload={"phase": "idle", "summary": "Goal complete"},
-        ))
-        with pytest.raises(NativeActorManagerError, match="completed idle goal"):
-            manager.renew_lead_turn_budget("lead", completed_turn_id="lead-1",
-                                           operator_message_event_id="operator-1")
-        await manager.wait_turn("lead", "lead-1")
-        with pytest.raises(NativeActorManagerError, match="new operator message"):
-            manager.renew_lead_turn_budget("lead", completed_turn_id="lead-1",
-                                           operator_message_event_id="unacknowledged")
-        journal.append_host(HostEvent(
-            session_id=lead.session_id, run_id=manager.run_id, event_id="operator-1",
-            origin="orchestrator", actor_id="lead", kind="operator_message",
-            payload={"text": "Explain the results"},
-        ))
-        with pytest.raises(NativeActorManagerError, match="completed idle goal"):
-            manager.renew_lead_turn_budget("worker", completed_turn_id="lead-1",
-                                           operator_message_event_id="operator-1")
-        manager.renew_lead_turn_budget("lead", completed_turn_id="lead-1",
-                                       operator_message_event_id="operator-1")
-        with pytest.raises(NativeActorManagerError, match="completed idle goal"):
-            manager.renew_lead_turn_budget("lead", completed_turn_id="lead-1",
-                                           operator_message_event_id="operator-1")
-        await manager.start_turn("lead", "Explain results", turn_id="lead-2")
-        await manager.wait_turn("lead", "lead-2")
-        journal.append_host(HostEvent(
-            session_id=lead.session_id, run_id=manager.run_id, event_id="operator-2",
-            origin="orchestrator", actor_id="lead", kind="operator_message",
-            payload={"text": "An interjection without finalization"},
-        ))
-        with pytest.raises(NativeActorManagerError, match="after idle"):
-            manager.renew_lead_turn_budget("lead", completed_turn_id="lead-2",
-                                           operator_message_event_id="operator-2")
-        with pytest.raises(NativeActorManagerError, match="after idle"):
-            manager.renew_lead_turn_budget("lead", completed_turn_id="lead-1",
-                                           operator_message_event_id="operator-2")
-        await manager.start_turn("lead", "Continue existing goal", turn_id="lead-3")
-        await manager.wait_turn("lead", "lead-3")
-        with pytest.raises(NativeActorManagerError, match="turn budget exhausted"):
-            await manager.start_turn("lead", "Beyond current goal allowance", turn_id="lead-4")
-        assert manager.turn_budgets["pentester"] == 1
-        renewed = [row for row in journal.events_for_run(manager.run_id)
-                   if row["event"]["kind"] == "actor_budget_renewed"]
-        assert len(renewed) == 1
     finally:
         await manager.close()
         journal.close()

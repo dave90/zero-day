@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Awaitable, Callable, Literal
@@ -27,6 +28,7 @@ from zero.runtime.native_validation_flow import (
 SwarmOutcome = Literal["complete", "incomplete", "cancelled", "failed"]
 PlanCheckpoint = Callable[[dict[str, Any]], Awaitable[dict[str, str]]]
 OperatorReply = Callable[[str], Awaitable[None]]
+PLAN_APPROVAL_TIMEOUT_SECONDS = 300
 
 
 class NativeSwarmOutputError(ValueError):
@@ -75,7 +77,7 @@ def parse_task_review(text: str) -> tuple[str, str, str]:
 
 def parse_worker_response(text: str) -> dict[str, Any]:
     value = _json_object(text, fields={"delegate", "dossier", "messages", "discoveries"})
-    if (not isinstance(value["delegate"], list) or len(value["delegate"]) > 10
+    if (not isinstance(value["delegate"], list)
             or any(not isinstance(goal, str) or not goal.strip() or len(goal) > 2000
                    for goal in value["delegate"])
             or not isinstance(value["dossier"], dict)
@@ -113,15 +115,16 @@ class NativeSwarmFlow:
 
     def __init__(self, manager: NativeActorManager, board: NativeSwarmBoard,
                  *, checkpoint: PlanCheckpoint | None,
-                 max_workers: int = 20, max_children_per_task: int = 10,
+                 max_workers: int = 20, max_children_per_task: int | None = None,
                  max_task_attempts: int = 5, max_validations: int = 6,
-                 actor_timeout: float = 60, turn_timeout: float = 900,
+                 actor_timeout: float = 60,
                  operator_messages: asyncio.Queue[str] | None = None,
                  operator_reply: OperatorReply | None = None) -> None:
         if (manager.max_concurrent < 2 or not 1 <= max_workers <= 100
-                or not 0 <= max_children_per_task <= 10
+                or max_children_per_task is not None and (
+                    type(max_children_per_task) is not int or max_children_per_task < 0)
                 or not 1 <= max_task_attempts <= 20 or not 1 <= max_validations <= 500
-                or actor_timeout <= 0 or turn_timeout <= 0):
+                or actor_timeout <= 0):
             raise ValueError("native swarm budgets or timeouts are invalid")
         self.manager = manager
         self.board = board
@@ -130,7 +133,6 @@ class NativeSwarmFlow:
         self.max_children_per_task = max_children_per_task
         self.max_task_attempts = max_task_attempts
         self.actor_timeout = actor_timeout
-        self.turn_timeout = turn_timeout
         self.operator_messages = operator_messages
         self.operator_reply = operator_reply
         self._cancel = asyncio.Event()
@@ -231,10 +233,10 @@ class NativeSwarmFlow:
         if self._cancel.is_set():
             raise NativeSwarmOutputError("run was cancelled")
         await asyncio.wait_for(
-            self.manager.start_turn(actor_id, prompt, turn_id=turn_id), self.turn_timeout,
+            self.manager.start_turn(actor_id, prompt, turn_id=turn_id), self.manager.remaining_seconds(actor_id),
         )
         terminal = await wait_or_cancel_turn(
-            self.manager, self._cancel, actor_id, turn_id, self.turn_timeout,
+            self.manager, self._cancel, actor_id, turn_id,
         )
         if terminal["payload"].get("status") != "completed":
             raise NativeSwarmOutputError(
@@ -296,7 +298,7 @@ class NativeSwarmFlow:
                     self.board.message(review["reviewer_id"], ["lead"], feedback)
                     self.board.request_plan_revision(revision, feedback=feedback)
                     continue
-                answer = await self.checkpoint({
+                answer = await self._plan_checkpoint({
                     "revision": revision, "plan": state["pending_plan"],
                     "previous_plan": state["plan"],
                     "review_feedback": review["feedback"],
@@ -306,7 +308,9 @@ class NativeSwarmFlow:
                 }:
                     raise NativeSwarmOutputError("operator plan answer is invalid")
                 if answer["decision"] == "approve":
-                    self.board.approve_plan(revision, operator_id="operator")
+                    self._approve_plan(revision, approver=(
+                        "operator-timeout" if answer.get("approval_source") == "timeout" else "operator"
+                    ))
                     return status
                 if answer["decision"] == "abort":
                     self.request_cancel()
@@ -428,12 +432,54 @@ class NativeSwarmFlow:
             return self.board.snapshot()["revision"] != state["revision"]
         return False
 
+    def _approve_plan(self, revision: int, *, approver: str) -> dict[str, Any]:
+        state = self.board.approve_plan(revision, operator_id=approver)
+        if approver == "operator-timeout":
+            self.board.message("host", ["lead", "operator"],
+                               f"Plan revision {revision} automatically approved after "
+                               f"{PLAN_APPROVAL_TIMEOUT_SECONDS:g} seconds without a response.")
+            state = self.board.snapshot()
+        return state
+
+    async def _plan_checkpoint(self, request: dict[str, Any]) -> dict[str, str]:
+        if self.checkpoint is None:
+            raise NativeSwarmOutputError("swarm mode requires an operator plan checkpoint")
+        if self._cancel.is_set():
+            return {"decision": "abort", "feedback": "Run cancelled"}
+        responded = asyncio.Event()
+        request = {**request, "expires_at": time.time() + PLAN_APPROVAL_TIMEOUT_SECONDS,
+                   "on_response": responded.set}
+        answer = asyncio.ensure_future(self.checkpoint(request))
+        cancelled = asyncio.create_task(self._cancel.wait())
+        response = asyncio.create_task(responded.wait())
+        try:
+            await asyncio.wait({answer, cancelled, response}, timeout=PLAN_APPROVAL_TIMEOUT_SECONDS,
+                               return_when=asyncio.FIRST_COMPLETED)
+            # A terminal response stops automatic approval before the operator
+            # finishes entering revision feedback. Cancellation remains active.
+            if responded.is_set() and not answer.done() and not self._cancel.is_set():
+                await asyncio.wait({answer, cancelled}, return_when=asyncio.FIRST_COMPLETED)
+            if self._cancel.is_set():
+                return {"decision": "abort", "feedback": "Run cancelled"}
+            if answer.done():
+                return answer.result()
+            # Authorize only the reviewed revision offered at this checkpoint.
+            # The same host deadline applies with no browser or terminal attached.
+            state = self.board.snapshot()
+            if state["revision"] != request["revision"] or state["pending_plan"] != request["plan"]:
+                raise NativeSwarmOutputError("timed-out plan checkpoint no longer matches the pending revision")
+            return {"decision": "approve", "approval_source": "timeout"}
+        finally:
+            for task in (answer, cancelled, response):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(answer, cancelled, response, return_exceptions=True)
+
     async def _run_task(self, task_id: str) -> None:
         async with self._worker_slots:
             actor_id = self._new_actor_id("worker")
             self._task_actors[task_id] = {actor_id}
-            lease = self.turn_timeout * (2 + self.max_children_per_task) + 300
-            state = self.board.assign(task_id, actor_id, lease_seconds=min(lease, 86_400))
+            state = self.board.assign(task_id, actor_id, lease_seconds=None)
             task = state["tasks"][task_id]
             try:
                 response, children = await self._investigate(task_id, actor_id, task)
@@ -510,14 +556,16 @@ class NativeSwarmFlow:
                 ))
                 if first["delegate"]:
                     if (self.manager.max_concurrent < 2
-                            or len(first["delegate"]) > self.max_children_per_task):
+                            or self.max_children_per_task is not None
+                            and len(first["delegate"]) > self.max_children_per_task):
                         raise NativeSwarmOutputError("worker exceeded its child actor budget")
                     for message in first["messages"]:
                         self.board.message(actor_id, message["recipients"], message["text"])
                     summaries = []
                     for delegated_goal in first["delegate"]:
-                        child_id, summary = await self._run_child(
-                            task, delegated_goal, actor_id,
+                        child_id, summary = await asyncio.wait_for(
+                            self._run_child(task, delegated_goal, actor_id),
+                            self.manager.remaining_seconds(actor_id),
                         )
                         children.append(child_id)
                         summaries.append({"actor_id": child_id, "summary": summary})
@@ -646,7 +694,6 @@ class NativeSwarmFlow:
                     attempt = await validate_candidate(
                         self.manager, self._cancel, self._validation_index, record,
                         record.submitted_by, actor_timeout=self.actor_timeout,
-                        turn_timeout=self.turn_timeout,
                     )
             except Exception as exc:
                 attempt = NativeValidationAttempt(
@@ -777,19 +824,19 @@ class NativeSwarmFlow:
                 answer = {"decision": "approve", "feedback": ""}
                 approver = "lead"
             else:
-                answer = await self.checkpoint({
+                answer = await self._plan_checkpoint({
                     "revision": revision, "plan": proposed,
                     "previous_plan": state["plan"],
                     "review_feedback": review_feedback,
                 })
-                approver = "operator"
+                approver = "operator-timeout" if answer.get("approval_source") == "timeout" else "operator"
             if not isinstance(answer, dict) or answer.get("decision") not in {
                 "approve", "revise", "abort",
             }:
                 raise NativeSwarmOutputError("operator plan answer is invalid")
             if answer["decision"] == "approve":
                 prior = self.board.snapshot()
-                current = self.board.approve_plan(revision, operator_id=approver)
+                current = self._approve_plan(revision, approver=approver)
                 for task_id, actors in tuple(self._task_actors.items()):
                     before = prior["tasks"].get(task_id)
                     after = current["tasks"].get(task_id)
@@ -836,8 +883,49 @@ class NativeSwarmFlow:
         return (
             "You are an independent planning reviewer. Check the observed inventory-to-epic-"
             "to-task mapping, app-section epics, lack of unnecessary overlap, and testable "
-            "criteria. Return exactly JSON with approved (boolean) and feedback (nonempty "
-            "string). Reject incomplete coverage. Plan: " + json.dumps(plan, ensure_ascii=False)
+            "criteria.\n\n"
+            "Decide whether this plan provides a credible path to covering the application "
+            "within the frozen scope in /work/pentest.md.\n\n"
+            "Read the scope yourself. Use reviewed native tools for targeted independent "
+            "reconnaissance of scoped entry points, application navigation, and available "
+            "interface references. Treat the proposed inventory as claims to verify.\n\n"
+            "Review the following:\n"
+            "1. Scope coverage: Account for every scoped target and entry point. Check "
+            "whether important application areas, authenticated and unauthenticated "
+            "interfaces, available roles, and major workflows are represented. Identify "
+            "omissions using concrete observations.\n"
+            "2. Unknown areas: Every area that could not be enumerated must appear as an "
+            "explicit gap with a task to investigate it. Access failures, missing "
+            "credentials, and incomplete reconnaissance must remain visible. Approval "
+            "may include unknowns when the plan contains concrete work to resolve them.\n"
+            "3. Task coverage and granularity: Every inventory item and gap must map to "
+            "actionable tasks. Task descriptions must identify actual interfaces or "
+            "workflows, relevant methods and roles, and observable completion criteria. "
+            "Broad titles such as 'test the API' are insufficient unless the description "
+            "bounds the work clearly.\n"
+            "4. Security coverage within application areas: Keep epics organized by "
+            "application section. Check that task criteria address the relevant security "
+            "properties and trust boundaries of each section, including interactions "
+            "between sections. Applicable checks must be explicit enough for a worker "
+            "to execute and a Task Reviewer to assess.\n"
+            "5. Executability: Tasks must fit one worker, include enough context to "
+            "begin, and use dependencies only where work actually requires earlier "
+            "results. Check for duplicated work, unnecessary serialization, and missing "
+            "exploration tasks.\n\n"
+            "Reject incomplete coverage.\n\n"
+            "Approve when observed surfaces have actionable coverage and remaining "
+            "uncertainty has explicit investigation work. Completion of the declared "
+            "inventory-to-task mapping alone is insufficient.\n\n"
+            "Reject when independently observed areas are omitted, unknowns are hidden, "
+            "or task criteria permit substantial surfaces to remain unexamined.\n\n"
+            "When rejecting, give prioritized, concrete corrections. Identify the missing "
+            "area, the evidence or uncertainty that exposed it, and the task or criterion "
+            "needed. Request bounded exploration work where more reconnaissance is "
+            "needed. Keep all recommendations within the frozen scope.\n\n"
+            "Return exactly JSON with approved (boolean) and feedback (nonempty string).\n\n"
+            "For approval, summarize what you independently checked and which "
+            "uncertainties remain assigned to tasks. For rejection, state the required "
+            "corrections.\n\nPlan: " + json.dumps(plan, ensure_ascii=False)
         )
 
     def _inbox(self, actor_id: str) -> list[dict[str, str]]:
@@ -868,7 +956,7 @@ class NativeSwarmFlow:
             "positive_results, negative_results, unresolved_hypotheses, artifacts, candidate_ids, "
             "child_agent_ids, and object finding_outcomes. The host binds candidate and child "
             "IDs. Concrete evidence of negative tests counts; a finding is not required. "
-            f"Child limit: {self.max_children_per_task}. "
+            f"Child limit: {self.max_children_per_task if self.max_children_per_task is not None else 'none (no per-task limit)'}. "
             f"Scope SHA-256: {self.manager.scope.digest}. "
             f"Task: {json.dumps(task['spec'], ensure_ascii=False)}. "
             f"Active assignments: {json.dumps(active, ensure_ascii=False)}. "

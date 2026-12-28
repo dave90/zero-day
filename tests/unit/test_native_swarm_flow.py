@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import time
 
 import pytest
 
@@ -40,6 +41,158 @@ async def _approve(_request: dict) -> dict[str, str]:
     return {"decision": "approve"}
 
 
+async def test_unanswered_reviewed_plan_automatically_approves_and_cleans_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr("zero.runtime.native_swarm_flow.PLAN_APPROVAL_TIMEOUT_SECONDS", .02)
+    prompt_closed = asyncio.Event()
+    received = []
+
+    async def checkpoint(request):
+        received.append(request)
+        assert 0 < request["expires_at"] - time.time() <= .02
+        assert board.snapshot()["plan_review"]["approved"]
+        try:
+            await asyncio.Event().wait()
+        finally:
+            prompt_closed.set()
+
+    manager, journal, _ = _manager(tmp_path, {
+        "lead": _Plan(texts=(json.dumps(plan()),)),
+        "plan-reviewer-1": _Plan(texts=(json.dumps({"approved": True, "feedback": "Mapped"}),)),
+        "worker-1": _Plan(texts=(_worker_json(),)),
+        "worker-2": _Plan(texts=(_worker_json(),)),
+        "task-reviewer-1": _Plan(texts=(_task_review("complete", "Read tested"),)),
+        "task-reviewer-2": _Plan(texts=(_task_review("complete", "Write tested"),)),
+        "lead-close-1": _epic_close(),
+    }, max_concurrent=2, timeouts=_budgets())
+    board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
+    try:
+        result = await NativeSwarmFlow(
+            manager, board, checkpoint=checkpoint, max_workers=1, max_validations=1,
+        ).run("Assess the shop")
+        assert result.outcome == "complete", result.error
+        assert len(received) == 1 and prompt_closed.is_set()
+        assert board.snapshot()["approved_revision"] == 1
+        approvals = [row["event"]["payload"]["detail"] for row in journal.events_for_run(manager.run_id)
+                     if row["origin"] == "swarm_board"
+                     and row["event"]["payload"].get("operation") == "plan_approved"]
+        assert approvals == [{"revision": 1, "operator_id": "operator-timeout"}]
+        assert any("automatically approved" in message["text"] for message in board.snapshot()["messages"])
+    finally:
+        journal.close()
+
+
+@pytest.mark.parametrize("decision", ["approve", "revise", "abort"])
+async def test_manual_plan_answer_takes_precedence_over_timeout(tmp_path, monkeypatch, decision):
+    monkeypatch.setattr("zero.runtime.native_swarm_flow.PLAN_APPROVAL_TIMEOUT_SECONDS", .02)
+
+    async def checkpoint(_request):
+        return {"decision": decision, "feedback": "Operator response"}
+
+    manager, journal, _ = _manager(tmp_path, {}, max_concurrent=2)
+    board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
+    flow = NativeSwarmFlow(manager, board, checkpoint=checkpoint)
+    try:
+        assert await flow._plan_checkpoint({"revision": 1, "plan": plan()}) == {
+            "decision": decision, "feedback": "Operator response",
+        }
+        await asyncio.sleep(.03)
+        assert board.snapshot()["approved_revision"] is None
+    finally:
+        journal.close()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_plan_response_stops_timeout_while_revision_feedback_is_pending(tmp_path, monkeypatch, cancel):
+    monkeypatch.setattr("zero.runtime.native_swarm_flow.PLAN_APPROVAL_TIMEOUT_SECONDS", .02)
+    entered, feedback = asyncio.Event(), asyncio.Event()
+
+    async def checkpoint(request):
+        request["on_response"]()
+        entered.set()
+        await feedback.wait()
+        return {"decision": "revise", "feedback": "Cover both roles"}
+
+    manager, journal, _ = _manager(tmp_path, {}, max_concurrent=2)
+    board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
+    board.propose_plan(plan(), source="lead")
+    flow = NativeSwarmFlow(manager, board, checkpoint=checkpoint)
+    task = asyncio.create_task(flow._plan_checkpoint({"revision": 1, "plan": plan()}))
+    try:
+        await entered.wait()
+        await asyncio.sleep(.04)
+        assert not task.done()
+        if cancel:
+            flow.request_cancel()
+        else:
+            feedback.set()
+        answer = await asyncio.wait_for(task, .5)
+        assert answer["decision"] == ("abort" if cancel else "revise")
+        assert board.snapshot()["approved_revision"] is None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        journal.close()
+
+
+async def test_cancelled_plan_checkpoint_cannot_automatically_approve(tmp_path, monkeypatch):
+    monkeypatch.setattr("zero.runtime.native_swarm_flow.PLAN_APPROVAL_TIMEOUT_SECONDS", .02)
+    entered, closed = asyncio.Event(), asyncio.Event()
+
+    async def checkpoint(_request):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    manager, journal, _ = _manager(tmp_path, {}, max_concurrent=2)
+    board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
+    flow = NativeSwarmFlow(manager, board, checkpoint=checkpoint)
+    task = asyncio.create_task(flow._plan_checkpoint({"revision": 1, "plan": plan()}))
+    try:
+        await entered.wait()
+        flow.request_cancel()
+        assert (await task)["decision"] == "abort"
+        assert closed.is_set()
+        await asyncio.sleep(.03)
+        assert board.snapshot()["approved_revision"] is None
+    finally:
+        journal.close()
+
+
+async def test_stale_plan_checkpoint_cannot_approve_another_revision(tmp_path, monkeypatch):
+    monkeypatch.setattr("zero.runtime.native_swarm_flow.PLAN_APPROVAL_TIMEOUT_SECONDS", .01)
+
+    async def checkpoint(_request):
+        await asyncio.Event().wait()
+
+    manager, journal, _ = _manager(tmp_path, {}, max_concurrent=2)
+    board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
+    board.propose_plan(plan(), source="lead")
+    flow = NativeSwarmFlow(manager, board, checkpoint=checkpoint)
+    try:
+        with pytest.raises(ValueError, match="no longer matches"):
+            await flow._plan_checkpoint({"revision": 0, "plan": plan()})
+        assert board.snapshot()["approved_revision"] is None
+    finally:
+        journal.close()
+
+
+async def test_plan_callback_failure_does_not_count_as_an_unanswered_timeout(tmp_path):
+    async def checkpoint(_request):
+        raise TimeoutError("Prompt transport failed")
+
+    manager, journal, _ = _manager(tmp_path, {}, max_concurrent=2)
+    board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
+    flow = NativeSwarmFlow(manager, board, checkpoint=checkpoint)
+    try:
+        with pytest.raises(TimeoutError, match="Prompt transport failed"):
+            await flow._plan_checkpoint({"revision": 1, "plan": plan()})
+        assert board.snapshot()["approved_revision"] is None
+    finally:
+        journal.close()
+
+
 async def test_swarm_plan_concurrent_workers_and_independent_task_closure(tmp_path):
     draft = plan()
     draft["tasks"][1]["dependencies"] = []
@@ -53,7 +206,7 @@ async def test_swarm_plan_concurrent_workers_and_independent_task_closure(tmp_pa
         "task-reviewer-1": _Plan(texts=(_task_review("complete", "Both roles tested"),)),
         "task-reviewer-2": _Plan(texts=(_task_review("complete", "Write cases tested"),)),
         "lead-close-1": _epic_close(),
-    }, max_concurrent=3, turn_budgets=_budgets())
+    }, max_concurrent=3, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     flow = NativeSwarmFlow(manager, board, checkpoint=_approve, max_workers=2,
                            max_validations=1)
@@ -104,7 +257,7 @@ async def test_finished_worker_slot_refills_while_another_worker_is_running(tmp_
         "task-reviewer-2": _Plan(texts=(_task_review("complete", "Export checked"),)),
         "task-reviewer-3": _Plan(texts=(_task_review("complete", "Write checked"),)),
         "lead-close-1": _epic_close(),
-    }, max_concurrent=3, turn_budgets=_budgets())
+    }, max_concurrent=3, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     run = asyncio.create_task(NativeSwarmFlow(
         manager, board, checkpoint=_approve, max_workers=2, max_validations=1,
@@ -157,7 +310,7 @@ async def test_invalid_surface_free_report_task_is_revised_before_operator_revie
         "task-reviewer-1": _Plan(texts=(_task_review("complete", "Reads checked"),)),
         "task-reviewer-2": _Plan(texts=(_task_review("complete", "Writes checked"),)),
         "lead-close-1": _epic_close(),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     try:
         result = await NativeSwarmFlow(
@@ -184,7 +337,7 @@ async def test_repeated_invalid_swarm_plan_fails_after_bounded_feedback(tmp_path
 
     manager, journal, _engagement = _manager(tmp_path, {
         "lead": _Plan(turn_texts=tuple((json.dumps(invalid),) for _ in range(5))),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     try:
         result = await NativeSwarmFlow(
@@ -222,7 +375,7 @@ async def test_worker_messages_reach_peer_and_lead_after_child_handoff(tmp_path)
         "worker-2": _Plan(texts=(_worker_json(),)),
         "task-reviewer-2": _Plan(texts=(_task_review("complete", "Write roles tested"),)),
         "lead-close-1": _epic_close(),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     run = asyncio.create_task(NativeSwarmFlow(
         manager, board, checkpoint=_approve, max_workers=1,
@@ -258,6 +411,41 @@ async def test_worker_messages_reach_peer_and_lead_after_child_handoff(tmp_path)
         journal.close()
 
 
+@pytest.mark.parametrize("limit", [None, 0, 10, 11])
+async def test_worker_delegation_uses_only_an_explicit_child_limit(tmp_path, limit):
+    first = json.dumps({
+        "delegate": [f"Focused question {index}" for index in range(11)],
+        "dossier": dossier(), "messages": [], "discoveries": [],
+    })
+    manager, journal, _engagement = _manager(tmp_path, {
+        "lead": _Plan(texts=(json.dumps(plan()),)),
+        "plan-reviewer-1": _Plan(texts=(json.dumps({"approved": True, "feedback": "Mapped"}),)),
+        "worker-1": _Plan(turn_texts=((first,), (_worker_json(),))),
+        "worker-2": _Plan(texts=(_worker_json(),)),
+        "task-reviewer-1": _Plan(texts=(_task_review("complete", "Read cases tested"),)),
+        "task-reviewer-2": _Plan(texts=(_task_review("complete", "Write cases tested"),)),
+        "lead-close-1": _epic_close(),
+    }, max_concurrent=2, timeouts=_budgets())
+    board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
+    try:
+        result = await NativeSwarmFlow(
+            manager, board, checkpoint=_approve, max_workers=1,
+            max_children_per_task=limit, max_validations=1, max_task_attempts=1,
+        ).run("Assess the shop")
+        children = [actor for actor in _Supervisor.instances if actor.actor_id.startswith("pentester-")]
+        if limit in {0, 10}:
+            assert result.outcome == "incomplete", result.error
+            assert not children
+            return
+        assert result.outcome == "complete", result.error
+        assert len(board.snapshot()["tasks"]["read"]["dossier"]["child_agent_ids"]) == 11
+        assert len(children) == 11 and all(actor.closed for actor in children)
+        worker = next(actor for actor in _Supervisor.instances if actor.actor_id == "worker-1")
+        assert ("Child limit: none (no per-task limit)" if limit is None else "Child limit: 11") in worker.prompts[0]
+    finally:
+        journal.close()
+
+
 async def test_workers_with_overlapping_surfaces_run_sequentially(tmp_path):
     draft = plan()
     draft["tasks"][1]["dependencies"] = []
@@ -273,7 +461,7 @@ async def test_workers_with_overlapping_surfaces_run_sequentially(tmp_path):
         "worker-2": _Plan(texts=(_worker_json(),)),
         "task-reviewer-2": _Plan(texts=(_task_review("complete", "Write roles tested"),)),
         "lead-close-1": _epic_close(),
-    }, max_concurrent=3, turn_budgets=_budgets())
+    }, max_concurrent=3, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     run = asyncio.create_task(NativeSwarmFlow(
         manager, board, checkpoint=_approve, max_workers=2, max_validations=1,
@@ -321,7 +509,7 @@ async def test_operator_revision_precedes_first_worker_assignment(tmp_path):
         "worker-1": _Plan(texts=(_worker_json(),)),
         "task-reviewer-1": _Plan(texts=(_task_review("complete", "Both roles checked"),)),
         "lead-close-1": _epic_close(),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     try:
         result = await NativeSwarmFlow(
@@ -361,7 +549,7 @@ async def test_failed_planning_review_returns_to_lead_before_operator(tmp_path):
         "worker-1": _Plan(texts=(_worker_json(),)),
         "task-reviewer-1": _Plan(texts=(_task_review("complete", "Roles checked"),)),
         "lead-close-1": _epic_close(),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     try:
         result = await NativeSwarmFlow(
@@ -392,7 +580,7 @@ async def test_swarm_rejected_task_retries_and_finding_verdict_stays_independent
         "worker-2": _Plan(texts=(_worker_json(),)),
         "task-reviewer-2": _Plan(texts=(_task_review("complete", "Both outcomes captured"),)),
         "lead-close-1": _epic_close(),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     try:
         result = await NativeSwarmFlow(
@@ -423,7 +611,7 @@ async def test_swarm_resumes_interrupted_worker_with_original_scope(tmp_path):
             "approved": True, "feedback": "Observed route is mapped",
         }),)),
         "worker-1": _Plan(texts=(_worker_json(),), wait_gate=gate),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     original_scope = manager.scope
     flow = NativeSwarmFlow(manager, board, checkpoint=_approve, max_workers=1,
@@ -450,7 +638,7 @@ async def test_swarm_resumes_interrupted_worker_with_original_scope(tmp_path):
             journal, engagement, tmp_path / "native-run-resumed",
             image="unused", run_id=manager.run_id, reviewer=manager.reviewer,
             auth_source=manager.auth_source, target_routes=manager.target_routes,
-            max_concurrent=2, turn_budgets=_budgets(),
+            max_concurrent=2, timeouts=_budgets(),
             supervisor_factory=_Supervisor, frozen_scope=original_scope,
         )
         recovered = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
@@ -471,7 +659,9 @@ async def test_swarm_resumes_interrupted_worker_with_original_scope(tmp_path):
         journal.close()
 
 
-async def test_operator_can_query_and_revise_active_swarm_task(tmp_path):
+@pytest.mark.parametrize("auto_approve_revision", [False, True])
+async def test_operator_can_query_and_revise_active_swarm_task(tmp_path, monkeypatch, auto_approve_revision):
+    monkeypatch.setattr("zero.runtime.native_swarm_flow.PLAN_APPROVAL_TIMEOUT_SECONDS", .02)
     draft = plan()
     draft["inventory"] = draft["inventory"][:1]
     draft["gaps"] = []
@@ -481,6 +671,13 @@ async def test_operator_can_query_and_revise_active_swarm_task(tmp_path):
     gate = asyncio.Event()
     messages: asyncio.Queue[str] = asyncio.Queue()
     replies: list[str] = []
+    checkpoints = []
+
+    async def checkpoint(request):
+        checkpoints.append(request)
+        if request["revision"] == 2 and auto_approve_revision:
+            await asyncio.Event().wait()
+        return {"decision": "approve"}
 
     async def reply(text: str) -> None:
         replies.append(text)
@@ -500,10 +697,10 @@ async def test_operator_can_query_and_revise_active_swarm_task(tmp_path):
         "worker-2": _Plan(texts=(_worker_json(),)),
         "task-reviewer-1": _Plan(texts=(_task_review("complete", "Admin checked"),)),
         "lead-close-1": _epic_close(),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     run = asyncio.create_task(NativeSwarmFlow(
-        manager, board, checkpoint=_approve, max_workers=1, max_validations=1,
+        manager, board, checkpoint=checkpoint, max_workers=1, max_validations=1,
         operator_messages=messages, operator_reply=reply,
     ).run("Assess the shop"))
     try:
@@ -519,6 +716,12 @@ async def test_operator_can_query_and_revise_active_swarm_task(tmp_path):
         await messages.put("Also compare the admin account")
         await asyncio.wait_for(messages.join(), 2)
         assert board.snapshot()["approved_revision"] == 2
+        assert [request["revision"] for request in checkpoints] == [1, 2]
+        assert checkpoints[1]["expires_at"] > checkpoints[0]["expires_at"]
+        approvals = [row["event"]["payload"]["detail"] for row in journal.events_for_run(manager.run_id)
+                     if row["origin"] == "swarm_board"
+                     and row["event"]["payload"].get("operation") == "plan_approved"]
+        assert approvals[-1]["operator_id"] == ("operator-timeout" if auto_approve_revision else "operator")
         assert board.snapshot()["tasks"]["read"]["spec_revision"] == 2
         gate.set()
         result = await asyncio.wait_for(run, 2)
@@ -572,7 +775,7 @@ async def test_discovered_surface_adds_task_without_material_plan_change(tmp_pat
         "worker-2": _Plan(texts=(_worker_json(),)),
         "task-reviewer-2": _Plan(texts=(_task_review("complete", "Export checked"),)),
         "lead-close-1": _epic_close(),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     try:
         result = await NativeSwarmFlow(
@@ -589,7 +792,7 @@ async def test_discovered_surface_adds_task_without_material_plan_change(tmp_pat
 
 async def test_task_reviewer_only_receives_bounded_actor_evidence(tmp_path):
     manager, journal, _engagement = _manager(
-        tmp_path, {}, max_concurrent=2, turn_budgets=_budgets(),
+        tmp_path, {}, max_concurrent=2, timeouts=_budgets(),
     )
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     flow = NativeSwarmFlow(manager, board, checkpoint=_approve, max_validations=1)
@@ -630,7 +833,7 @@ async def test_epic_stays_open_when_lead_finds_criteria_gap(tmp_path):
             "covered": False, "reason": "Admin role remains untested",
             "missing_work": "Add an admin role comparison task",
         }),)),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     try:
         result = await NativeSwarmFlow(
@@ -671,7 +874,7 @@ async def test_resumed_incomplete_epic_can_add_operator_approved_task(tmp_path):
         "lead-update-1": _Plan(texts=(json.dumps({
             "reply": "An operator revision is needed", "plan": None,
         }),)),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     try:
         first = await NativeSwarmFlow(
@@ -693,7 +896,7 @@ async def test_resumed_incomplete_epic_can_add_operator_approved_task(tmp_path):
             journal, engagement, tmp_path / "native-run-resumed",
             image="unused", run_id=manager.run_id, reviewer=manager.reviewer,
             auth_source=manager.auth_source, target_routes=manager.target_routes,
-            max_concurrent=2, turn_budgets=_budgets(),
+            max_concurrent=2, timeouts=_budgets(),
             supervisor_factory=_Supervisor, frozen_scope=manager.scope,
         )
         recovered = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
@@ -726,7 +929,7 @@ async def test_failed_worker_retains_submitted_candidate_as_pending(tmp_path):
             "approved": True, "feedback": "Mapped",
         }),)),
         "worker-1": _Plan(candidates=1, status="failed"),
-    }, max_concurrent=2, turn_budgets=_budgets())
+    }, max_concurrent=2, timeouts=_budgets())
     board = NativeSwarmBoard(journal, manager.run_id, manager.scope.digest)
     try:
         result = await NativeSwarmFlow(

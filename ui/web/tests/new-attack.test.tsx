@@ -12,11 +12,13 @@ import type {
   AttackTemplate,
   Config,
   ConfigField,
+  ModelCatalog,
   Schema,
 } from "../src/api/types";
 import { NewAttack } from "../src/features/attacks";
 import { uploadFile } from "../src/api/client";
 import { defaultFirstGoal } from "../src/templates/first-goal";
+import { daybreakModelOption } from "../src/components/ModelSelect";
 
 const apiMock = vi.hoisted(() => vi.fn());
 vi.mock("../src/api/client", () => ({
@@ -31,7 +33,7 @@ const schema: Schema = {
     fields.map((field) => [field.key, field.default]),
   ),
 };
-const catalog = {
+const catalog: Pick<ModelCatalog, "models" | "source" | "configured_default" | "warning"> = {
   models: [
     {
       id: "fixture-model",
@@ -54,8 +56,8 @@ const template: AttackTemplate = {
     model: "saved-model",
     goal: "Template goal",
     max_turns: 42,
-    pentester_max_turns: 32,
-    validator_max_turns: 22,
+    pentester_timeout: 32,
+    validator_timeout: 22,
     max_subagents: 12,
     auto_approve: ["active"],
     scope_host: ["template.example"],
@@ -120,7 +122,7 @@ describe("new attack run configuration", () => {
     const created = setup(undefined, {
       ...catalog,
       source: "codex_app_server",
-      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "" }],
+      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "", daybreak_blue: true }],
     });
     await waitFor(() =>
       expect(screen.getByLabelText("Model")).toHaveValue("__zero_daybreak_blue__"),
@@ -145,7 +147,7 @@ describe("new attack run configuration", () => {
     resolveCatalog({
       ...catalog,
       source: "codex_app_server",
-      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "" }],
+      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "", daybreak_blue: true }],
     });
     await waitFor(() => expect(created).toHaveBeenCalledOnce());
     expect(postedConfig()).toMatchObject({
@@ -157,7 +159,7 @@ describe("new attack run configuration", () => {
     const created = setup(undefined, {
       ...catalog,
       source: "codex_app_server",
-      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "" }],
+      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "", daybreak_blue: true }],
     });
     await waitFor(() =>
       expect(screen.getByLabelText("Model")).toHaveValue("__zero_daybreak_blue__"),
@@ -204,27 +206,45 @@ describe("new attack run configuration", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Swarm / }));
     const agents = screen.getByRole("group", { name: "Swarm agents" });
     expect(agents).toHaveTextContent("Up to 20 worker orchestrators at once");
-    expect(agents).toHaveTextContent("up to 10 Pentesters");
+    expect(agents).toHaveTextContent("No per-task Pentester limit");
+    const childLimit = screen.getByRole("spinbutton", { name: /Pentester children per task/ });
+    expect(childLimit).not.toHaveAttribute("max");
+    expect(childLimit).not.toBeRequired();
+    expect(childLimit).toHaveAttribute("placeholder", "No limit");
     expect(screen.getByRole("spinbutton", { name: /Swarm task attempts/ })).toHaveValue(5);
     expect(agents).toHaveTextContent("run one at a time");
     fireEvent.change(screen.getByRole("spinbutton", { name: /Swarm concurrent workers/ }), {
       target: { value: "4" },
     });
     fireEvent.change(screen.getByRole("spinbutton", { name: /Pentester children per task/ }), {
-      target: { value: "3" },
+      target: { value: "25" },
     });
     fireEvent.change(screen.getByRole("spinbutton", { name: /^Max concurrent actors/ }), {
       target: { value: "3" },
     });
     expect(agents).toHaveTextContent("Up to 2 worker orchestrators at once");
     expect(agents).toHaveTextContent("reduces the configured worker count from 4 to 2");
-    expect(screen.getByLabelText("Swarm lead max turns")).toBeInTheDocument();
-    expect(screen.getByLabelText("Swarm worker max turns")).toBeInTheDocument();
+    expect(screen.getByLabelText("Lead timeout (seconds)")).toBeInTheDocument();
+    expect(screen.getByLabelText("Swarm worker timeout (seconds)")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
     await waitFor(() => expect(created).toHaveBeenCalledOnce());
     expect(postedConfig()).toMatchObject({ execution_mode: "swarm",
-      native_swarm_max_workers: 4, native_swarm_children_per_task: 3,
+      native_swarm_max_workers: 4, native_swarm_children_per_task: 25,
       max_subagents: 3 });
+  });
+
+  it("clears a saved Swarm child limit to unlimited", async () => {
+    const created = setup({ ...template, config: {
+      ...template.config, execution_mode: "swarm", native_swarm_children_per_task: 10,
+    } });
+    const limit = screen.getByRole("spinbutton", { name: /Pentester children per task/ });
+    expect(limit).toHaveValue(10);
+    fireEvent.change(limit, { target: { value: "" } });
+    expect(screen.getByRole("group", { name: "Swarm agents" }))
+      .toHaveTextContent("No per-task Pentester limit");
+    fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
+    await waitFor(() => expect(created).toHaveBeenCalledOnce());
+    expect(postedConfig()).toMatchObject({ native_swarm_children_per_task: null });
   });
 
   it("edits native model and actor budgets without legacy approvals", async () => {
@@ -234,14 +254,14 @@ describe("new attack run configuration", () => {
     fireEvent.change(screen.getByLabelText("Model"), {
       target: { value: "fixture-model" },
     });
-    fireEvent.change(screen.getByLabelText("Lead max turns"), {
+    fireEvent.change(screen.getByLabelText("Lead timeout (seconds)"), {
       target: { value: "3" },
     });
     expect(screen.queryByLabelText("Allow host exec")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Only create attack" }));
     await waitFor(() => expect(created).toHaveBeenCalledOnce());
     expect(postedConfig()).toMatchObject({
-      model: "fixture-model", native_lead_max_turns: 3,
+      model: "fixture-model", native_lead_timeout: 3,
     });
   });
 
@@ -270,9 +290,9 @@ describe("new attack run configuration", () => {
     setup(template, {
       ...catalog,
       source: "codex_app_server",
-      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "" }],
+      models: [{ id: "gpt-6-sol", name: "GPT-6-Sol", description: "", daybreak_blue: true }],
     });
-    await screen.findByRole("option", { name: /GPT-6-Sol/ });
+    await screen.findByRole("option", { name: /^GPT-6-Sol/ });
     expect(screen.getByLabelText("Model")).toHaveValue("saved-model");
   });
 });
@@ -507,7 +527,7 @@ describe("default first goal and creation actions", () => {
     fireEvent.change(screen.getByLabelText("Model"), {
       target: { value: "fixture-model" },
     });
-    fireEvent.change(screen.getByLabelText("Lead max turns"), {
+    fireEvent.change(screen.getByLabelText("Lead timeout (seconds)"), {
       target: { value: "37" },
     });
     fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
@@ -535,7 +555,7 @@ describe("default first goal and creation actions", () => {
     });
     expect(start?.[2].config).toMatchObject({
       model: "fixture-model",
-      native_lead_max_turns: 37,
+      native_lead_timeout: 37,
     });
     expect(created).toHaveBeenCalledWith(
       expect.objectContaining({ session_id: "first-session", draft: "" }),
@@ -639,8 +659,11 @@ describe("default first goal and creation actions", () => {
     )?.[2]).toMatchObject({ target_routes: [] });
   });
 
-  it("selects Daybreak Blue and pins gpt-6-sol for a native run", async () => {
-    const created = setup();
+  it.each(["gpt-6-sol", "gpt-6.1-sol"])("selects Daybreak Blue and pins %s for a native run", async (model) => {
+    const created = setup(undefined, { ...catalog, models: [{
+      id: model, name: model, description: "", daybreak_blue: true,
+    }] });
+    await screen.findByRole("option", { name: `Daybreak Blue · ${model}` });
     const original = apiMock.getMockImplementation()!;
     apiMock.mockImplementation(async (path: string, method?: string, body?: unknown) => {
       if (path === "/engagements/new-attack/sessions")
@@ -649,9 +672,9 @@ describe("default first goal and creation actions", () => {
     });
     fillIdentity();
     fireEvent.change(screen.getByLabelText("Model"), {
-      target: { value: "__zero_daybreak_blue__" },
+      target: { value: daybreakModelOption(model) },
     });
-    expect(screen.getByLabelText("Model")).toHaveValue("__zero_daybreak_blue__");
+    expect(screen.getByLabelText("Model")).toHaveValue(daybreakModelOption(model));
     fireEvent.change(screen.getByLabelText(/Pinned target routes/), {
       target: { value: "http://app.example:8080=127.0.0.1:8080" },
     });
@@ -661,7 +684,7 @@ describe("default first goal and creation actions", () => {
       ([path]) => path === "/engagements/new-attack/sessions",
     );
     expect(start?.[2]).toMatchObject({
-      config: { model: "gpt-6-sol", native_daybreak_blue: true },
+      config: { model, native_daybreak_blue: true },
     });
   });
 

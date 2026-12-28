@@ -81,10 +81,9 @@ async def test_native_blind_coverage(spec, tmp_path: Path, request) -> None:
             goal="Black-box pentest: find and confirm as many distinct vulnerabilities as possible.",
             target_routes=(f"{origin}=127.0.0.1:{spec.published_port}",),
             execution_mode="c", max_pentesters=3, max_concurrent=3,
-            max_validations=6, lead_max_turns=min(spec.max_turns, 100),
-            pentester_max_turns=min(spec.pentester_max_turns, 100),
-            validator_max_turns=min(spec.pentester_max_turns, 100),
-            actor_timeout=60, turn_timeout=min(300, spec.deadline_seconds),
+            max_validations=6, lead_timeout=spec.deadline_seconds,
+            pentester_timeout=spec.deadline_seconds, validator_timeout=spec.deadline_seconds,
+            actor_timeout=60,
             review_timeout=90, run_id=run_id,
         )
         try:

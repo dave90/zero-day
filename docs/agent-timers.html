@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Zero agent timers</title></head>
+<body>
+<nav><a href="index.html">Documentation index</a></nav>
+<main>
+<h1>Agent timers and optional deadlines</h1>
+<p>Each container actor has one accumulated clock from session readiness until closure.
+The persistent orchestrator in mode c counts running seconds and pauses while
+waiting for children, operator questions or approvals, and the next goal. Other
+actors count continuous elapsed seconds. Codex continuations and follow-up goals
+do not reset the accumulated counter.</p>
+<p>All execution timeouts default to unset. An actor with no timeout can continue
+until it completes, fails, or is explicitly stopped. Total actor and concurrency
+limits still apply. Container startup and transport shutdown have separate
+operational deadlines.</p>
+<h2>Configuration</h2>
+<p>CLI flags are <code>--lead-timeout</code>, <code>--pentester-timeout</code>,
+<code>--validator-timeout</code>, <code>--swarm-worker-timeout</code>,
+<code>--task-reviewer-timeout</code>, and <code>--plan-reviewer-timeout</code>.
+They accept positive seconds; omitting one leaves that role unlimited.
+<code>--review-timeout</code> separately limits a Command Validator action review
+and also defaults to unset.</p>
+<p>Studio exposes the same optional values in New attack and Configure → Agent
+timeouts. Blank means no timeout. Saved turn budgets and the retired per-turn
+<code>llm_timeout</code> are ignored, rather than converted into seconds. Existing
+active sessions keep their launch configuration. Resumed Swarm actors have new
+identities and new lifetime clocks.</p>
+<h2>Host enforcement and projection</h2>
+<p>The actor manager schedules an optional watchdog for each ready actor. A
+monotonic clock enforces each time budget independently of turn completion.
+Only host-observed waits can pause the original orchestrator; overlapping waits
+are counted once. At expiry the host records the cutoff and stops the actor. A timeout does not complete coverage or award a finding verdict.
+Previously acknowledged candidate evidence stays subject to the existing sealed
+handoff and independent validation rules.</p>
+<p>Host-only <code>actor_timer</code> events carry role, start time, finish time,
+optional timeout seconds, timeout state, accumulated seconds, observation time,
+and pause state. Studio projects them into durable
+actor snapshots; the browser updates elapsed seconds once per second and freezes
+the final value after closure. Older idle orchestrators without pause records freeze
+at their last completed response; their historical child waits cannot be reconstructed.
+A historical actor without timing records shows
+elapsed time unavailable. Internal turn IDs remain for provenance, without turn
+counts or turn budgets in the product.</p>
+<h2>Source boundaries</h2>
+<ul>
+<li><span data-source="src/zero/runtime/native_actor_manager.py">Host actor timer and watchdog</span></li>
+<li><span data-source="src/zero/runtime/native_cli.py">Shared launch settings</span></li>
+<li><span data-source="ui/server/zero_web/native_bridge.py">Studio journal projection</span></li>
+<li><span data-source="ui/web/src/components/AgentTimer.tsx">Elapsed-seconds display</span></li>
+</ul>
+<h2>Verification</h2>
+<p>Offline actor tests cover every role, unlimited continuations, cumulative time,
+operator questions, child waits, persistent idle leads, and resumption of the same budget. Studio server tests
+cover nullable configuration and journal replay. Frontend tests cover live seconds
+and frozen final duration. Playwright exercises configuration save, clear, reload,
+and actor timer display. Run <code>uv run pytest tests/unit -q</code>, <code>uv run --project ui/server pytest ui/server/tests -q</code>,
+<code>npm --prefix ui/web test</code>, and <code>npm --prefix ui/web run test:e2e</code>.</p>
+</main>
+</body>
+</html>

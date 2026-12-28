@@ -377,10 +377,9 @@ async def run_zero_engagement(
         model=(model or "gpt-6-sol") if daybreak_blue else model,
         cyber_access_program="daybreakBlue" if daybreak_blue else None,
         execution_mode="c", max_pentesters=3, max_concurrent=3,
-        max_validations=6, lead_max_turns=min(max_turns, 3),
-        pentester_max_turns=min(max_turns, 3),
-        validator_max_turns=min(max_turns, 2),
-        actor_timeout=60, turn_timeout=min(deadline_seconds, 300),
+        max_validations=6, lead_timeout=deadline_seconds,
+        pentester_timeout=deadline_seconds, validator_timeout=deadline_seconds,
+        actor_timeout=60,
         review_timeout=90, run_id=run_id, cancel_event=cancel,
         input_dir=inputs, codebase_dir=codebase_dir,
     )

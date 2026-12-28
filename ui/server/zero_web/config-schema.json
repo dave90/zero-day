@@ -40,49 +40,67 @@
     "help": "Enable Daybreak Blue for every actor."
   },
   {
-    "key": "native_lead_max_turns",
-    "flag": "--lead-max-turns",
-    "label": "Lead max turns",
+    "key": "native_lead_timeout",
+    "flag": "--lead-timeout",
+    "label": "Lead timeout (seconds)",
     "type": "number",
-    "default": 50,
+    "default": null,
     "choices": [],
-    "help": "Maximum turns for the lead."
+    "help": "Orchestrator running seconds, paused during child/operator waits and between goals. Single-agent investigators count continuous elapsed seconds. Leave blank for no timeout."
   },
   {
-    "key": "native_pentester_max_turns",
-    "flag": "--pentester-max-turns",
-    "label": "Pentester max turns",
+    "key": "native_pentester_timeout",
+    "flag": "--pentester-timeout",
+    "label": "Pentester timeout (seconds)",
     "type": "number",
-    "default": 50,
+    "default": null,
     "choices": [],
-    "help": "Maximum turns per pentester."
+    "help": "Continuous elapsed seconds, including all waits. Leave blank for no timeout."
   },
   {
-    "key": "native_validator_max_turns",
-    "flag": "--validator-max-turns",
-    "label": "Finding Validator max turns",
+    "key": "native_validator_timeout",
+    "flag": "--validator-timeout",
+    "label": "Finding Validator timeout (seconds)",
     "type": "number",
-    "default": 50,
+    "default": null,
     "choices": [],
-    "help": "Maximum turns per Finding Validator."
+    "help": "Continuous elapsed seconds, including all waits. Leave blank for no timeout."
   },
   {
-    "key": "native_swarm_lead_max_turns",
-    "flag": "--lead-max-turns",
-    "label": "Swarm lead max turns",
+    "key": "native_swarm_worker_timeout",
+    "flag": "--swarm-worker-timeout",
+    "label": "Swarm worker timeout (seconds)",
     "type": "number",
-    "default": 50,
+    "default": null,
     "choices": [],
-    "help": "Planning and plan revision turns for a Swarm lead."
+    "help": "Continuous elapsed seconds, including all waits. Leave blank for no timeout."
   },
   {
-    "key": "native_swarm_worker_max_turns",
-    "flag": "--swarm-worker-max-turns",
-    "label": "Swarm worker max turns",
+    "key": "native_task_reviewer_timeout",
+    "flag": "--task-reviewer-timeout",
+    "label": "Task Reviewer timeout (seconds)",
     "type": "number",
-    "default": 2,
+    "default": null,
     "choices": [],
-    "help": "Native turns per Swarm worker, including child evidence synthesis."
+    "help": "Continuous elapsed seconds, including all waits. Leave blank for no timeout."
+  },
+  {
+    "key": "native_plan_reviewer_timeout",
+    "flag": "--plan-reviewer-timeout",
+    "label": "Planning reviewer timeout (seconds)",
+    "type": "number",
+    "default": null,
+    "choices": [],
+    "help": "Continuous elapsed seconds, including all waits. Leave blank for no timeout."
+  },
+  {
+    "key": "native_review_timeout",
+    "flag": "--review-timeout",
+    "label": "Command Validator review timeout (seconds)",
+    "type": "number",
+    "default": null,
+    "choices": [],
+    "help": "Elapsed seconds per action review. Leave blank for no timeout."
   },
   {
     "key": "native_swarm_max_workers",
@@ -98,9 +116,9 @@
     "flag": "--max-children-per-task",
     "label": "Pentester children per task",
     "type": "number",
-    "default": 10,
+    "default": null,
     "choices": [],
-    "help": "Focused Pentester agents one worker may request."
+    "help": "Optional per-task limit on focused Pentesters. Leave blank for no limit; 0 disables children."
   },
   {
     "key": "native_swarm_task_attempts",
@@ -128,15 +146,6 @@
     "default": 500,
     "choices": [],
     "help": "Run-wide cap for pentesters and Finding Validators, up to 500. Orchestrated divides it between pentesters and validators; Single agent and Swarm use it for validators."
-  },
-  {
-    "key": "llm_timeout",
-    "flag": "--turn-timeout",
-    "label": "Turn timeout (seconds)",
-    "type": "number",
-    "default": 900,
-    "choices": [],
-    "help": "Maximum wall time for one actor turn."
   },
   {
     "key": "container_image",

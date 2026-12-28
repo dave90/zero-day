@@ -334,7 +334,7 @@ def frozen_scope_from_snapshot(path: Path, digest: str) -> FrozenScope:
 class CommandValidatorAgent:
     """A dedicated AgentSession, never a Finding Validator session."""
 
-    def __init__(self, session: AgentSession, scope: FrozenScope, *, timeout: float = 60,
+    def __init__(self, session: AgentSession, scope: FrozenScope, *, timeout: float | None = None,
                  session_factory: Callable[[], Awaitable[AgentSession]] | None = None,
                  on_failure: Callable[[ReviewerFailure], None] | None = None) -> None:
         if not session.actor_id.startswith("command-validator"):
@@ -596,7 +596,27 @@ class ReviewAudit:
             os.close(fd)
 
 
-OperatorReview = Callable[[ActionProposal, ReviewVerdict], Awaitable[bool]]
+@dataclass(frozen=True, slots=True)
+class OperatorGuidance:
+    """Operator instructions returned with a denial of the current action."""
+
+    text: str
+
+
+OperatorAnswer = bool | OperatorGuidance
+OperatorReview = Callable[[ActionProposal, ReviewVerdict], Awaitable[OperatorAnswer]]
+
+
+def _operator_verdict(answer: OperatorAnswer) -> ReviewVerdict:
+    if isinstance(answer, OperatorGuidance):
+        if (not isinstance(answer.text, str) or not answer.text.strip()
+                or len(answer.text) > 8000):
+            return ReviewVerdict("reject", "operator guidance is invalid")
+        return ReviewVerdict("reject", "operator guidance: " + answer.text)
+    return ReviewVerdict(
+        "approve" if answer is True else "reject",
+        "operator approved" if answer is True else "operator denied or run cancelled",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -672,15 +692,17 @@ class CommandReviewService:
                                 self.operator(proposal, verdict),
                                 OPERATOR_REVIEW_TIMEOUT_SECONDS,
                             )
+                        except asyncio.CancelledError:
+                            reason = "operator review cancelled; hook disconnected or run stopped"
+                            self.audit.append("operator_decision", proposal,
+                                              decision="reject", reason=reason)
+                            raise
                         except TimeoutError:
                             verdict = ReviewVerdict("reject", "operator review timed out")
                         except Exception:
                             verdict = ReviewVerdict("reject", "operator review failed")
                         else:
-                            verdict = ReviewVerdict(
-                                "approve" if approved else "reject",
-                                "operator approved" if approved else "operator denied or run cancelled",
-                            )
+                            verdict = _operator_verdict(approved)
             self.audit.append("decision", proposal, scope_decision=assessment.decision,
                               decision=verdict.decision, reason=verdict.reason)
             return verdict, None
@@ -793,15 +815,20 @@ class CommandReviewService:
                                 self.operator(proposal, verdict),
                                 OPERATOR_REVIEW_TIMEOUT_SECONDS,
                             )
+                        except asyncio.CancelledError:
+                            reason = "operator review cancelled; hook disconnected or run stopped"
+                            self.audit.append("operator_decision", proposal,
+                                              decision="reject", reason=reason)
+                            binding.journal.append_host(host_event(
+                                "operator_decision", "operator", "reject", reason,
+                            ))
+                            raise
                         except TimeoutError:
                             verdict = ReviewVerdict("reject", "operator review timed out")
                         except Exception:
                             verdict = ReviewVerdict("reject", "operator review failed")
                         else:
-                            verdict = ReviewVerdict(
-                                "approve" if approved else "reject",
-                                "operator approved" if approved else "operator denied or run cancelled",
-                            )
+                            verdict = _operator_verdict(approved)
                     self.audit.append("operator_decision", proposal,
                                       decision=verdict.decision, reason=verdict.reason)
                     self.audit.append("decision", proposal, scope_decision=assessment.decision,
@@ -850,6 +877,7 @@ class DockerExecReviewBridge:
         self.process: asyncio.subprocess.Process | None = None
         self._task: asyncio.Task[None] | None = None
         self._reply_lock = asyncio.Lock()
+        self._pending: tuple[ActionProposal, asyncio.Task[None]] | None = None
 
     async def fence_turn(self, turn_id: str) -> None:
         """Fence the turn and wait for any started hook reply write to finish.
@@ -884,17 +912,52 @@ class DockerExecReviewBridge:
         try:
             while raw := await self.process.stdout.readline():
                 try:
-                    proposal = ActionProposal.from_dict(
-                        json.loads(raw, object_pairs_hook=_unique_keys),
-                    )
-                    verdict, turn_id = await self.service.decide_for_hook(proposal)
+                    request = json.loads(raw, object_pairs_hook=_unique_keys)
+                    if (isinstance(request, dict) and set(request) == {
+                        "kind", "call_id", "scope_digest",
+                    } and request["kind"] == "cancel_review"):
+                        if self._pending is not None:
+                            proposal, task = self._pending
+                            if (request["call_id"] == proposal.call_id
+                                    and request["scope_digest"] == proposal.scope_digest):
+                                task.cancel()
+                                await asyncio.gather(task, return_exceptions=True)
+                                if task.cancelled():
+                                    # Cancellation can arrive before the task's
+                                    # body starts. Still drain this relay exchange.
+                                    await self._send_answer(proposal, ReviewVerdict(
+                                        "reject", "review cancelled; hook disconnected or run stopped",
+                                    ), None)
+                        continue
+                    proposal = ActionProposal.from_dict(request)
                 except Exception:
-                    proposal = None
-                    verdict = ReviewVerdict("reject", "invalid review request")
-                    turn_id = None
-                await self._send_answer(proposal, verdict, turn_id)
+                    await self._send_answer(
+                        None, ReviewVerdict("reject", "invalid review request"), None,
+                    )
+                    continue
+                if self._pending is not None and not self._pending[1].done():
+                    await self._send_answer(proposal, ReviewVerdict("reject", "review busy"), None)
+                    continue
+                self._pending = (proposal, asyncio.create_task(self._decide_and_answer(proposal)))
         except (OSError, ValueError):
             pass  # A disconnected relay leaves the next hook request denied.
+        finally:
+            if self._pending is not None:
+                self._pending[1].cancel()
+                await asyncio.gather(self._pending[1], return_exceptions=True)
+
+    async def _decide_and_answer(self, proposal: ActionProposal) -> None:
+        try:
+            verdict, turn_id = await self.service.decide_for_hook(proposal)
+        except asyncio.CancelledError:
+            verdict = ReviewVerdict("reject", "review cancelled; hook disconnected or run stopped")
+            turn_id = None
+        except Exception:
+            verdict, turn_id = ReviewVerdict("reject", "review service failed"), None
+        try:
+            await self._send_answer(proposal, verdict, turn_id)
+        except (OSError, ValueError):
+            pass
 
     async def _send_answer(self, proposal: ActionProposal | None,
                            verdict: ReviewVerdict, turn_id: str | None) -> None:
@@ -911,6 +974,9 @@ class DockerExecReviewBridge:
             await self.process.stdin.drain()
 
     async def aclose(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
         if self.process is not None:
             if self.process.stdin is not None:
                 self.process.stdin.close()
@@ -921,10 +987,3 @@ class DockerExecReviewBridge:
             except TimeoutError:
                 self.process.kill()
                 await self.process.wait()
-        if self._task is not None:
-            if not self._task.done():
-                self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass

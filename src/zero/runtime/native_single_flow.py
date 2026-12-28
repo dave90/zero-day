@@ -17,7 +17,7 @@ from zero.runtime.native_validation_flow import (
     NativeValidationOutputError,
     NativeTurnTimeout,
     parse_native_validation,
-    run_bounded_actor_turns,
+    run_actor_turns,
     validate_candidate,
 )
 
@@ -49,16 +49,15 @@ class NativeSingleAgentFlow:
 
     def __init__(self, manager: NativeActorManager, *, lead_actor_id: str = "lead",
                  max_validations: int = 3, actor_timeout: float = 30,
-                 turn_timeout: float = 180, findings_readout: bool = False) -> None:
+                 findings_readout: bool = False) -> None:
         if type(max_validations) is not int or max_validations < 1:
             raise ValueError("max_validations must be positive")
-        if actor_timeout <= 0 or turn_timeout <= 0:
+        if actor_timeout <= 0:
             raise ValueError("native flow timeouts must be positive")
         self.manager = manager
         self.lead_actor_id = lead_actor_id
         self.max_validations = max_validations
         self.actor_timeout = actor_timeout
-        self.turn_timeout = turn_timeout
         self.findings_readout = findings_readout
         self._cancel = asyncio.Event()
         self._used = False
@@ -117,11 +116,10 @@ class NativeSingleAgentFlow:
                                               timeout=self.actor_timeout)
         if self._cancel.is_set():
             return NativeSingleFlowResult("cancelled", "not_started")
-        lead_status, _last_turn_id = await run_bounded_actor_turns(
+        lead_status, _last_turn_id = await run_actor_turns(
             self.manager, self._cancel, actor_id=lead.actor_id,
             session_id=lead.session_id, first_turn_id="lead-1",
-            first_prompt=self._lead_prompt(prompt), turn_timeout=self.turn_timeout,
-            max_turns=(1 if self.findings_readout else self.manager.turn_budgets["lead"]),
+            first_prompt=self._lead_prompt(prompt),
         )
         await self.manager.close_actor(lead.actor_id)
         # A candidate already acknowledged in the journal remains pending even
@@ -140,7 +138,7 @@ class NativeSingleAgentFlow:
             try:
                 attempts.append(await validate_candidate(
                     self.manager, self._cancel, index, record, self.lead_actor_id,
-                    actor_timeout=self.actor_timeout, turn_timeout=self.turn_timeout,
+                    actor_timeout=self.actor_timeout,
                 ))
             except Exception as exc:  # noqa: BLE001
                 return NativeSingleFlowResult(

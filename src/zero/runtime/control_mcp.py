@@ -48,6 +48,7 @@ _SCHEMAS = {
     "await_subagents": _schema({"actor_ids": {"type": "array", "items": _TEXT},
                                 "timeout": {"type": "number", "minimum": 0}}),
     "list_subagents": _schema(),
+    "cancel_subagent": _schema({"actor_id": _TEXT, "reason": _TEXT}, ["actor_id", "reason"]),
     "list_memories": _schema(),
     "read_subagent_memory": _schema({"actor_id": _TEXT}, ["actor_id"]),
     "read_subagent_result": _schema({"actor_id": _TEXT, "result_ref": _TEXT,
@@ -59,6 +60,7 @@ _SCHEMAS = {
     "read_finding": _schema({"finding_id": _TEXT}, ["finding_id"]),
 }
 _DESCRIPTIONS = {
+    "ask_user": "Ask the operator for information. Options are suggested answers; the operator can always type a different response.",
     "submit_worker_report": "Submit coverage, summary and remaining as data for this pentester turn. Field errors can be corrected by resubmitting in this same turn. This does not execute actions, retry work, end a turn, or submit findings or verdicts. After acceptance, end the turn normally.",
     "burp_query": "Query host-imported Burp traffic read-only. Omit source_id to list provenance-bound sources; contains filters imported records, never makes network requests.",
     "memory_write": "Persist this actor's working memory; expected_version prevents lost updates.",
@@ -70,7 +72,8 @@ _DESCRIPTIONS = {
     "read_finding": "Read the full canonical finding record and evidence by finding_id from list_findings.",
     "dispatch_validator": "Dispatch an independent Finding Validator for a submitted candidate; only its verdict can confirm a finding.",
     "await_subagents": "Wait for child progress or an operator message without cancelling active children.",
-    "finalize": "Complete the current goal with a summary; unresolved work remains incomplete. A persistent session idles for another goal.",
+    "cancel_subagent": "Stop one of your dispatched children and wait for its container cleanup. Requires actor_id and a reason. Cancelled work remains incomplete; acknowledged candidates retain independent validation requirements.",
+    "finalize": "Complete the current goal with a summary only after every child has stopped and its container is closed. If children remain active, wait with await_subagents or explicitly cancel_subagent first. Unresolved work remains incomplete. A persistent session idles for another goal.",
 }
 
 

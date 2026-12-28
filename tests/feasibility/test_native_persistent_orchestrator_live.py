@@ -215,8 +215,8 @@ async def test_real_native_lead_interjection_idle_followup_and_cleanup(tmp_path:
         image=IMAGE, goal=goal, target_routes=(f"{ORIGIN}=127.0.0.1:{port}",),
         model=model, cyber_access_program="daybreakBlue" if use_daybreak else None,
         execution_mode="c", max_pentesters=1, max_concurrent=1, max_validations=1,
-        lead_max_turns=4, pentester_max_turns=2, validator_max_turns=1,
-        actor_timeout=45, turn_timeout=120, review_timeout=30, run_id=run_id,
+        lead_timeout=120, pentester_timeout=120, validator_timeout=120,
+        actor_timeout=45, review_timeout=30, run_id=run_id,
         on_ready=on_ready, cancel_event=cancel, operator_messages=messages,
         operator_reply=reply, persistent_orchestrator=True,
     )

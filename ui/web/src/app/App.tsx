@@ -1,3 +1,4 @@
+import { AgentTimer, orchestratorTimerActor } from "../components/AgentTimer";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -553,7 +554,7 @@ export default function App() {
           {pending.length
             ? `${pending.length} operator decisions waiting`
             : state?.lifecycle === "idle"
-              ? "Ready for your next question"
+              ? progress.label
               : state?.lifecycle === "active"
                 ? "Assessment running"
                 : state?.lifecycle === "closed"
@@ -927,13 +928,9 @@ export default function App() {
                               </strong>
                               <small>
                                 {session.runtime === "native_codex"
-                                  ? state?.actors?.lead?.state || state?.lifecycle
-                                  : state?.lifecycle} · {session.runtime === "native_codex"
-                                  ? state?.actors?.lead?.turn || 0
-                                  : state?.status?.turn || 0}{" "}
-                                {session.runtime === "native_codex"
-                                  ? `Codex ${state?.actors?.lead?.turn === 1 ? "turn" : "turns"}`
-                                  : "turns"}
+                                  ? orchestratorTimerActor(state?.actors?.lead || { id: "lead", state: state?.lifecycle || "unknown" }, session).state
+                                  : state?.lifecycle}
+                                <AgentTimer actor={orchestratorTimerActor(state?.actors?.lead || { id: "lead", state: "unknown" }, session)} />
                               </small>
                             </div>
                           </button>

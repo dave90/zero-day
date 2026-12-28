@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -51,7 +52,6 @@ _PROVIDER_ORIGINS = (
 )
 MAX_NATIVE_ACTOR_LIMIT = 100
 MAX_NATIVE_SPECIALIST_LIMIT = 500
-MAX_NATIVE_TURN_BUDGET = 100
 DAYBREAK_BLUE_MODEL = "gpt-6-sol"
 
 
@@ -88,23 +88,22 @@ class NativeRunSettings:
     max_pentesters: int = 3
     max_concurrent: int = 100
     max_validations: int = 3
-    lead_max_turns: int = 50
-    pentester_max_turns: int = 50
-    validator_max_turns: int = 50
+    lead_timeout: float | None = None
+    pentester_timeout: float | None = None
+    validator_timeout: float | None = None
     actor_timeout: float = 60
-    turn_timeout: float = 900
-    review_timeout: float = 90
+    review_timeout: float | None = None
     run_id: str | None = None
     on_ready: ReadyCallback | None = None
     cancel_event: asyncio.Event | None = None
     input_dir: Path | None = None
     codebase_dir: Path | None = None
     max_workers: int = 20
-    max_children_per_task: int = 10
+    max_children_per_task: int | None = None
     max_task_attempts: int = 5
-    swarm_worker_max_turns: int = 2
-    task_reviewer_max_turns: int = 1
-    plan_reviewer_max_turns: int = 1
+    swarm_worker_timeout: float | None = None
+    task_reviewer_timeout: float | None = None
+    plan_reviewer_timeout: float | None = None
     resume_journal_path: Path | None = None
     operator_messages: asyncio.Queue[str] | None = None
     operator_reply: OperatorReply | None = None
@@ -222,17 +221,16 @@ def _swarm_manifest(settings: NativeRunSettings, run_id: str,
         "max_pentesters": settings.max_pentesters,
         "max_concurrent": settings.max_concurrent,
         "max_validations": settings.max_validations,
-        "lead_max_turns": settings.lead_max_turns,
-        "pentester_max_turns": settings.pentester_max_turns,
-        "validator_max_turns": settings.validator_max_turns,
+        "lead_timeout": settings.lead_timeout,
+        "pentester_timeout": settings.pentester_timeout,
+        "validator_timeout": settings.validator_timeout,
         "max_workers": settings.max_workers,
         "max_children_per_task": settings.max_children_per_task,
         "max_task_attempts": settings.max_task_attempts,
-        "swarm_worker_max_turns": settings.swarm_worker_max_turns,
-        "task_reviewer_max_turns": settings.task_reviewer_max_turns,
-        "plan_reviewer_max_turns": settings.plan_reviewer_max_turns,
+        "swarm_worker_timeout": settings.swarm_worker_timeout,
+        "task_reviewer_timeout": settings.task_reviewer_timeout,
+        "plan_reviewer_timeout": settings.plan_reviewer_timeout,
         "actor_timeout": settings.actor_timeout,
-        "turn_timeout": settings.turn_timeout,
         "review_timeout": settings.review_timeout,
     }
     if settings.continuation_context:
@@ -378,21 +376,21 @@ async def run_native_codex(settings: NativeRunSettings, *,
             or not 1 <= settings.max_concurrent <= MAX_NATIVE_ACTOR_LIMIT
             or type(settings.max_validations) is not int
             or not 1 <= settings.max_validations <= MAX_NATIVE_SPECIALIST_LIMIT
-            or any(type(value) is not int or not 1 <= value <= MAX_NATIVE_TURN_BUDGET
-                   for value in (settings.lead_max_turns, settings.pentester_max_turns,
-                                 settings.validator_max_turns,
-                                 settings.swarm_worker_max_turns,
-                                 settings.task_reviewer_max_turns,
-                                 settings.plan_reviewer_max_turns))
+            or any(value is not None and (type(value) not in {int, float}
+                                           or not math.isfinite(value) or value <= 0)
+                   for value in (settings.lead_timeout, settings.pentester_timeout,
+                                 settings.validator_timeout, settings.swarm_worker_timeout,
+                                 settings.task_reviewer_timeout, settings.plan_reviewer_timeout,
+                                 settings.review_timeout))
             or type(settings.max_workers) is not int
             or not 1 <= settings.max_workers <= MAX_NATIVE_ACTOR_LIMIT
-            or type(settings.max_children_per_task) is not int
-            or not 0 <= settings.max_children_per_task <= 10
+            or settings.max_children_per_task is not None and (
+                type(settings.max_children_per_task) is not int
+                or settings.max_children_per_task < 0)
             or type(settings.max_task_attempts) is not int
             or not 1 <= settings.max_task_attempts <= 20
-            or settings.actor_timeout <= 0
-            or settings.turn_timeout <= 0 or settings.review_timeout <= 0):
-        raise NativeCLIError("native actor counts, turn budgets, and timeouts are invalid")
+            or settings.actor_timeout <= 0):
+        raise NativeCLIError("native actor counts and timeouts are invalid")
     engagement = settings.engagement_dir.resolve(strict=True)
     run_root = settings.run_root.resolve()
     if run_root.exists() or not run_root.parent.is_dir():
@@ -552,14 +550,14 @@ async def run_native_codex(settings: NativeRunSettings, *,
                                       + (settings.max_pentesters
                                          if settings.execution_mode == "c" else 0)),
                     prior_actors=prior_actors,
-                    turn_budgets={
-                        "lead": settings.lead_max_turns,
-                        "pentester": settings.pentester_max_turns,
-                        "finding_validator": settings.validator_max_turns,
+                    timeouts={
+                        "lead": settings.lead_timeout,
+                        "pentester": settings.pentester_timeout,
+                        "finding_validator": settings.validator_timeout,
                         **({
-                            "swarm_worker": settings.swarm_worker_max_turns,
-                            "task_reviewer": settings.task_reviewer_max_turns,
-                            "plan_reviewer": settings.plan_reviewer_max_turns,
+                            "swarm_worker": settings.swarm_worker_timeout,
+                            "task_reviewer": settings.task_reviewer_timeout,
+                            "plan_reviewer": settings.plan_reviewer_timeout,
                         } if settings.execution_mode == "swarm" else {}),
                     },
                     operator=operator,
@@ -569,14 +567,14 @@ async def run_native_codex(settings: NativeRunSettings, *,
                 if settings.execution_mode == "a" or settings.findings_readout:
                     flow = NativeSingleAgentFlow(
                         manager, max_validations=settings.max_validations,
-                        actor_timeout=settings.actor_timeout, turn_timeout=settings.turn_timeout,
+                        actor_timeout=settings.actor_timeout,
                         findings_readout=settings.findings_readout,
                     )
                 elif settings.execution_mode == "c":
                     flow = NativeOrchestratedFlow(
                         manager, max_pentesters=settings.max_pentesters,
                         max_validations=settings.max_validations,
-                        actor_timeout=settings.actor_timeout, turn_timeout=settings.turn_timeout,
+                        actor_timeout=settings.actor_timeout,
                         operator_messages=settings.operator_messages,
                         operator_reply=settings.operator_reply,
                         operator_question=settings.operator_question,
@@ -593,7 +591,7 @@ async def run_native_codex(settings: NativeRunSettings, *,
                         max_children_per_task=settings.max_children_per_task,
                         max_task_attempts=settings.max_task_attempts,
                         max_validations=settings.max_validations,
-                        actor_timeout=settings.actor_timeout, turn_timeout=settings.turn_timeout,
+                        actor_timeout=settings.actor_timeout,
                         operator_messages=settings.operator_messages,
                         operator_reply=settings.operator_reply,
                     )

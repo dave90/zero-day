@@ -6,10 +6,17 @@ import type { Config, ModelCatalog } from "../api/types";
 
 const catalogKey = ["models", "codex"];
 export const DAYBREAK_MODEL_OPTION = "__zero_daybreak_blue__";
+const daybreakPrefix = `${DAYBREAK_MODEL_OPTION}:`;
+
+export function daybreakModelOption(model: string): string {
+  return model === "gpt-6-sol" ? DAYBREAK_MODEL_OPTION : `${daybreakPrefix}${model}`;
+}
 
 export function modelConfig(config: Config, choice: string): Config {
-  return choice === DAYBREAK_MODEL_OPTION
-    ? { ...config, model: "gpt-6-sol", native_daybreak_blue: true }
+  const daybreakModel = choice === DAYBREAK_MODEL_OPTION ? "gpt-6-sol"
+    : choice.startsWith(daybreakPrefix) ? choice.slice(daybreakPrefix.length) : "";
+  return daybreakModel
+    ? { ...config, model: daybreakModel, native_daybreak_blue: true }
     : { ...config, model: choice, native_daybreak_blue: false };
 }
 
@@ -93,16 +100,23 @@ export function ModelSelect({
       </div>
       <select
         id="config-model"
-        value={daybreakBlue ? DAYBREAK_MODEL_OPTION : selected}
+        value={daybreakBlue ? daybreakModelOption(selected) : selected}
         onChange={(event) => onChange(event.target.value)}
         aria-describedby="model-selection-help model-catalog-status"
       >
         <option value="">
           Codex default{defaultName ? ` (currently ${defaultName})` : ""}
         </option>
-        <option value={DAYBREAK_MODEL_OPTION}>
-          Daybreak Blue · {daybreakBlue && selected ? selected : "gpt-6-sol"}
-        </option>
+        {daybreakBlue && !matches.some((model) => model.id === selected && model.daybreak_blue) && (
+          <option value={daybreakModelOption(selected)}>
+            Daybreak Blue · {current?.name || selected} (saved selection)
+          </option>
+        )}
+        {matches.filter((model) => model.daybreak_blue).map((model) => (
+          <option key={`daybreak:${model.id}`} value={daybreakModelOption(model.id)}>
+            Daybreak Blue · {model.name}
+          </option>
+        ))}
         {selected && !matches.some((model) => model.id === selected) && (
           <option value={selected}>
             {current?.name || selected}

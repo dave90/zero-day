@@ -9,6 +9,7 @@ async function closedNativeFixture(
   findingsSource = "",
   findingsReadout?: boolean,
   lifecycle: "closed" | "active" | "idle" = "closed",
+  outcome = "",
 ) {
   const attack = {
     id: "native-start-fixture", name: "Native start fixture",
@@ -16,8 +17,8 @@ async function closedNativeFixture(
     context_revision: 1, session_id: "prior-native-session",
     config: {
       execution_mode: executionMode, goal: "Initial goal",
-      native_lead_max_turns: 2, native_pentester_max_turns: 3,
-      native_validator_max_turns: 4,
+      native_lead_timeout: 2, native_pentester_timeout: 3,
+      native_validator_timeout: 4,
       native_daybreak_blue: daybreak, model: daybreak ? "gpt-6-sol" : "",
       max_subagents: 3, max_total_subagents: 9, llm_timeout: 900,
       container_image: "zero-sandbox:latest", files_root: "zero_files",
@@ -40,6 +41,10 @@ async function closedNativeFixture(
         { id: "lead-answer", role: "assistant", actor: "lead",
           text: "The first native goal finished.", complete: true,
           timestamp: 1, run_id: "run-1" },
+        ...(outcome === "incomplete" ? [{
+          id: "assessment-report", role: "assistant", actor: "lead", text: warning,
+          complete: true, timestamp: 2, run_id: "run-1",
+        }] : []),
         ...(longHistory ? Array.from({ length: 40 }, (_, index) => ({
           id: `history-${index}`, role: "assistant", actor: "lead",
           text: `Saved investigation update ${index + 1}. ${"Detailed evidence. ".repeat(12)}`,
@@ -58,7 +63,9 @@ async function closedNativeFixture(
         ] : []),
       ],
       actors: executionMode === "c" ? {
-        lead: { id: "lead", subkind: "orchestrator", state: "done", turn: 1 },
+        lead: { id: "lead", subkind: "orchestrator", state: lifecycle === "active" ? "running" : "idle",
+          started_at: Date.now() / 1000 - 1, finished_at: lifecycle === "closed" ? Date.now() / 1000 : null,
+          timeout_seconds: null },
         "pentester-1": { id: "pentester-1", subkind: "pentester", state: "done", turn: 1 },
         "finding-validator-1": { id: "finding-validator-1", subkind: "validator",
                                  state: "done", turn: 1 },
@@ -66,7 +73,7 @@ async function closedNativeFixture(
                                  state: "done", turn: 1 },
       } : {},
       tools: {}, interactions: {}, native_activity: [],
-      effective: { runtime: "native_codex", cleanup_verified: true },
+      effective: { runtime: "native_codex", cleanup_verified: true, outcome },
       phase: "", error: "", warning, findings: {},
     },
   };
@@ -74,8 +81,9 @@ async function closedNativeFixture(
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/v1/models") return route.fulfill({ json: {
-      models: [{ id: "gpt-6-sol", name: "gpt-6-sol", description: "Fixture model" }],
-      source: "codex_cache", configured_default: "gpt-6-sol", warning: "",
+      models: [{ id: "gpt-6-sol", name: "gpt-6-sol", description: "Fixture model",
+        daybreak_blue: true }],
+      source: "codex_app_server", configured_default: "gpt-6-sol", warning: "",
     } });
     if (path === "/api/v1/engagements") return route.fulfill({ json: [attack] });
     if (path === `/api/v1/engagements/${attack.id}` &&
@@ -352,8 +360,8 @@ test("an orchestrated native session retains bounded mode for its next run", asy
     target_routes: ["http://fixture.example:8080=127.0.0.1:8080"],
     config: {
       execution_mode: "c", goal: "Next orchestrated goal",
-      native_lead_max_turns: 2, native_pentester_max_turns: 3,
-      native_validator_max_turns: 4,
+      native_lead_timeout: 2, native_pentester_timeout: 3,
+      native_validator_timeout: 4,
     },
   });
 });
@@ -386,4 +394,34 @@ test("a running native lead accepts an operator interjection", async ({ page }) 
     .fill("Focus on the account settings first");
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await expect.poll(() => received).toMatchObject({ text: "Focus on the account settings first" });
+});
+
+test("orchestrator elapsed seconds pause while idle and survive reload", async ({ page }) => {
+  await closedNativeFixture(page, "c", false, undefined, "", false, [], "", false, "idle");
+  const timer = page.locator(".agent-time").first();
+  const seconds = async () => Number((await timer.innerText()).match(/Elapsed: (\d+) s/)?.[1]);
+  await expect(timer).toContainText("No timeout");
+  await expect(timer).toContainText("Waiting");
+  const before = await seconds();
+  await page.clock.install();
+  await page.clock.fastForward(60_000);
+  expect(await seconds()).toBe(before);
+  await page.reload();
+  await expect(timer).toContainText("Waiting");
+  expect(await seconds()).toBe(before);
+  await expect(page.getByText(/Codex turns/)).toHaveCount(0);
+});
+
+test("a saved incomplete assessment keeps its report outside the compact warning", async ({ page }) => {
+  const assessment = "Full assessment: confirmed findings, coverage, and unresolved validation. ".repeat(40);
+  await closedNativeFixture(page, "c", false, undefined, assessment, false, [], "", false, "idle", "incomplete");
+  const warning = page.locator(".run-warning");
+  await expect(warning).toHaveText(
+    "Run warning: Assessment incomplete: some checks or findings remain unresolved. See the report above for details.",
+  );
+  await expect(page.locator(".agent-message .markdown").filter({ hasText: assessment.trim() })).toHaveCount(1);
+  expect((await warning.innerText()).length).toBeLessThan(160);
+  await page.reload();
+  await expect(warning).toContainText("Assessment incomplete: some checks or findings remain unresolved.");
+  await expect(warning).not.toContainText("Full assessment:");
 });

@@ -1,7 +1,8 @@
 // Scripted Studio display fixture for native review and provider telemetry.
 import { test, expect } from "../../web/test-support";
 
-test("Studio displays native review provenance and operator questions", async ({
+for (const customReply of [false, true]) {
+test(`Studio displays native review provenance and accepts ${customReply ? "custom guidance" : "suggested approval"}`, async ({
   page,
 }) => {
   const attack = {
@@ -195,13 +196,21 @@ test("Studio displays native review provenance and operator questions", async ({
   ).toBeVisible();
   await question.scrollIntoViewIfNeeded();
   await page.screenshot({
-    path: "test-results/studio-native-operator-question.png",
+    path: `test-results/studio-native-operator-question-${customReply ? "custom" : "choice"}.png`,
   });
-  await question.getByRole("button", { name: "Approve this action" }).click();
+  await expect(question.getByRole("textbox", { name: "Your guidance" })).toBeVisible();
+  if (customReply) {
+    await question.getByRole("textbox", { name: "Your guidance" })
+      .fill("Use the reader account and make a read-only request instead.");
+    await question.getByRole("button", { name: "Send guidance" }).click();
+  } else {
+    await question.getByRole("button", { name: "Approve this action" }).click();
+  }
   await expect
     .poll(() => answerBody)
     .toMatchObject({
-      answer: "Approve this action",
+      answer: customReply ? "Use the reader account and make a read-only request instead." : "Approve this action",
+      ...(customReply && { custom: true }),
       call_id: "call-2",
     });
   await page.getByRole("navigation", { name: "Engagement views" })
@@ -212,6 +221,7 @@ test("Studio displays native review provenance and operator questions", async ({
     ),
   ).toBeVisible();
 });
+}
 
 test("a closed native session keeps native as the next-run choice", async ({ page }) => {
   const attack = {

@@ -175,7 +175,7 @@ class _Supervisor:
 
 
 def _manager(tmp_path: Path, plans: dict[str, _Plan], *, max_total_actors: int = 0,
-             max_concurrent: int = 1, turn_budgets: dict[str, int] | None = None):
+             max_concurrent: int = 1, timeouts: dict[str, int] | None = None):
     _Supervisor.plans = plans
     _Supervisor.instances = []
     engagement = tmp_path / "engagement"
@@ -192,9 +192,7 @@ def _manager(tmp_path: Path, plans: dict[str, _Plan], *, max_total_actors: int =
         target_routes={Origin("http", "host.docker.internal", 8080):
                        GatewayEndpoint("127.0.0.1", 8080)},
         max_concurrent=max_concurrent, max_total_actors=max_total_actors,
-        turn_budgets=turn_budgets or {
-            "lead": 1, "pentester": 1, "finding_validator": 1,
-        },
+        timeouts=timeouts,
         supervisor_factory=_Supervisor,
     )
     return manager, journal, engagement
@@ -222,7 +220,7 @@ async def test_completed_lead_text_without_candidate_does_not_claim_clean_assess
 async def test_findings_readout_answers_in_one_native_turn_without_dispatch(tmp_path: Path):
     manager, journal, _engagement = _manager(
         tmp_path, {"lead": _Plan(texts=("| Finding | CVSS |\n| X | 8.2 |",))},
-        turn_budgets={"lead": 50, "pentester": 50, "finding_validator": 50},
+        timeouts={"lead": 50, "pentester": 50, "finding_validator": 50},
     )
     try:
         result = await NativeSingleAgentFlow(manager, findings_readout=True).run(
@@ -238,7 +236,7 @@ async def test_findings_readout_answers_in_one_native_turn_without_dispatch(tmp_
         journal.close()
 
 
-async def test_same_lead_and_validator_sessions_continue_within_native_turn_budgets(
+async def test_same_lead_and_validator_sessions_continue_within_native_timeouts(
     tmp_path: Path,
 ):
     manager, journal, _engagement = _manager(tmp_path, {
@@ -247,7 +245,7 @@ async def test_same_lead_and_validator_sessions_continue_within_native_turn_budg
         "finding-validator-1": _Plan(
             turn_texts=((CONTINUE_MARKER,), (VALIDATION,)),
         ),
-    }, turn_budgets={"lead": 2, "pentester": 1, "finding_validator": 2})
+    }, timeouts={"lead": 2, "pentester": 1, "finding_validator": 2})
     try:
         result = await NativeSingleAgentFlow(manager).run("Investigate")
         assert result.outcome == "candidates"
@@ -267,16 +265,26 @@ async def test_exhausted_lead_budget_keeps_acknowledged_candidate_pending(tmp_pa
     manager, journal, _engagement = _manager(tmp_path, {
         "lead": _Plan(turn_texts=((CONTINUE_MARKER,), (CONTINUE_MARKER,)),
                       turn_candidates=(1, 0)),
-    }, turn_budgets={"lead": 2, "pentester": 1, "finding_validator": 1})
+    }, timeouts={"lead": 2, "pentester": 1, "finding_validator": 1})
+    manager.timeouts["lead"] = .03
+    original_wait = manager.supervisor_factory.wait_turn
+
+    async def delayed_wait(self, turn_id, *, timeout=None):
+        if self.wait_count:
+            await asyncio.sleep(.1)
+        return await original_wait(self, turn_id, timeout=timeout)
+
+    manager.supervisor_factory.wait_turn = delayed_wait
     try:
         result = await NativeSingleAgentFlow(manager).run("Investigate")
         assert result.outcome == "failed"
-        assert result.lead_status == "budget_exhausted"
+        assert "TimeoutError" in result.error
         assert len(result.records) == 1 and result.records[0].validation is None
         assert result.attempts == ()
         assert len(_Supervisor.instances[0].prompts) == 2
         assert manager.active_count == 0
     finally:
+        manager.supervisor_factory.wait_turn = original_wait
         journal.close()
 
 
@@ -285,7 +293,7 @@ async def test_cancel_between_native_turns_does_not_start_another_turn(
 ):
     manager, journal, _engagement = _manager(tmp_path, {
         "lead": _Plan(turn_texts=((CONTINUE_MARKER,),), turn_candidates=(1,)),
-    }, turn_budgets={"lead": 3, "pentester": 1, "finding_validator": 1})
+    }, timeouts={"lead": 3, "pentester": 1, "finding_validator": 1})
     flow = NativeSingleAgentFlow(manager)
     original_wait = _Supervisor.wait_turn
 
@@ -450,10 +458,10 @@ async def test_cancel_active_lead_wait_closes_actor_without_candidate(tmp_path: 
 
 async def test_lead_wait_timeout_fails_and_closes_actor(tmp_path: Path):
     manager, journal, _engagement = _manager(
-        tmp_path, {"lead": _Plan(wait_gate=asyncio.Event())},
+        tmp_path, {"lead": _Plan(wait_gate=asyncio.Event())}, timeouts={"lead": .02},
     )
     try:
-        result = await NativeSingleAgentFlow(manager, turn_timeout=0.01).run("Investigate")
+        result = await NativeSingleAgentFlow(manager).run("Investigate")
         assert result.outcome == "failed" and "TimeoutError" in result.error
         assert _Supervisor.instances[0].closed and manager.active_count == 0
     finally:

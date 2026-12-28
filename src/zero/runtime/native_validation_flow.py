@@ -88,7 +88,7 @@ class NativeValidationAttempt:
 
 
 async def wait_or_cancel_turn(manager: NativeActorManager, cancel: asyncio.Event,
-                              actor_id: str, turn_id: str, timeout: float) -> dict:
+                              actor_id: str, turn_id: str, timeout: float | None = None) -> dict:
     waiter = asyncio.create_task(manager.wait_turn(actor_id, turn_id, timeout=timeout))
     signal = asyncio.create_task(cancel.wait())
     try:
@@ -137,70 +137,52 @@ def completed_actor_message(manager: NativeActorManager, session_id: str,
     return messages[-1]
 
 
-async def run_bounded_actor_turns(
+async def run_actor_turns(
     manager: NativeActorManager, cancel: asyncio.Event, *, actor_id: str,
-    session_id: str, first_turn_id: str, first_prompt: str, turn_timeout: float,
-    max_turns: int, on_completed_turn: Callable[[str], Awaitable[None]] | None = None,
-    continuation_prompt: Callable[[int], str] | None = None,
+    session_id: str, first_turn_id: str, first_prompt: str,
+    on_completed_turn: Callable[[str], Awaitable[None]] | None = None,
+    stop_after_completed_turn: Callable[[str], bool] | None = None,
 ) -> tuple[str, str]:
-    """Continue only when the actor explicitly asks for another bounded turn.
-
-    A native provider turn can make many reviewed tool calls. The exact marker
-    lets it keep its own container and browser state when investigation needs
-    another model turn. It is never interpreted as a finding or a verdict.
-    """
-    if type(max_turns) is not int or max_turns < 1:
-        raise ValueError("native turn budget must be positive")
-    for number in range(1, max_turns + 1):
-        if cancel.is_set():
-            return "cancelled", first_turn_id if number == 1 else f"{first_turn_id}-{number}"
+    """Continue on request within one continuous host-owned actor lifetime."""
+    number = 0
+    while True:
+        number += 1
         turn_id = first_turn_id if number == 1 else f"{first_turn_id}-{number}"
+        if cancel.is_set():
+            return "cancelled", turn_id
         if number == 1:
             prompt = first_prompt
-            if max_turns > 1 and continuation_prompt is None:
-                prompt += (
-                    "\nIf more investigation needs another model turn, return exactly "
-                    f"this sentence (without quotes): {CONTINUE_MARKER} "
-                    f"Native turn 1 of {max_turns}."
-                )
         else:
-            prompt = continuation_prompt(number) if continuation_prompt is not None else (
-                "Continue the same investigation within the frozen scope. All actions still "
-                "require Command Validator review. If you need another model turn after this "
-                f"one, return exactly this sentence (without quotes): {CONTINUE_MARKER} "
-                "Otherwise return the final answer requested in the original goal. "
-                f"This is native turn {number} of {max_turns}."
-            )
+            prompt = "Continue the same assignment within the frozen scope."
+        prompt += (
+            "\nIf more work needs another Codex turn, return exactly this sentence: "
+            + CONTINUE_MARKER + " Your elapsed-time budget continues across turns. "
+            "Otherwise return the final answer requested in your assignment."
+        )
         try:
             await asyncio.wait_for(
-                manager.start_turn(actor_id, prompt, turn_id=turn_id), turn_timeout,
+                manager.start_turn(actor_id, prompt, turn_id=turn_id),
+                manager.remaining_seconds(actor_id),
             )
-        except TimeoutError as exc:
+        except (TimeoutError, NativeSessionTimeout) as exc:
             raise NativeTurnTimeout(turn_id, "start") from exc
         try:
-            terminal = await wait_or_cancel_turn(
-                manager, cancel, actor_id, turn_id, turn_timeout,
-            )
+            terminal = await wait_or_cancel_turn(manager, cancel, actor_id, turn_id)
         except (TimeoutError, NativeSessionTimeout) as exc:
             raise NativeTurnTimeout(turn_id, "wait") from exc
         status = terminal["payload"]["status"]
         if status != "completed" or cancel.is_set():
             return "cancelled" if cancel.is_set() else status, turn_id
         if on_completed_turn is not None:
-            # The manager has acknowledged this completed turn before the
-            # caller may hand its candidate events to independent validators.
             await on_completed_turn(turn_id)
+        if stop_after_completed_turn is not None and stop_after_completed_turn(turn_id):
+            return status, turn_id
         try:
             message = completed_actor_message(manager, session_id, actor_id, turn_id)
         except NativeValidationOutputError:
-            # Single-agent and pentester turns may finish without final text;
-            # their journaled candidate submissions remain authoritative.
             return status, turn_id
         if message.strip() != CONTINUE_MARKER:
             return status, turn_id
-        if number == max_turns:
-            return "budget_exhausted", turn_id
-    raise AssertionError("bounded turn loop did not return")
 
 
 def validator_prompt(scope: FrozenScope, record: FindingRecord) -> str:
@@ -253,19 +235,17 @@ def validator_prompt(scope: FrozenScope, record: FindingRecord) -> str:
 
 async def validate_candidate(manager: NativeActorManager, cancel: asyncio.Event,
                              index: int, record: FindingRecord, candidate_actor_id: str,
-                             *, actor_timeout: float, turn_timeout: float,
+                             *, actor_timeout: float,
                              defer_pending: bool = False,
                              ) -> NativeValidationAttempt:
     actor_id = f"finding-validator-{index}"
     turn_id = f"validate-{index}"
     handle = await manager.start_actor("finding_validator", actor_id, timeout=actor_timeout)
     try:
-        status, turn_id = await run_bounded_actor_turns(
+        status, turn_id = await run_actor_turns(
             manager, cancel, actor_id=actor_id, session_id=handle.session_id,
             first_turn_id=turn_id,
             first_prompt=validator_prompt(manager.scope, record),
-            turn_timeout=turn_timeout,
-            max_turns=manager.turn_budgets["finding_validator"],
         )
         if status != "completed":
             return NativeValidationAttempt(

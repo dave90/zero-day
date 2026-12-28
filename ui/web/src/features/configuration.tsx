@@ -17,11 +17,11 @@ import { Dialog, ErrorBox, Loading } from "../components/common";
 const GROUPS: Record<string, string[]> = {
   Execution: ["goal"],
   "Scope & context": ["files_root"],
-  "Agents & budgets": ["max_subagents", "max_total_subagents", "llm_timeout"],
-  "Codex turn budgets": [
-    "native_lead_max_turns",
-    "native_pentester_max_turns", "native_validator_max_turns",
-    "native_swarm_lead_max_turns", "native_swarm_worker_max_turns",
+  "Agents & budgets": ["max_subagents", "max_total_subagents"],
+  "Agent timeouts": [
+    "native_lead_timeout", "native_pentester_timeout", "native_validator_timeout",
+    "native_swarm_worker_timeout", "native_task_reviewer_timeout",
+    "native_plan_reviewer_timeout", "native_review_timeout",
   ],
   Model: ["model"],
   Sandbox: ["container_image"],
@@ -55,7 +55,7 @@ export function ModeCards({
           id: "swarm",
           title: "Swarm",
           text: selected === "swarm"
-            ? `Up to ${swarm.workers} workers at once · ${swarm.childrenPerTask} Pentesters per task`
+            ? `Up to ${swarm.workers} workers at once · ${swarm.childrenPerTask === null ? "No per-task Pentester limit" : `${swarm.childrenPerTask} Pentesters per task`}`
             : "One plan. Concurrent workers. Independent task review.",
           Icon: Layers,
         },
@@ -194,7 +194,7 @@ export function ConfigSheet({
                 Concurrent actors limits containers running at once. The total
                 specialist budget caps pentesters and Finding Validators in
                 Orchestrated mode. In Swarm, it caps Finding Validators.
-                The timeout bounds each actor turn.
+
               </p>
             )}
             {group === "Model" && (
@@ -202,10 +202,15 @@ export function ConfigSheet({
                 The selected Codex model applies to every actor in the next session.
               </p>
             )}
-            {GROUPS[group].filter((key) => group !== "Codex turn budgets" ||
-              (config.execution_mode === "swarm"
-                ? key !== "native_lead_max_turns"
-                : !key.startsWith("native_swarm_"))).map((k) => {
+            {group === "Agent timeouts" && <p className="notice">
+              The orchestrator counts running seconds and pauses during child waits,
+              operator questions, and idle time. Other agents count continuous
+              elapsed seconds. Leave blank for no timeout.
+            </p>}
+            {GROUPS[group].filter((key) => group !== "Agent timeouts" ||
+              config.execution_mode === "swarm" ||
+              !["native_swarm_worker_timeout", "native_task_reviewer_timeout",
+                "native_plan_reviewer_timeout"].includes(key)).map((k) => {
               const f = schema.fields.find((f) => f.key === k)!;
               const value = config[k];
               return (
@@ -249,7 +254,7 @@ export function ConfigSheet({
                       min={k === "native_swarm_children_per_task" ? 0 : 1}
                       max={k === "max_subagents" ? 100
                         : k === "max_total_subagents" ? 500
-                        : k.startsWith("native_") ? 100 : undefined}
+                        : undefined}
                       step={1}
                       value={
                         String(value ?? "")
@@ -258,7 +263,8 @@ export function ConfigSheet({
                         k === "model"
                           ? "Account default"
                           : f.default === null
-                            ? "Automatic / unset"
+                            ? k.endsWith("_timeout") ? "No timeout"
+                              : k === "native_swarm_children_per_task" ? "No limit" : "Automatic / unset"
                             : ""
                       }
                       onChange={(e) =>

@@ -6,7 +6,8 @@ export function swarmAgentLimits(config: Config) {
   return {
     requestedWorkers,
     workers: Math.min(requestedWorkers, Math.max(1, concurrentActors - 1)),
-    childrenPerTask: Number(config.native_swarm_children_per_task ?? 10),
+    childrenPerTask: config.native_swarm_children_per_task == null
+      ? null : Number(config.native_swarm_children_per_task),
     concurrentActors,
     validators: Number(config.max_total_subagents ?? 500),
   };
@@ -29,7 +30,9 @@ export function SwarmAgentSettings({
       <legend>Swarm agents</legend>
       <p className="field-help">
         Up to {limits.workers} worker {limits.workers === 1 ? "orchestrator" : "orchestrators"} at once.{" "}
-        Each task can request up to {limits.childrenPerTask} Pentesters, run one at a time.{" "}
+        {limits.childrenPerTask === null
+          ? "No per-task Pentester limit; children run one at a time."
+          : `Each task can request up to ${limits.childrenPerTask} Pentesters, run one at a time.`}{" "}
         The approved plan determines how many tasks and agents actually run.
       </p>
       {limits.workers < limits.requestedWorkers && (
@@ -41,7 +44,7 @@ export function SwarmAgentSettings({
       <div className="form-grid initial-budget-grid">
         {([
           ["native_swarm_max_workers", 1, 100],
-          ["native_swarm_children_per_task", 0, 10],
+          ["native_swarm_children_per_task", 0, undefined],
           ["native_swarm_task_attempts", 1, 20],
         ] as const).map(([key, min, max]) => {
           const field = schema.fields.find((item) => item.key === key)!;
@@ -54,11 +57,12 @@ export function SwarmAgentSettings({
                 min={min}
                 max={max}
                 step={1}
-                required
+                required={field.default !== null}
+                placeholder={field.default === null ? "No limit" : undefined}
                 value={String(config[key] ?? "")}
                 onChange={(event) => onChange({
                   ...config,
-                  [key]: event.target.value === "" ? "" : Number(event.target.value),
+                  [key]: event.target.value === "" ? field.default === null ? null : "" : Number(event.target.value),
                 })}
               />
               <small className="field-help">{field.help}</small>

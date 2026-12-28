@@ -53,6 +53,24 @@ def dossier(*, candidates: bool = False) -> dict:
     }
 
 
+def test_task_dossier_retains_more_than_one_hundred_child_identities(tmp_path):
+    path = tmp_path / "host.sqlite3"
+    children = [f"pentester-{index}" for index in range(101)]
+    with RuntimeJournal(path) as journal:
+        board = NativeSwarmBoard(journal, "native-test", "a" * 64)
+        board.propose_plan(plan(), source="lead")
+        board.record_plan_review(1, "plan-reviewer-1", approved=True, feedback="Mapped")
+        board.approve_plan(1, operator_id="operator")
+        board.assign("read", "worker-1", lease_seconds=60)
+        task = board.snapshot()["tasks"]["read"]
+        evidence = dossier()
+        evidence["child_agent_ids"] = children
+        board.submit("read", "worker-1", task["lease_token"], evidence)
+    with RuntimeJournal(path) as journal:
+        recovered = NativeSwarmBoard(journal, "native-test", "a" * 64)
+        assert recovered.snapshot()["tasks"]["read"]["dossier"]["child_agent_ids"] == children
+
+
 def test_explicit_continuation_preserves_plan_and_attempt_history(tmp_path):
     path = tmp_path / "host.sqlite3"
     with RuntimeJournal(path) as journal:

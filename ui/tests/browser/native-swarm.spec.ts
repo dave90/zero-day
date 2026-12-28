@@ -57,7 +57,8 @@ function fixture(lifecycle: "active" | "closed") {
       messages: [], actors: {}, tools: {}, native_activity: [],
       interactions: lifecycle === "active" ? {
         "plan-request": { id: "plan-request", kind: "plan_checkpoint", actor_id: "lead",
-          revision: 2, plan, previous_plan: plan, review_feedback: "Coverage mapped" },
+          revision: 2, plan, previous_plan: plan, review_feedback: "Coverage mapped",
+          expires_at: Date.now() / 1000 + 300 },
       } : {},
       swarm_board: board,
       swarm_history: [{ operation: "task_submitted", detail: { task_id: "read" },
@@ -133,6 +134,7 @@ test("Swarm plan approval and task evidence are visible", async ({ page }) => {
   const checkpoint = page.getByRole("region", { name: "Plan checkpoint" });
   await expect(checkpoint).toContainText("Coverage mapped");
   await expect(checkpoint).toContainText("Orders API");
+  await expect(checkpoint).toContainText("Automatically approves in");
   await checkpoint.getByRole("button", { name: "Approve plan" }).click();
   await expect.poll(() => approved).toMatchObject({ decision: "approve", revision: 2 });
   await views.getByRole("button", { name: "Workspace" }).click();

@@ -32,6 +32,7 @@ operations belong to the original mode `c` lead.
 | Lead only | `dispatch_validator` | `candidate_id`. |
 | Lead only | `list_subagents` | None. |
 | Lead only | `await_subagents` | Optional `actor_ids`, `timeout` in seconds. |
+| Lead only (mode `c`) | `cancel_subagent` | `actor_id` of a dispatched child and a nonempty `reason` (at most 2,000 characters). Waits for cancellation and container cleanup. |
 | Lead only | `read_subagent_result` | `actor_id`; optional matching `result_ref`, `offset`, `limit`. |
 | Lead only | `list_findings` | Optional `offset`, `limit`. |
 | Lead only | `read_finding` | `finding_id`. |
@@ -86,23 +87,49 @@ shared list without erasing previously published versions.
 ## Questions and the persistent lead
 
 `ask_user` asks for missing information. Studio routes the answer to the exact
-request and actor and returns `{answer: "..."}`. Options produce a choice; omitting
-options permits a free-form reply. Ending the session cancels pending questions.
+request and actor and returns `{answer: "..."}`. Options provide suggested buttons;
+a free-text answer is always available, even when suggestions are present. Studio
+and the CLI accept custom replies up to 8,000 characters. Ending the session
+cancels pending questions.
 An agent question is distinct from a Command Validator approval for one proposed
 native action. Answering a question grants no action approval or scope change.
+Native action reviews offer **Send guidance** alongside the approve and deny
+buttons. Guidance declines the current action and returns the operator's text
+to that actor in the hook response and host audit. The actor can revise its
+proposal and submit it through normal scope and command review. Typed guidance
+is distinct from clicking approval, even if its text matches an approval label.
+Reviewer recovery still requires the explicit restart choice; a different reply
+leaves review stopped.
 
 The lead chooses when to dispatch children, collect their results, request
 independent validation, answer the operator, and finalize. Dispatch is bounded by
-host concurrency and total actor budgets. `list_subagents` exposes actor IDs,
-roles, statuses, goals, errors, and result references.
+host concurrency and total actor budgets. Optional [agent timeouts](agent-timers.html) pause the persistent orchestrator during child waits, operator questions or approvals, and idle periods; other actors count continuous elapsed seconds; there is no time limit when unset. `list_subagents` exposes actor IDs,
+roles, statuses, goals, `actor_error`, and result references. A child's failure is
+result data: successfully dispatching or reading it does not fail the MCP call.
+The top-level `error` field is reserved for a failure of the control call itself.
 
 `await_subagents` returns on child progress, timeout, cancellation, or an operator
 message. An interjection returns `status: "operator_message"` with the message and
 child states; it does not cancel the children. The same lead conversation handles
 messages during work and follow-ups after a completed goal.
 
-`finalize` records the summary and unresolved goals. Pending candidates, active
-children, failed checks, and remaining goals keep the outcome incomplete. In
+`cancel_subagent` stops a queued or running pentester or Finding Validator owned
+by the original lead. It cannot stop the lead, Command Validator, or an unknown
+actor. The host journals the reason, prevents queued children from starting,
+and waits for the native container to close before returning. Repeated calls
+are safe; a child that already finished retains its result. A disconnected tool
+caller does not interrupt cleanup. A cleanup failure remains visible and blocks
+finalization until cleanup succeeds; calling cancellation again retries cleanup.
+Cancellation does not refund dispatch budgets. Cancelled checks remain incomplete,
+and acknowledged candidates remain pending until a separate validator completes.
+
+`finalize` rejects the request with `status: "blocked"`,
+`reason: "subagents_active"`, and the affected child states while any child is
+queued, running, cancelling, or still has an open container. The goal stays active
+and its saved summary is unchanged. Wait with `await_subagents` or explicitly
+cancel children, then retry finalization after cleanup. Once children have stopped,
+`finalize` records the summary and unresolved goals. Pending candidates, cancelled
+or failed checks, and remaining goals keep the outcome incomplete. In
 Studio and mode `c` CLI `--interactive`, finalization leaves the session idle.
 Explicitly ending the session closes its actors. Noninteractive CLI runs return
 after finalization.

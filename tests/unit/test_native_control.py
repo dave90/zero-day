@@ -7,12 +7,25 @@ from pathlib import Path
 
 import pytest
 
-from zero.runtime.control_mcp import catalog
+from zero.runtime.control_mcp import _reply, catalog
 from zero.runtime.native_custom_artifacts import NativeCustomArtifacts
 from zero.runtime.journal import RuntimeJournal
 from zero.runtime.native_control import NativeControlStore
 from zero.runtime.protocol import RuntimeEvent
 from zero.runtime.stdio_collector import RuntimeStdioCollector, RuntimeStreamError
+
+
+@pytest.mark.parametrize("failure", [
+    {"error": "unknown subagent result reference"},
+    {"error": "artifact unavailable", "status": "unavailable"},
+])
+def test_mcp_control_call_failures_remain_tool_errors(monkeypatch, failure):
+    monkeypatch.setattr("zero.runtime.control_mcp.call_control", lambda *_args: failure)
+    reply = _reply({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "read_subagent_result", "arguments": {"actor_id": "missing"},
+    }}, role="lead")["result"]
+    assert reply["isError"]
+    assert json.loads(reply["content"][0]["text"]) == failure
 
 
 async def test_state_isolation_durability_and_version_conflicts(tmp_path: Path):
@@ -82,7 +95,8 @@ def test_role_catalog_excludes_execution_and_published_files_cannot_change(tmp_p
     assert {"memory_read", "custom_tool_create", "custom_tool_modify", "ask_user"} <= worker
     assert "custom_tool_delete" not in worker
     assert "dispatch_pentester" not in worker
-    assert {"dispatch_pentester", "finalize", "custom_tool_delete"} <= lead
+    assert "cancel_subagent" not in worker
+    assert {"dispatch_pentester", "finalize", "custom_tool_delete", "cancel_subagent"} <= lead
     assert not {"web_search", "bash", "python", "execute_custom_tool"} & lead
     artifact = {"name": "inspect", "version": 1, "content": "one", "actor_id": "lead"}
     artifacts = NativeCustomArtifacts(tmp_path / "tools", "run")

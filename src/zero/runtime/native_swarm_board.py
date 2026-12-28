@@ -524,9 +524,9 @@ class NativeSwarmBoard:
         return self._commit("surface_reported", {"task_id": task_id,
                                                   "description": description}, change)
 
-    def assign(self, task_id: str, worker_id: str, *, lease_seconds: float) -> dict[str, Any]:
+    def assign(self, task_id: str, worker_id: str, *, lease_seconds: float | None) -> dict[str, Any]:
         task_id, worker_id = _id(task_id, "task"), _id(worker_id, "worker")
-        if not 1 <= lease_seconds <= 86_400:
+        if lease_seconds is not None and not 1 <= lease_seconds <= 86_400:
             raise SwarmBoardError("worker lease must be between one second and one day")
         token = uuid.uuid4().hex
 
@@ -544,7 +544,8 @@ class NativeSwarmBoard:
                    for dep in task["spec"]["dependencies"]):
                 raise SwarmBoardError("task dependencies are not closed")
             task.update(status="in_progress", assigned_worker=worker_id,
-                        lease_token=token, lease_expires_at=self._clock() + lease_seconds,
+                        lease_token=token, lease_expires_at=(self._clock() + lease_seconds
+                                                           if lease_seconds is not None else None),
                         blocker="")
             task["attempts"] += 1
 
@@ -598,7 +599,9 @@ class NativeSwarmBoard:
                     "negative_results", "unresolved_hypotheses", "artifacts",
                     "candidate_ids", "child_agent_ids"):
             value = dossier[key]
-            if (not isinstance(value, list) or len(value) > 100
+            # Host-bound child identities must not introduce a per-task actor
+            # quota. The serialized board size still bounds journal storage.
+            if (not isinstance(value, list) or key != "child_agent_ids" and len(value) > 100
                     or any(not isinstance(item, str) or len(item) > 4000 for item in value)):
                 raise SwarmBoardError(f"dossier {key} must be bounded text entries")
         if not dossier["artifacts"] and not dossier["positive_results"] and not dossier["negative_results"]:
@@ -618,7 +621,8 @@ class NativeSwarmBoard:
             if (task is None or task["status"] != "in_progress"
                     or task["assigned_worker"] != worker_id
                     or task["lease_token"] != lease_token
-                    or task["lease_expires_at"] <= self._clock()):
+                    or (task["lease_expires_at"] is not None
+                        and task["lease_expires_at"] <= self._clock())):
                 raise SwarmBoardError("task submission has no live worker lease")
             task["status"] = "to_verify"
             task["dossier"] = copy.deepcopy(dossier)

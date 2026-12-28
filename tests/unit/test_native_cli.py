@@ -215,8 +215,8 @@ def _settings(tmp_path: Path) -> NativeRunSettings:
 
 
 async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path, monkeypatch):
-    settings = replace(_settings(tmp_path), lead_max_turns=2,
-                       pentester_max_turns=3, validator_max_turns=4)
+    settings = replace(_settings(tmp_path), lead_timeout=2,
+                       pentester_timeout=3, validator_timeout=4)
     selected_auth = '{"account":"selected-secret-marker"}'
     settings.auth_source.write_text(selected_auth)
     host_home = tmp_path / "other-codex-home"
@@ -238,9 +238,9 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
         engagement_dir=settings.engagement_dir, run_root=settings.run_root,
         auth_source=settings.auth_source, image=settings.image, goal=settings.goal,
         target_routes=settings.target_routes, run_id="studio-run-01",
-        lead_max_turns=settings.lead_max_turns,
-        pentester_max_turns=settings.pentester_max_turns,
-        validator_max_turns=settings.validator_max_turns,
+        lead_timeout=settings.lead_timeout,
+        pentester_timeout=settings.pentester_timeout,
+        validator_timeout=settings.validator_timeout,
         on_ready=on_ready, cancel_event=cancel_event,
     )
 
@@ -318,7 +318,7 @@ async def test_native_command_wires_reviewer_manager_journal_and_closes(tmp_path
     assert captured["manager"]["auth_source"] == settings.auth_source
     assert captured["manager"]["max_concurrent"] == 1
     assert captured["manager"]["max_total_actors"] == 4
-    assert captured["manager"]["turn_budgets"] == {
+    assert captured["manager"]["timeouts"] == {
         "lead": 2, "pentester": 3, "finding_validator": 4,
     }
     assert captured["manager"]["operator"] is operator
@@ -528,7 +528,8 @@ async def test_orchestrated_command_wires_bounded_actors_and_studio_readiness(
     assert closed == ["manager", "reviewer"]
 
 
-async def test_swarm_command_routes_operator_messages_to_swarm_flow(tmp_path, monkeypatch):
+@pytest.mark.parametrize("child_limit", [None, 0, 11, 1000])
+async def test_swarm_command_routes_operator_messages_to_swarm_flow(tmp_path, monkeypatch, child_limit):
     captured = {}
     messages: asyncio.Queue[str] = asyncio.Queue()
 
@@ -541,6 +542,7 @@ async def test_swarm_command_routes_operator_messages_to_swarm_flow(tmp_path, mo
     settings = replace(
         _settings(tmp_path), execution_mode="swarm", max_concurrent=2,
         operator_messages=messages, operator_reply=reply,
+        max_children_per_task=child_limit,
     )
 
     class Transport:
@@ -586,6 +588,8 @@ async def test_swarm_command_routes_operator_messages_to_swarm_flow(tmp_path, mo
     assert captured["flow"]["operator_reply"] is reply
     assert captured["flow"]["checkpoint"] is checkpoint
     assert captured["manager"]["max_concurrent"] == 2
+    assert captured["flow"]["max_children_per_task"] == child_limit
+    assert read_swarm_manifest(report.journal_path)["max_children_per_task"] == child_limit
 
 
 async def test_native_command_closes_manager_and_reviewer_after_flow_error(tmp_path, monkeypatch):
@@ -686,8 +690,8 @@ async def test_native_preflight_rejects_unsafe_run_id_and_journal_symlink(tmp_pa
 
 
 @pytest.mark.parametrize("field,value", [
-    ("lead_max_turns", 0), ("pentester_max_turns", 101),
-    ("validator_max_turns", True),
+    ("lead_timeout", 0), ("pentester_timeout", -1),
+    ("validator_timeout", True),
 ])
 async def test_native_turn_budget_preflight_precedes_model_start(
     tmp_path, monkeypatch, field, value,
@@ -698,7 +702,7 @@ async def test_native_turn_budget_preflight_precedes_model_start(
         raise AssertionError("model started before turn-budget preflight")
 
     monkeypatch.setattr("zero.runtime.native_cli.CodexStdioTransport.start", fail_start)
-    with pytest.raises(NativeCLIError, match="turn budgets"):
+    with pytest.raises(NativeCLIError, match="timeouts"):
         await run_native_codex(replace(settings, **{field: value}))
 
 
@@ -725,7 +729,10 @@ def test_native_cli_reports_a_failed_flow_without_claiming_findings(tmp_path, mo
     assert "Finding:" not in result.output
 
 
-def test_swarm_cli_requires_interactive_exact_plan_checkpoint(tmp_path, monkeypatch):
+@pytest.mark.parametrize("decision,feedback", [
+    ("approve", ""), ("abort", ""), ("revise", "Add an admin role comparison"),
+])
+def test_swarm_cli_supports_exact_plan_checkpoint_answers(tmp_path, monkeypatch, decision, feedback):
     settings = _settings(tmp_path)
     captured = {}
 
@@ -749,14 +756,14 @@ def test_swarm_cli_requires_interactive_exact_plan_checkpoint(tmp_path, monkeypa
         "--engagement-dir", str(settings.engagement_dir),
         "--run-root", str(settings.run_root),
         "--target-route", settings.target_routes[0],
-        "--swarm-worker-max-turns", "3",
-    ], input="approve\n")
+        "--swarm-worker-timeout", "3",
+    ], input=f"{decision}\n" + (f"{feedback}\n" if feedback else ""))
     assert result.exit_code == 0, result.output
     assert "Swarm plan revision 2" in result.output
     assert "Planning review: Coverage mapped" in result.output
     assert "Outcome: complete" in result.output
-    assert captured["answer"] == {"decision": "approve", "feedback": ""}
-    assert captured["settings"].swarm_worker_max_turns == 3
+    assert captured["answer"] == {"decision": decision, "feedback": feedback}
+    assert captured["settings"].swarm_worker_timeout == 3
 
 
 def test_native_cli_explicit_mode_c_reports_pentester_status(tmp_path, monkeypatch):
@@ -777,8 +784,8 @@ def test_native_cli_explicit_mode_c_reports_pentester_status(tmp_path, monkeypat
     monkeypatch.setattr("zero.runtime.native_cli.run_native_codex", fake_run)
     result = CliRunner().invoke(main, [
         "run", "--execution-mode", "c", "--max-pentesters", "2",
-        "--lead-max-turns", "3", "--pentester-max-turns", "4",
-        "--validator-max-turns", "5",
+        "--lead-timeout", "3", "--pentester-timeout", "4",
+        "--validator-timeout", "5",
         "--max-concurrent", "2", "--goal", settings.goal,
         "--engagement-dir", str(settings.engagement_dir),
         "--run-root", str(settings.run_root),
@@ -788,9 +795,9 @@ def test_native_cli_explicit_mode_c_reports_pentester_status(tmp_path, monkeypat
     assert captured["settings"].execution_mode == "c"
     assert captured["settings"].max_pentesters == 2
     assert captured["settings"].max_concurrent == 2
-    assert (captured["settings"].lead_max_turns,
-            captured["settings"].pentester_max_turns,
-            captured["settings"].validator_max_turns) == (3, 4, 5)
+    assert (captured["settings"].lead_timeout,
+            captured["settings"].pentester_timeout,
+            captured["settings"].validator_timeout) == (3, 4, 5)
     assert "Execution mode: c" in result.output
     assert "Pentester: pentester-1 completed" in result.output
 

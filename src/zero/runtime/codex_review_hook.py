@@ -51,9 +51,12 @@ def _review(raw: object, env: dict[str, str]) -> tuple[str, str]:
     )
     request = (json.dumps(asdict(proposal), ensure_ascii=False) + "\n").encode()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(110)
+        sock.settimeout(5)
         sock.connect(env["ZERO_REVIEW_SOCKET"])
         sock.sendall(request)
+        # The host owns reviewer and operator deadlines. A local socket timeout
+        # must not abandon a live approval while Studio is still waiting for it.
+        sock.settimeout(None)
         reply = _read_response(sock)
     if (not isinstance(reply, dict) or set(reply) != {
         "call_id", "scope_digest", "decision", "reason",
@@ -68,7 +71,7 @@ def hook_output(decision: str, reason: str) -> dict[str, Any]:
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "allow" if decision == "approve" else "deny",
-        "permissionDecisionReason": reason[:1000],
+        "permissionDecisionReason": reason[:8192],
     }}
 
 

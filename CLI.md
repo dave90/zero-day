@@ -34,15 +34,17 @@ The right side must be a literal IP and port reachable from the host gateway. Re
 | `--max-pentesters N` | Maximum delegated pentesters in mode `c`. Default 166. |
 | `--max-concurrent N` | Maximum concurrent actor containers. Default 100. |
 | `--max-validations N` | Maximum independently validated candidates. Default 334 in mode `c`, 500 in modes `a` and `swarm`. |
-| `--lead-max-turns N`, `--pentester-max-turns N`, `--validator-max-turns N` | Per actor model turn budgets. Each defaults to 50. |
-| `--max-workers N`, `--max-children-per-task N`, `--max-task-attempts N` | Swarm worker concurrency, delegated Pentester limit, and task retry limit. Defaults 20, 10, and 5 respectively. |
-| `--swarm-worker-max-turns N` | Native turns per Swarm worker. Default 2. |
-| `--turn-timeout SECONDS` | Maximum wait for a model turn. Default 900. |
-| `--review-timeout SECONDS` | Command Validator response timeout. Default 90. |
+| `--lead-timeout SECONDS`, `--pentester-timeout SECONDS`, `--validator-timeout SECONDS` | Optional continuous elapsed-time limits per actor. Omit for no timeout. |
+| `--max-workers N`, `--max-children-per-task N`, `--max-task-attempts N` | Swarm worker concurrency, optional delegated Pentester limit, and task retry limit. Defaults 20, no per-task child limit, and 5 respectively. Child limits accept any nonnegative integer; 0 disables children. |
+| `--swarm-worker-timeout SECONDS`, `--task-reviewer-timeout SECONDS`, `--plan-reviewer-timeout SECONDS` | Optional elapsed-time limits for Swarm actors. Omit for no timeout. |
+| `--startup-timeout SECONDS` | Container startup deadline. Default 60; separate from agent execution time. |
+| `--review-timeout SECONDS` | Optional elapsed-time limit per Command Validator review. Omit for no timeout. |
 | `--image TAG` | Kali image. Default `zero-sandbox:latest`. |
 | `--run-root PATH` | Fresh private host path for this run. Generated automatically when omitted. |
 | `--auth-source FILE` | Existing Codex login file. Defaults to `~/.codex/auth.json`. |
 | `--interactive` | Mode `c` keeps the same lead available for messages and later goals under the frozen scope. Enter `/exit` to close it. Other modes prompt for a new native run after completion. |
+
+The mode-c orchestrator timer pauses during child/operator waits and between goals. Other agents count continuous elapsed time. Counters do not reset between Codex turns or follow-up goals. The CLI shows elapsed seconds for running actors in a terminal and final durations in redirected output. See [Agent timers](docs/agent-timers.html).
 
 Studio exposes one run-wide specialist budget (default 500) and divides it between pentesters and Finding Validators in mode `c`. The CLI exposes the two limits separately through `--max-pentesters` and `--max-validations`.
 
@@ -50,7 +52,7 @@ Use `uv run zero run --help` for the complete option list. `zero reset` removes 
 
 ## Swarm plan and recovery
 
-Start Swarm with `zero run --execution-mode swarm` and the same scope and target route options above. The lead inventories observed surfaces, drafts app area epics and tasks, and receives an independent planning review. The CLI prints the exact plan and any change diff, then waits for `approve`, `revise`, or `abort`. A revision asks for written feedback and returns to the lead. No worker starts until a reviewed revision is approved.
+Start Swarm with `zero run --execution-mode swarm` and the same scope and target route options above. The lead inventories observed surfaces, drafts app area epics and tasks, and receives an independent planning review. The CLI prints the exact plan and any change diff, then waits up to five minutes for `approve`, `revise`, or `abort`. With no response, the host automatically approves that reviewed revision and records `operator-timeout` in the journal. A revision asks for written feedback and returns to the lead. No worker starts until a reviewed revision is approved.
 
 While Swarm runs in an interactive terminal, type `/status` to ask for board progress or enter a message to request a plan or priority edit. Material changes appear at another plan checkpoint before they take effect. The CLI prints journaled board transitions and a final summary of closed, incomplete, and untested tasks. Finding verdicts are reported separately from task coverage.
 
@@ -72,6 +74,12 @@ Resume verifies cleanup of run labeled containers, reuses the saved frozen scope
 `--interactive` is also available with Swarm. After the board completes, enter a new goal to start a separate native run. Enter `/audit` at the prompt to inspect the last 20 committed events or `/exit` to finish. The new run receives bounded historical context and performs its own scope and route checks; it does not reopen the completed board. An interrupted Swarm run retains that context in its resume manifest.
 
 ## Review the result
+
+Agent questions print suggested answers when provided and always accept custom
+text. For an ambiguous action, enter `yes` to approve, `no` to deny, or written
+guidance to decline that proposal and return your instructions to the actor.
+Custom replies are limited to 8,000 characters. A revised action passes through
+scope and command review again.
 
 The command prints its run ID, frozen scope digest, host SQLite journal path, outcome, actor statuses, and finding verdicts. Candidate evidence is untrusted until an independent Finding Validator confirms it. A completed assessment does not guarantee exhaustive vulnerability discovery. Keep the private run directory and journal if you need to inspect or retain evidence.
 

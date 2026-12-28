@@ -99,6 +99,7 @@ class NativeJournalStudioBridge:
         # Insertion order identifies the last observed turn. A prior completed
         # turn cannot make a later interrupted turn look finished.
         observed_turns: dict[str, str | None] = {}
+        orchestration_phase = None
         board_state = None
         output = []
         for row in rows:
@@ -108,6 +109,22 @@ class NativeJournalStudioBridge:
                 entries = self._text_entries(projected, position, active_messages)
                 event = row["event"]
                 payload = event["payload"]
+                if row["origin"] == "supervisor" and event["kind"] == "actor_timer":
+                    if event["actor_id"] != self.actor_id:
+                        raise ProjectionError("actor timer belongs to another actor")
+                    entries.append(({
+                        "kind": "actor_snapshot", "actor_id": self.actor_id,
+                        "actors": [{"id": self.actor_id,
+                                    "started_at": payload["started_at"],
+                                    "finished_at": payload["finished_at"],
+                                    "timeout_seconds": payload["timeout_seconds"],
+                                    "timed_out": payload["timed_out"],
+                                    **({"timer_elapsed_seconds": payload["elapsed_seconds"],
+                                        "timer_observed_at": payload["observed_at"],
+                                        "timer_paused": payload["paused"]}
+                                       if "elapsed_seconds" in payload else {}),
+                                    **({"state": "timed_out"} if payload["timed_out"] else {})}],
+                    }, ""))
                 if row["origin"] == "native_control" and event["kind"] in {
                     "memory_updated", "todo_updated",
                 }:
@@ -122,6 +139,7 @@ class NativeJournalStudioBridge:
                     }, ""))
                 if row["origin"] == "orchestrator" and event["kind"] == "orchestration_state":
                     phase = payload["phase"]
+                    orchestration_phase = phase
                     if (self.actor_id != "lead" or event["actor_id"] != "lead"
                             or phase not in {"running", "idle"}):
                         raise ProjectionError("invalid native orchestration state")
@@ -136,7 +154,8 @@ class NativeJournalStudioBridge:
                     }, ""))
                     if phase == "idle" and payload.get("outcome") == "incomplete":
                         entries.append(({"kind": "runtime_warning", "warning":
-                                         payload.get("summary") or "Unfinished work remains"}, ""))
+                                         "Assessment incomplete: some checks or findings remain unresolved. "
+                                         "See the report above for details."}, ""))
                 if row["origin"] == "orchestrator" and event["kind"] == "subagent_state":
                     if self.actor_id != "lead" or event["actor_id"] != "lead":
                         raise ProjectionError("subagent state is outside its lead stream")
@@ -148,7 +167,8 @@ class NativeJournalStudioBridge:
                                         "done" if payload["status"] == "completed" else payload["status"]
                                     ),
                                     "idea": payload.get("goal", ""),
-                                    "status_text": payload.get("error", "")}],
+                                    "status_text": (payload.get("error")
+                                                    or payload.get("cancel_reason", ""))}],
                     }, ""))
                     if payload.get("error"):
                         entries.append(({"kind": "runtime_warning", "warning":
@@ -173,8 +193,9 @@ class NativeJournalStudioBridge:
                             observed_turns[turn_id] = status
                             entries.append(({
                                 "kind": "actor_snapshot", "actor_id": self.actor_id,
-                                "actors": [{"id": self.actor_id, "turn": len(observed_turns),
-                                            "state": "done" if status == "completed" else status}],
+                                "actors": [{"id": self.actor_id,
+                                            "state": ("idle" if orchestration_phase == "idle" else "done")
+                                            if status == "completed" else status}],
                             }, ""))
                 if (row["origin"] == "supervisor" and event["kind"] == "actor_parent"
                         and event.get("actor_id") == self.actor_id):
@@ -217,7 +238,6 @@ class NativeJournalStudioBridge:
                             "state": ("running" if started else
                                       "done" if final_status == "completed" else
                                       final_status or "closed"),
-                            "turn": len(observed_turns),
                         }],
                     }, ""))
             except (ProjectionError, KeyError, TypeError, ValueError):

@@ -30,12 +30,19 @@ def normalize_models(rows: list) -> list[dict]:
             continue
         name = row.get("displayName") or row.get("display_name") or model
         description = row.get("description", "")
+        programs = row.get("availableAccessPrograms", row.get("available_access_programs"))
+        cyber = programs.get("cyber") if isinstance(programs, dict) else None
+        daybreak = isinstance(cyber, list) and any(
+            program in {"daybreakBlue", "daybreak_blue"}
+            for program in cyber if isinstance(program, str)
+        )
         models.setdefault(
             model,
             {
                 "id": model,
                 "name": name if isinstance(name, str) else model,
                 "description": description if isinstance(description, str) else "",
+                **({"daybreak_blue": True} if daybreak else {}),
             },
         )
     return list(models.values())
@@ -123,7 +130,7 @@ async def query_codex_models(cwd: Path, *, timeout: float = 12) -> list[dict]:
                         "title": "Zero Studio",
                         "version": "0.1.0",
                     },
-                    "capabilities": {"experimentalApi": False, "explicitGatewayOauth": True},
+                    "capabilities": {"experimentalApi": True, "explicitGatewayOauth": True},
                 },
             )
             await send({"method": "initialized", "params": {}})
